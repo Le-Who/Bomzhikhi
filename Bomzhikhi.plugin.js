@@ -290,7 +290,7 @@ const panelCss = `
     position: fixed;
     inset-inline-end: 18px;
     inset-block-end: 72px;
-    z-index: 1000;
+    z-index: 10000;
     box-sizing: border-box;
     display: flex;
     flex-direction: column;
@@ -309,16 +309,34 @@ body:has([aria-modal="true"]:not(#bomzhikhi-root *, [hidden], [aria-hidden="true
     visibility: hidden;
     pointer-events: none;
 }
+#bomzhikhi-root .bomzhikhi-panel.bomzhikhi-positioned {
+    inset: auto;
+    left: var(--bomzhikhi-left);
+    top: var(--bomzhikhi-top);
+}
 #bomzhikhi-root .bomzhikhi-panel * { box-sizing: border-box; }
 #bomzhikhi-root .bomzhikhi-header {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 14px;
-    padding: 13px 16px;
+    padding-inline-end: 16px;
     border-bottom: 1px solid var(--bomzhikhi-border);
 }
-#bomzhikhi-root .bomzhikhi-title { margin: 0; font-size: 17px; font-weight: 700; }
+#bomzhikhi-root .bomzhikhi-title {
+    flex: 1;
+    align-self: stretch;
+    display: flex;
+    align-items: center;
+    margin: 0;
+    padding: 13px 16px;
+    font-size: 17px;
+    font-weight: 700;
+    cursor: grab;
+    touch-action: none;
+    user-select: none;
+}
+#bomzhikhi-root .bomzhikhi-title:active { cursor: grabbing; }
 #bomzhikhi-root .bomzhikhi-content { min-height: 0; overflow: auto; padding: 15px 16px; }
 #bomzhikhi-root :is(.bomzhikhi-section, .bomzhikhi-category-exclusions) + .bomzhikhi-section { margin-top: 17px; }
 #bomzhikhi-root .bomzhikhi-section-title { margin: 0 0 6px; font-size: 13px; font-weight: 650; }
@@ -498,7 +516,7 @@ body:has([aria-modal="true"]:not(#bomzhikhi-root *, [hidden], [aria-hidden="true
 
 function createPanel(api, adapter) {
     const React = BdApi.React;
-    const { createElement: h, useEffect, useMemo, useRef, useState } = React;
+    const { createElement: h, useEffect, useLayoutEffect, useMemo, useRef, useState } = React;
     const collator = new Intl.Collator("ru", { numeric: true, sensitivity: "base" });
     const compareByName = (a, b) => collator.compare(a.name, b.name) ||
         collator.compare(a.category ?? "", b.category ?? "") ||
@@ -525,6 +543,7 @@ function createPanel(api, adapter) {
         const [roleQuery, setRoleQuery] = useState(null);
         const [joinStatus, setJoinStatus] = useState(null);
         const panelRef = useRef(null);
+        const titleRef = useRef(null);
         const searchRef = useRef(null);
         const roleButtonRef = useRef(null);
         const resultsRef = useRef(null);
@@ -605,8 +624,77 @@ function createPanel(api, adapter) {
             };
         }, [guildId, manualRefresh]);
 
-        useEffect(() => {
-            panelRef.current?.focus();
+        useLayoutEffect(() => {
+            const panel = panelRef.current;
+            const title = titleRef.current;
+            const saved = api.Data.load("panelPosition");
+            let position = Number.isFinite(saved?.x) && Number.isFinite(saved?.y) ? saved : null;
+            let drag = null;
+            let maxX;
+            let maxY;
+
+            const applyPosition = point => {
+                const x = Math.min(Math.max(point.x, 0), maxX);
+                const y = Math.min(Math.max(point.y, 0), maxY);
+                panel.style.setProperty("--bomzhikhi-left", `${x}px`);
+                panel.style.setProperty("--bomzhikhi-top", `${y}px`);
+                panel.classList.add("bomzhikhi-positioned");
+                return { x, y };
+            };
+
+            const startDrag = event => {
+                if (drag || !event.isPrimary || event.button !== 0) return;
+                fitPanel();
+                const bounds = panel.getBoundingClientRect();
+                title.setPointerCapture(event.pointerId);
+                drag = {
+                    pointerId: event.pointerId,
+                    offsetX: event.clientX - bounds.left,
+                    offsetY: event.clientY - bounds.top,
+                    moved: false
+                };
+            };
+
+            const moveDrag = event => {
+                if (event.pointerId !== drag?.pointerId) return;
+                position = applyPosition({
+                    x: event.clientX - drag.offsetX,
+                    y: event.clientY - drag.offsetY
+                });
+                drag.moved = true;
+            };
+
+            const finishDrag = event => {
+                if (event.pointerId !== drag?.pointerId) return;
+                const { moved } = drag;
+                drag = null;
+                if (moved) api.Data.save("panelPosition", position);
+            };
+
+            const fitPanel = () => {
+                const viewport = document.documentElement;
+                maxX = Math.max(0, viewport.clientWidth - panel.offsetWidth);
+                maxY = Math.max(0, viewport.clientHeight - panel.offsetHeight);
+                if (position) applyPosition(position);
+            };
+
+            const sizeObserver = new ResizeObserver(fitPanel);
+            sizeObserver.observe(panel);
+            fitPanel();
+            panel.focus();
+            const listeners = new AbortController();
+            const { signal } = listeners;
+            window.addEventListener("resize", fitPanel, { signal });
+            title.addEventListener("pointerdown", startDrag, { signal });
+            title.addEventListener("pointermove", moveDrag, { signal });
+            title.addEventListener("pointerup", finishDrag, { signal });
+            title.addEventListener("pointercancel", finishDrag, { signal });
+            title.addEventListener("lostpointercapture", finishDrag, { signal });
+            return () => {
+                sizeObserver.disconnect();
+                listeners.abort();
+                if (drag && title.hasPointerCapture(drag.pointerId)) title.releasePointerCapture(drag.pointerId);
+            };
         }, []);
 
         useEffect(() => {
@@ -675,7 +763,7 @@ function createPanel(api, adapter) {
             tabIndex: -1, ref: panelRef, onKeyDown: handleEscape
         },
         h("header", { className: "bomzhikhi-header" },
-            h("h2", { id: "bomzhikhi-title", className: "bomzhikhi-title" }, "Бомжихи"),
+            h("h2", { id: "bomzhikhi-title", className: "bomzhikhi-title", ref: titleRef }, "Бомжихи"),
             h("button", {
                 type: "button", className: "bomzhikhi-button bomzhikhi-close", "aria-label": "Закрыть", onClick: onClose
             }, "×")),
