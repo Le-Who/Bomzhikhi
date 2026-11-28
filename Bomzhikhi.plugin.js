@@ -1086,6 +1086,14 @@ body:has([role="dialog"][aria-modal="true"]:not(#bomzhikhi-root *)) #bomzhikhi-l
 }
 `;
 
+function getLauncherAnchor(channels, launcher) {
+    // Discord anchors its top unread bar to a wrapper immediately before the scroller.
+    let previous = channels?.previousElementSibling;
+    if (previous === launcher) previous = launcher.previousElementSibling;
+    const unreadWrapper = '[class^="positionedContainer_"], [class*=" positionedContainer_"]';
+    return previous?.matches(unreadWrapper) ? previous : channels;
+}
+
 function isPreferenceId(id) {
     return typeof id === "string" && id.trim().length > 0;
 }
@@ -1141,7 +1149,7 @@ module.exports = class Bomzhikhi {
                 if (!this.panelHost.isConnected || !this.launcher.isConnected ||
                     (this.sidebar && !this.sidebar.isConnected) ||
                     (!this.launcher.classList.contains("bomzhikhi-launcher-floating") &&
-                        this.launcher.nextElementSibling !== this.sidebar)) {
+                        this.launcher.nextElementSibling !== getLauncherAnchor(this.sidebar, this.launcher))) {
                     this.scheduleLayout();
                     return;
                 }
@@ -1273,9 +1281,10 @@ module.exports = class Bomzhikhi {
             (channels.checkVisibility?.({visibilityProperty: true}) ?? true);
         const hadFocus = document.activeElement === this.launcher;
         this.launcher.classList.toggle("bomzhikhi-launcher-floating", !useSidebar);
-        if (useSidebar && this.launcher.nextElementSibling !== channels) {
-            channels.before(this.launcher);
-        } else if (!useSidebar) {
+        if (useSidebar) {
+            const anchor = getLauncherAnchor(channels, this.launcher);
+            if (this.launcher.nextElementSibling !== anchor) anchor.before(this.launcher);
+        } else {
             const baseSelector = '[class^="baseLayer_"], [class*=" baseLayer_"]';
             const fallback = channels?.closest(baseSelector) || app.querySelector(baseSelector) || app;
             if (this.launcher.parentNode !== fallback) fallback.append(this.launcher);
