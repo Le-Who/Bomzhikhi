@@ -44,7 +44,7 @@ jobs:
               throw new Error(`Tag ${process.env.RELEASE_TAG} must match a single stable @version in the plugin header`);
           }
           NODE
-          node --test tests/release-updater.test.cjs
+          node --test
       - name: Publish plugin
         env:
           GH_TOKEN: ${{ github.token }}

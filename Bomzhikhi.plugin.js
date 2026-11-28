@@ -2,7 +2,7 @@
  * @name Бомжихи
  * @author Codex
  * @description Голосовые каналы по роли участников. Быстрое подключение, избранные роли и исключения для участников и категорий.
- * @version 1.4.0
+ * @version 1.4.1
  * @source https://github.com/Le-Who/Bomzhikhi
  */
 
@@ -146,6 +146,13 @@ function createReleaseUpdater(api, meta, isEnabled) {
     };
 }
 
+const normalizeRoleName = name => name
+    .replace(/[\p{Default_Ignorable_Code_Point}\p{Cf}\u115f\u1160\u2800\u3164\uffa0]/gu, "")
+    .replace(/\p{White_Space}+/gu, " ")
+    .replace(/\p{Cc}/gu, "")
+    .trim()
+    .toLocaleLowerCase("ru");
+
 function createDiscordAdapter(api) {
     const webpack = api.Webpack;
     let selectedGuild;
@@ -207,8 +214,14 @@ function createDiscordAdapter(api) {
         if (!guildId || guildId !== getGuildId()) return [];
         const roles = guildRoles?.getSortedRoles?.(guildId) ?? guildRoles?.getRolesSnapshot?.(guildId);
         return Object.values(roles ?? {})
-            .filter((role) => typeof role?.id === "string" && typeof role.name === "string")
-            .map(({id, name}) => ({id, name}));
+            .filter(role => typeof role?.id === "string")
+            .map(role => ({
+                id: role.id,
+                name: typeof role.name === "string" ? role.name : "",
+                icon: role.icon,
+                unicodeEmoji: [role.unicodeEmoji, role.unicode_emoji].find(value =>
+                    typeof value === "string" && normalizeRoleName(value)) ?? ""
+            }));
     }
 
     function can(permission, channel) {
@@ -585,6 +598,19 @@ body:has([aria-modal="true"]:not(#bomzhikhi-root *, [hidden], [aria-hidden="true
     align-items: flex-start;
     min-width: 0;
 }
+#bomzhikhi-root .bomzhikhi-role-label {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    max-width: 100%;
+    min-width: 0;
+}
+#bomzhikhi-root .bomzhikhi-role-icon {
+    flex: none;
+    width: 18px;
+    height: 18px;
+    object-fit: contain;
+}
 #bomzhikhi-root .bomzhikhi-role-name { max-width: 100%; color: var(--bomzhikhi-text); overflow-wrap: anywhere; }
 #bomzhikhi-root .bomzhikhi-role-id { max-width: 100%; color: var(--bomzhikhi-muted); font-size: 11px; overflow-wrap: anywhere; }
 #bomzhikhi-root .bomzhikhi-role-option[aria-pressed="true"] {
@@ -668,12 +694,19 @@ function createPanel(api, adapter) {
         ""
     );
 
-    const normalizeRoleName = name => name
-        .replace(/[\p{Default_Ignorable_Code_Point}\p{Cf}\u115f\u1160\u2800\u3164\uffa0]/gu, "")
-        .replace(/\p{White_Space}+/gu, " ")
-        .replace(/\p{Cc}/gu, "")
-        .trim()
-        .toLocaleLowerCase("ru");
+    function RoleLabel({role}) {
+        const [failedIcon, setFailedIcon] = useState(null);
+        const icon = role?.iconUrl && role.iconUrl !== failedIcon ? role.iconUrl : null;
+        const label = role ? role.label || (!icon && "Роль без видимого названия") : "Выбрать роль";
+
+        return h("span", { className: "bomzhikhi-role-label" },
+            icon && h("img", {
+                className: "bomzhikhi-role-icon", src: icon,
+                alt: label ? "" : "Роль со значком",
+                onError: () => setFailedIcon(icon)
+            }),
+            label && h("span", { className: "bomzhikhi-role-name" }, label));
+    }
 
     return function Panel({
         guildId, preferences, onRole, onExclude, onRestore, onClose, onToggleFavorite, onSetCategoryExcluded, onChannelSort
@@ -701,13 +734,20 @@ function createPanel(api, adapter) {
             const names = new Map();
             const items = adapter.getRoles(guildId).map(role => {
                 const searchName = normalizeRoleName(role.name);
-                names.set(searchName, (names.get(searchName) ?? 0) + 1);
-                return { ...role, searchName };
+                const searchEmoji = normalizeRoleName(role.unicodeEmoji);
+                const name = searchName ? trimRolePadding(role.name) : "";
+                const emoji = searchEmoji && searchEmoji !== searchName ? trimRolePadding(role.unicodeEmoji) : "";
+                const label = [emoji, name].filter(Boolean).join(" ");
+                const nameKey = searchName || searchEmoji;
+                const iconUrl = /^\d+$/.test(role.id) && typeof role.icon === "string" && /^[\da-z_-]+$/i.test(role.icon)
+                    ? `https://cdn.discordapp.com/role-icons/${role.id}/${role.icon}.webp?size=32`
+                    : null;
+                names.set(nameKey, (names.get(nameKey) ?? 0) + 1);
+                return { ...role, searchName, searchEmoji, nameKey, label, iconUrl };
             });
             return items.map(role => ({
                 ...role,
-                label: role.searchName ? trimRolePadding(role.name) : "Роль без видимого названия",
-                showId: !role.searchName || names.get(role.searchName) > 1
+                showId: !role.nameKey || names.get(role.nameKey) > 1
             }));
         }, [guildId, revision, manualRefresh]);
         const selectedRole = roles.find(role => role.id === roleId);
@@ -721,7 +761,7 @@ function createPanel(api, adapter) {
                 if (exactId[1]) return [];
             }
             const query = normalizeRoleName(input);
-            return roles.filter(role => role.searchName.includes(query));
+            return roles.filter(role => role.searchName.includes(query) || role.searchEmoji.includes(query));
         }, [roles, roleQuery]);
         const groupedFavorites = !roleQuery?.trim();
         const favoriteRoles = groupedFavorites ? matchingRoles.filter(role => favoriteIds.has(role.id)) : [];
@@ -868,7 +908,7 @@ function createPanel(api, adapter) {
                     "aria-pressed": role.id === roleId, title: `ID: ${role.id}`,
                     onClick: () => selectRole(role.id)
                 },
-                h("span", { className: "bomzhikhi-role-name" }, role.label),
+                h(RoleLabel, {role}),
                 role.showId && h("small", { className: "bomzhikhi-role-id bomzhikhi-muted" }, role.id)))));
 
         const handleEscape = (event) => {
@@ -920,7 +960,7 @@ function createPanel(api, adapter) {
                     onClick: () => pickerOpen ? closePicker() : setRoleQuery("")
                 },
                 h("span", { className: "bomzhikhi-role-selection", title: selectedRole ? `ID: ${selectedRole.id}` : undefined },
-                    h("span", { className: "bomzhikhi-role-name" }, selectedRole?.label ?? "Выбрать роль"),
+                    h(RoleLabel, {role: selectedRole}),
                     selectedRole?.showId && h("small", { className: "bomzhikhi-role-id bomzhikhi-muted" }, selectedRole.id)),
                 h("span", { "aria-hidden": true }, pickerOpen ? "▴" : "▾")),
                 selectedRole && h("button", {
@@ -932,7 +972,7 @@ function createPanel(api, adapter) {
                 pickerOpen && h("div", { className: "bomzhikhi-role-picker", id: "bomzhikhi-role-picker" },
                     h("input", {
                         type: "search", className: "bomzhikhi-search", ref: searchRef,
-                        placeholder: "Название или ID роли", "aria-label": "Поиск по названию или ID роли",
+                        placeholder: "Название, эмодзи или ID роли", "aria-label": "Поиск по названию, эмодзи или ID роли",
                         value: roleQuery, onChange: event => setRoleQuery(event.target.value),
                         onKeyDown: event => {
                             if (event.key !== "Enter" || event.nativeEvent.isComposing || matchingRoles.length === 0) return;

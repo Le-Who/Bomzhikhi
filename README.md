@@ -21,7 +21,7 @@
 
 ```sh
 node --check Bomzhikhi.plugin.js
-node --test tests/release-updater.test.cjs
+node --test
 ```
 
 Создайте тег, совпадающий с `@version`, с префиксом `v`. Например, для `@version 1.4.0` выполните следующие команды.
