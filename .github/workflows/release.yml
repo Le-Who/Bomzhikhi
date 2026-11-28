@@ -1,0 +1,39 @@
+name: Release plugin
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - name: Validate plugin
+        run: |
+          node --check Bomzhikhi.plugin.js
+          node --input-type=module <<'NODE'
+          import {readFileSync} from "node:fs";
+
+          const source = readFileSync("Bomzhikhi.plugin.js", "utf8");
+          const header = source.match(/^\/\*\*([\s\S]*?)\*\//)?.[1] ?? "";
+          const versions = [...header.matchAll(/^\s*\*\s+@version[ \t]+(\S+)[ \t]*$/gm)];
+          const version = versions[0]?.[1];
+          const stableVersion = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+          if (versions.length !== 1 || !stableVersion.test(version) || process.env.GITHUB_REF_NAME !== `v${version}`) {
+              throw new Error(`Tag ${process.env.GITHUB_REF_NAME} must match a single stable @version in the plugin header`);
+          }
+          NODE
+          node --test tests/release-updater.test.cjs
+      - name: Publish plugin
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" Bomzhikhi.plugin.js \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
