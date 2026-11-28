@@ -2,8 +2,147 @@
  * @name Бомжихи
  * @author Codex
  * @description Голосовые каналы по роли участников. Быстрое подключение, избранные роли и исключения для участников и категорий.
- * @version 1.3.0
+ * @version 1.4.0
+ * @source https://github.com/Le-Who/Bomzhikhi
  */
+
+const UPDATE_REPO = "https://github.com/Le-Who/Bomzhikhi";
+const RELEASE_API = "https://api.github.com/repos/Le-Who/Bomzhikhi/releases/latest";
+const RELEASE_ASSET = "Bomzhikhi.plugin.js";
+const PLUGIN_NAME = "Бомжихи";
+const UPDATE_INTERVAL = 4 * 60 * 60 * 1000;
+const MAX_ASSET_SIZE = 1024 * 1024;
+const STABLE_VERSION = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+
+function newerStableVersion(candidate, installed) {
+    if (!STABLE_VERSION.test(candidate) || !STABLE_VERSION.test(installed)) return false;
+    const currentParts = installed.split(".").map(BigInt);
+    const nextParts = candidate.split(".").map(BigInt);
+    const differingPart = nextParts.findIndex((part, index) => part !== currentParts[index]);
+    return differingPart !== -1 && nextParts[differingPart] > currentParts[differingPart];
+}
+
+function updateMetadataMatches(source, version) {
+    const header = /^\uFEFF?\/\*\*[\s\S]*?\*\//.exec(source)?.[0];
+    if (!header) return false;
+    const fields = [...header.matchAll(/^\s*\*\s+@(name|version)[\t ]+([^\r\n]+)$/gm)];
+    return fields.length === 2 && fields.some(([, key, value]) => key === "name" && value.trim() === PLUGIN_NAME) &&
+        fields.some(([, key, value]) => key === "version" && value.trim() === version);
+}
+
+function createReleaseUpdater(api, meta, isEnabled) {
+    const filename = meta?.filename;
+    const installed = meta?.version;
+    if (meta?.name !== PLUGIN_NAME || typeof installed !== "string" || !STABLE_VERSION.test(installed) ||
+        typeof filename !== "string" || !/^[^\\/:]+\.plugin\.js$/.test(filename) || !api.Net?.fetch) return null;
+
+    const fs = require("fs");
+    const path = require("path");
+    const filenamePath = path.join(api.Plugins.folder, filename);
+    const backupPath = filenamePath + ".previous";
+    let controller;
+    let timer;
+
+    function canInstall(signal) {
+        return !signal.aborted && isEnabled() && api.Plugins.isEnabled(filename) &&
+            api.Plugins.get(filename)?.version === installed;
+    }
+
+    async function check(signal) {
+        const options = {signal, timeout: 15000};
+        const response = await api.Net.fetch(RELEASE_API, {
+            ...options, headers: {Accept: "application/vnd.github+json"}, redirect: "error"
+        });
+        if (response.status === 404) return;
+        if (!response.ok) throw new Error(`GitHub Releases: HTTP ${response.status}`);
+        const release = await response.json();
+        const tag = release?.tag_name;
+        if (release?.draft !== false || release?.prerelease !== false ||
+            typeof tag !== "string" || !tag.startsWith("v")) return;
+        const version = tag.slice(1);
+        if (!newerStableVersion(version, installed) || api.Data.load("rejectedUpdateVersion") === version ||
+            !Array.isArray(release.assets) || !canInstall(signal)) return;
+
+        const assetUrl = `${UPDATE_REPO}/releases/download/${tag}/${RELEASE_ASSET}`;
+        const assets = release.assets.filter(asset => asset?.name === RELEASE_ASSET);
+        if (assets.length !== 1) return;
+        const [asset] = assets;
+        if (asset.browser_download_url !== assetUrl || asset.state !== "uploaded" ||
+            !Number.isInteger(asset.size) || asset.size < 1 || asset.size > MAX_ASSET_SIZE ||
+            !/^sha256:[a-f0-9]{64}$/.test(asset.digest)) return;
+
+        // BetterDiscord's filesystem shim maps lstat to stat, so check the resolved paths.
+        const folder = fs.realpathSync(api.Plugins.folder);
+        if (fs.realpathSync(filenamePath) !== path.join(folder, filename)) return;
+        const original = fs.readFileSync(filenamePath, "utf8");
+        if (!updateMetadataMatches(original, installed)) return;
+
+        const download = await api.Net.fetch(assetUrl, options);
+        if (!download.ok) throw new Error(`GitHub Releases asset: HTTP ${download.status}`);
+        const bytes = new Uint8Array(await download.arrayBuffer());
+        if (bytes.byteLength !== asset.size) throw new Error("Release asset size does not match");
+        const digest = require("crypto").createHash("sha256").update(bytes).digest("hex");
+        if (asset.digest !== `sha256:${digest}`) throw new Error("Release asset digest does not match");
+        const source = new TextDecoder("utf-8", {fatal: true, ignoreBOM: true}).decode(bytes);
+        if (!updateMetadataMatches(source, version)) throw new Error("Release asset metadata does not match");
+        require("vm").compileFunction(source, ["require", "module", "exports", "__filename", "__dirname"]);
+
+        if (!canInstall(signal) || fs.realpathSync(filenamePath) !== path.join(folder, filename) ||
+            fs.readFileSync(filenamePath, "utf8") !== original) return;
+        if (fs.existsSync(backupPath)) fs.unlinkSync(backupPath);
+        fs.writeFileSync(backupPath, original, {flag: "wx"});
+
+        // BetterDiscord v1.14.5 treats replacing an addon via rename as removal and disables it.
+        try {
+            fs.writeFileSync(filenamePath, source);
+            api.Plugins.reload(filename);
+            const loaded = api.Plugins.get(filename);
+            if (loaded?.version !== version || !loaded.instance || !api.Plugins.isEnabled(filename)) {
+                throw new Error(`BetterDiscord could not start version ${version}`);
+            }
+        } catch (error) {
+            fs.writeFileSync(filenamePath, original);
+            api.Plugins.reload(filename);
+            if (!api.Plugins.isEnabled(filename)) api.Plugins.enable(filename);
+            api.Data.save("rejectedUpdateVersion", version);
+            api.Logger?.warn("Восстановлена предыдущая версия Бомжихи", error);
+            return;
+        }
+        api.UI.showToast?.(`Бомжихи обновлены до версии ${version}`, {type: "success"});
+    }
+
+    async function run() {
+        if (controller || timer === undefined) return;
+        const signalOwner = new AbortController();
+        controller = signalOwner;
+        try {
+            if (!canInstall(signalOwner.signal)) return;
+            const lastCheck = api.Data.load("lastReleaseCheck");
+            const now = Date.now();
+            if (typeof lastCheck === "number" && now >= lastCheck && now - lastCheck < UPDATE_INTERVAL) return;
+            api.Data.save("lastReleaseCheck", now);
+            await check(signalOwner.signal);
+        } catch (error) {
+            if (!signalOwner.signal.aborted) api.Logger?.warn("Не удалось обновить Бомжихи", error);
+        } finally {
+            if (controller === signalOwner) controller = null;
+        }
+    }
+
+    return {
+        start() {
+            if (timer !== undefined) return;
+            timer = setInterval(run, UPDATE_INTERVAL);
+            queueMicrotask(run);
+        },
+        stop() {
+            clearInterval(timer);
+            timer = undefined;
+            controller?.abort();
+            controller = null;
+        }
+    };
+}
 
 function createDiscordAdapter(api) {
     const webpack = api.Webpack;
@@ -958,6 +1097,10 @@ function normalizeSavedNames(value) {
 }
 
 module.exports = class Bomzhikhi {
+    constructor(meta) {
+        this.meta = meta;
+    }
+
     start() {
         if (this.api) return;
         this.api = new BdApi("Bomzhikhi");
@@ -1021,10 +1164,41 @@ module.exports = class Bomzhikhi {
             this.stop();
             throw error;
         }
+        try {
+            this.releaseUpdater = createReleaseUpdater(this.api, this.meta,
+                () => Boolean(this.api) && this.api.Data.load("automaticUpdates") !== false);
+            if (this.api.Data.load("automaticUpdates") !== false) this.releaseUpdater?.start();
+        } catch (error) {
+            this.api.Logger?.warn("Не удалось запустить проверку обновлений", error);
+        }
+    }
+
+    getSettingsPanel() {
+        const api = this.api ?? new BdApi("Bomzhikhi");
+        return api.UI.buildSettingsPanel({
+            settings: [{
+                type: "switch",
+                id: "automaticUpdates",
+                name: "Автоматические обновления",
+                note: "Проверять GitHub Releases и устанавливать новые стабильные версии плагина.",
+                value: api.Data.load("automaticUpdates") !== false
+            }],
+            onChange: (_category, id, enabled) => {
+                api.Data.save(id, enabled);
+                if (enabled) {
+                    api.Data.save("lastReleaseCheck", 0);
+                    this.releaseUpdater?.start();
+                } else {
+                    this.releaseUpdater?.stop();
+                }
+            }
+        });
     }
 
     stop() {
         if (!this.api) return;
+        this.releaseUpdater?.stop();
+        this.releaseUpdater = null;
         this.unsubscribeGuild?.();
         this.unsubscribeGuild = null;
         this.observer?.disconnect();
