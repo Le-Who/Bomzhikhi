@@ -2,7 +2,7 @@
  * @name Бомжихи
  * @author Codex
  * @description Голосовые каналы по роли участников. Быстрое подключение, избранные роли и исключения для участников и категорий.
- * @version 1.4.1
+ * @version 1.4.2
  * @source https://github.com/Le-Who/Bomzhikhi
  */
 
@@ -298,10 +298,13 @@ function createDiscordAdapter(api) {
         return matches;
     }
 
-    function canJoin(channel, occupantCount) {
-        const limit = channel.userLimit ?? channel.user_limit ?? 0;
+    function getUserLimit(channel) {
+        return channel.userLimit ?? channel.user_limit ?? 0;
+    }
+
+    function canJoin(channel, occupantCount, userLimit) {
         return hasVoiceAction() && can(CONNECT, channel) &&
-            (limit <= 0 || occupantCount < limit || can(MOVE_MEMBERS, channel));
+            (userLimit <= 0 || occupantCount < userLimit || can(MOVE_MEMBERS, channel));
     }
 
     function getChannels(guildId, roleId, excludedIds, excludedCategoryIds) {
@@ -322,13 +325,17 @@ function createDiscordAdapter(api) {
             });
             const category = getVisibleCategory(guildId, channel.parent_id);
             const connected = currentChannelId === channel.id;
+            const occupantCount = occupants.size;
+            const userLimit = getUserLimit(channel);
             results.push({
                 id: channel.id,
                 name: channel.name,
                 category: category?.name ?? null,
                 categoryId: category?.id ?? null,
                 connected,
-                joinable: !connected && canJoin(channel, occupants.size),
+                occupantCount,
+                userLimit,
+                joinable: !connected && canJoin(channel, occupantCount, userLimit),
                 members
             });
         }
@@ -384,7 +391,7 @@ function createDiscordAdapter(api) {
                 if (isExcludedCategory(channel, excludedCategoryIds) || !isVisibleVoice(channel, guildId)) return false;
                 if (selectedChannel?.getVoiceChannelId?.() === channelId) return false;
                 const occupants = getVoiceUserIds(channelId);
-                if (!canJoin(channel, occupants.size)) return false;
+                if (!canJoin(channel, occupants.size, getUserLimit(channel))) return false;
                 if (roleId != null) {
                     const selfId = users?.getCurrentUser?.()?.id;
                     if (!selfId || !getMatchingOccupants(guildId, roleId, occupants, selfId, excludedIds).length) {
@@ -671,7 +678,7 @@ body:has([aria-modal="true"]:not(#bomzhikhi-root *, [hidden], [aria-hidden="true
 #bomzhikhi-root .bomzhikhi-member-name { min-width: 0; overflow-wrap: anywhere; }
 #bomzhikhi-root .bomzhikhi-member .bomzhikhi-button { min-height: 28px; flex: none; font-size: 12px; }
 #bomzhikhi-root .bomzhikhi-muted { margin-block: 4px; color: var(--bomzhikhi-muted); font-size: 12px; }
-#bomzhikhi-root .bomzhikhi-channel-category { margin-inline: 0; overflow-wrap: anywhere; }
+#bomzhikhi-root :is(.bomzhikhi-channel-category, .bomzhikhi-channel-occupancy) { margin-inline: 0; overflow-wrap: anywhere; }
 #bomzhikhi-root .bomzhikhi-error { color: var(--bomzhikhi-error); }
 #bomzhikhi-root .bomzhikhi-exclusions { margin-top: 17px; }
 #bomzhikhi-root .bomzhikhi-exclusions summary {
@@ -1048,7 +1055,11 @@ function createPanel(api, adapter) {
                             h("div", { className: "bomzhikhi-channel-heading" },
                                 h("h4", { className: "bomzhikhi-channel-title" },
                                     h("span", { className: "bomzhikhi-channel-name bomzhikhi-channel-label" }, channel.name)),
-                                channel.category && h("p", { className: "bomzhikhi-muted bomzhikhi-channel-category" }, channel.category)),
+                                channel.category && h("p", { className: "bomzhikhi-muted bomzhikhi-channel-category" }, channel.category),
+                                h("p", { className: "bomzhikhi-muted bomzhikhi-channel-occupancy" },
+                                    channel.userLimit > 0
+                                        ? `${channel.occupantCount} из ${channel.userLimit}`
+                                        : `${channel.occupantCount} · без лимита`)),
                             channel.connected || !channel.joinable
                                 ? h("span", {
                                     className: "bomzhikhi-tag bomzhikhi-muted",

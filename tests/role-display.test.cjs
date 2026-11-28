@@ -16,33 +16,41 @@ const roles = [
     {id: "1006", name: "\u200B"}
 ];
 
-function openRolePicker(selectedId) {
+function mountPanel(stores, preferences, voiceConnect) {
     const state = [];
+    const effects = [];
+    const frames = new Map();
+    let nextFrame = 0;
     let cursor = 0;
     const React = {
         createElement: (type, props, ...children) => ({type, props, children}),
         useState(initial) {
             const index = cursor++;
             if (!(index in state)) state[index] = initial;
-            return [state[index], value => { state[index] = value; }];
+            return [state[index], value => {
+                state[index] = typeof value === "function" ? value(state[index]) : value;
+            }];
         },
         useMemo: callback => callback(),
         useRef: current => ({current}),
-        useEffect() {},
+        useEffect: callback => effects.push(callback),
         useLayoutEffect() {}
+    };
+    const window = {
+        requestAnimationFrame(callback) {
+            frames.set(++nextFrame, callback);
+            return nextFrame;
+        },
+        cancelAnimationFrame: id => frames.delete(id)
     };
     const { createDiscordAdapter, createPanel } = vm.runInNewContext(
         fs.readFileSync(filename, "utf8") + "\n({ createDiscordAdapter, createPanel })",
-        { module: {}, BdApi: {React} },
+        {module: {}, BdApi: {React}, window, queueMicrotask},
         {filename}
     );
-    const stores = {
-        SelectedGuildStore: {getGuildId: () => "guild"},
-        GuildRoleStore: {getSortedRoles: () => roles}
-    };
-    const api = {Webpack: {getStore: name => stores[name], getByKeys: () => undefined}};
-    const Panel = createPanel(api, createDiscordAdapter(api));
-    const preferences = {roleId: selectedId, favoriteRoleIds: ["1002"], excluded: {}, excludedCategories: {}};
+    const api = {Webpack: {getStore: name => stores[name], getByKeys: () => voiceConnect}};
+    const adapter = createDiscordAdapter(api);
+    const Panel = createPanel(api, adapter);
     function renderChildren(node) {
         if (Array.isArray(node)) return node.map(renderChildren);
         if (node === null || typeof node !== "object") return node;
@@ -51,8 +59,30 @@ function openRolePicker(selectedId) {
     }
     const render = () => {
         cursor = 0;
+        effects.length = 0;
         return renderChildren(Panel({guildId: "guild", preferences}));
     };
+    render();
+    return {
+        adapter,
+        render,
+        runEffects: () => effects.map(effect => effect()),
+        flushFrames() {
+            const queued = [...frames.values()];
+            frames.clear();
+            queued.forEach(callback => callback());
+            return queued.length;
+        }
+    };
+}
+
+function openRolePicker(selectedId) {
+    const stores = {
+        SelectedGuildStore: {getGuildId: () => "guild"},
+        GuildRoleStore: {getSortedRoles: () => roles}
+    };
+    const preferences = {roleId: selectedId, favoriteRoleIds: ["1002"], excluded: {}, excludedCategories: {}};
+    const {render} = mountPanel(stores, preferences);
     find(render(), node => hasClass(node, "bomzhikhi-role-button")).props.onClick();
     const panel = render();
 
@@ -120,4 +150,53 @@ test("uploaded role icons use the Discord CDN in the picker and selected role", 
     find(picker.selected, node => node.type === "img").props.onError();
     assert.match(text(picker.selected), /Роль без видимого названия.*1004/);
     assert.equal(find(picker.selected, node => node.type === "img"), undefined);
+});
+
+test("voice channel rows show total occupancy, capacity, and store updates", async t => {
+    const limited = {id: "limited", type: 2, guild_id: "guild", name: "Limited", userLimit: 4};
+    const unlimited = {id: "unlimited", type: 2, guild_id: "guild", name: "Unlimited", user_limit: 0};
+    const snakeLimit = {id: "snake-limit", type: 2, guild_id: "guild", name: "Snake limit", user_limit: 8};
+    const activeUsers = {
+        limited: ["matching", "excluded", "another-role", "self"],
+        unlimited: ["matching", "another-role"],
+        "snake-limit": ["matching"]
+    };
+    const listeners = new Set();
+    const stores = {
+        SelectedGuildStore: {getGuildId: () => "guild"},
+        SelectedChannelStore: {getVoiceChannelId: () => "elsewhere"},
+        GuildRoleStore: {getSortedRoles: () => roles},
+        GuildChannelStore: {getChannels: () => ({VOCAL: [limited, unlimited, snakeLimit].map(channel => ({channel}))})},
+        ChannelStore: {getChannel: () => undefined},
+        VoiceStateStore: {
+            getVoiceStatesForChannel: id => activeUsers[id].map(userId => ({userId})),
+            addChangeListener: callback => listeners.add(callback),
+            removeChangeListener: callback => listeners.delete(callback)
+        },
+        GuildMemberStore: {getMember: (_, id) => ({roles: id === "another-role" ? [] : ["1005"]})},
+        PermissionStore: {can: permission => permission !== 1n << 24n},
+        UserStore: {getCurrentUser: () => ({id: "self"}), getUser: id => ({username: id})}
+    };
+    const preferences = {roleId: "1005", favoriteRoleIds: [], excluded: {excluded: "excluded"}, excludedCategories: {}};
+    const {adapter, render, runEffects, flushFrames} = mountPanel(stores, preferences, {handleVoiceConnect() {}});
+    const cleanup = runEffects();
+    t.after(() => cleanup.forEach(callback => callback?.()));
+    flushFrames();
+    const row = id => find(render(), node => hasClass(node, "bomzhikhi-channel") && node.props.key === id);
+    const occupancy = id => text(find(row(id), node => hasClass(node, "bomzhikhi-channel-occupancy")));
+
+    const [result] = adapter.getChannels("guild", "1005", new Set(["excluded"]), new Set());
+    assert.deepEqual([result.occupantCount, result.userLimit, result.members.length], [4, 4, 1]);
+    assert.equal(occupancy("limited"), "4 из 4");
+    assert.match(text(row("limited")), /Вход недоступен/);
+    assert.equal(text(find(row("limited"), node => hasClass(node, "bomzhikhi-member-name"))), "matching");
+    assert.equal(occupancy("unlimited"), "2 · без лимита");
+    assert.equal(occupancy("snake-limit"), "1 из 8");
+
+    activeUsers.limited = activeUsers.limited.filter(id => id !== "another-role");
+    for (const notify of listeners) notify();
+    await Promise.resolve();
+    assert.equal(flushFrames(), 1);
+    assert.equal(occupancy("limited"), "3 из 4");
+    assert.match(text(row("limited")), /Подключиться/);
 });
