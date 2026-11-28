@@ -31,7 +31,16 @@ function mountPanel(stores, preferences, voiceConnect) {
                 state[index] = typeof value === "function" ? value(state[index]) : value;
             }];
         },
-        useMemo: callback => callback(),
+        useMemo(callback, dependencies) {
+            const index = cursor++;
+            const previous = state[index];
+            if (previous && dependencies.every((value, position) => Object.is(value, previous.dependencies[position]))) {
+                return previous.value;
+            }
+            const value = callback();
+            state[index] = {dependencies, value};
+            return value;
+        },
         useRef: current => ({current}),
         useEffect: callback => effects.push(callback),
         useLayoutEffect() {}
@@ -174,7 +183,7 @@ test("voice channel rows show total occupancy, capacity, and store updates", asy
             removeChangeListener: callback => listeners.delete(callback)
         },
         GuildMemberStore: {getMember: (_, id) => ({roles: id === "another-role" ? [] : ["1005"]})},
-        PermissionStore: {can: permission => permission !== 1n << 24n},
+        PermissionStore: {can: permission => permission !== (1n << 24n)},
         UserStore: {getCurrentUser: () => ({id: "self"}), getUser: id => ({username: id})}
     };
     const preferences = {roleId: "1005", favoriteRoleIds: [], excluded: {excluded: "excluded"}, excludedCategories: {}};
@@ -196,6 +205,7 @@ test("voice channel rows show total occupancy, capacity, and store updates", asy
     activeUsers.limited = activeUsers.limited.filter(id => id !== "another-role");
     for (const notify of listeners) notify();
     await Promise.resolve();
+    assert.equal(occupancy("limited"), "4 из 4");
     assert.equal(flushFrames(), 1);
     assert.equal(occupancy("limited"), "3 из 4");
     assert.match(text(row("limited")), /Подключиться/);
