@@ -51,7 +51,9 @@ function createReleaseUpdater(api, meta, isEnabled) {
     async function check(signal) {
         const options = {signal, timeout: 15000};
         const response = await api.Net.fetch(RELEASE_API, {
-            ...options, headers: {Accept: "application/vnd.github+json"}, redirect: "error"
+            ...options,
+            headers: {Accept: "application/vnd.github+json", "User-Agent": "Bomzhikhi-BetterDiscord"},
+            redirect: "error"
         });
         if (response.status === 404) return;
         if (!response.ok) throw new Error(`GitHub Releases: HTTP ${response.status}`);

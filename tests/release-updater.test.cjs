@@ -65,7 +65,10 @@ function setup(t, {tagVersion = next, source = addon(tagVersion), filename = ass
         Net: {
             async fetch(url, options) {
                 requests.push(url);
-                if (url === releaseApi) return new Response(JSON.stringify(release));
+                if (url === releaseApi) {
+                    assert.equal(new Headers(options.headers).get("User-Agent"), "Bomzhikhi-BetterDiscord");
+                    return new Response(JSON.stringify(release));
+                }
                 if (fetchAsset) return fetchAsset(options);
                 return new Response(source);
             }
