@@ -10,20 +10,31 @@ const releaseApi = "https://api.github.com/repos/Le-Who/Bomzhikhi/releases/lates
 const assetName = "Bomzhikhi.plugin.js";
 const current = "1.4.0";
 const next = "1.10.0";
+const fourHours = 4 * 60 * 60 * 1000;
 
 function addon(version, body = "module.exports = class { start() {} stop() {} }") {
     return `/**\r\n * @name Бомжихи\r\n * @version ${version}\r\n */\r\n${body}\r\n`;
 }
 
+async function settle(callback) {
+    await callback();
+    await new Promise(resolve => setImmediate(resolve));
+}
+
 function setup(t, {tagVersion = next, source = addon(tagVersion), filename = assetName, failReload = false,
-    updateAsset = () => {}, updateRelease = () => {}, fetchAsset} = {}) {
+    automaticUpdates = true, updateAsset = () => {}, updateRelease = () => {}, fetchRelease, fetchAsset} = {}) {
     const folder = fs.mkdtempSync(path.join(os.tmpdir(), "bomzhikhi-update-"));
-    t.after(() => fs.rmSync(folder, {recursive: true, force: true}));
+    let plugin;
+    t.after(() => {
+        plugin?.stop();
+        fs.rmSync(folder, {recursive: true, force: true});
+    });
     const installedPath = path.join(folder, filename);
     const original = addon(current);
     fs.writeFileSync(installedPath, original);
-    const store = new Map();
+    const store = new Map(Object.entries({automaticUpdates, guildPreferences: {}}));
     const requests = [];
+    const reloads = [];
     const warnings = [];
     const toasts = [];
     const release = {
@@ -41,21 +52,19 @@ function setup(t, {tagVersion = next, source = addon(tagVersion), filename = ass
 
     let loaded = {version: current, instance: {}};
     let enabled = true;
+    let now = Date.now();
     let launchCheck;
-    const file = path.join(__dirname, "..", assetName);
-    const createUpdater = vm.runInNewContext(fs.readFileSync(file, "utf8") + "\ncreateReleaseUpdater", {
-        module: {}, require, TextDecoder, AbortController,
-        queueMicrotask: callback => { launchCheck = callback; },
-        setInterval() { return 1; },
-        clearInterval() {}
-    }, {filename: file});
+    const timers = new Map();
     const api = {
+        Webpack: {getStore() {}, getByKeys() {}},
+        DOM: {addStyle() {}, removeStyle() {}},
         Data: {load: key => store.get(key), save: (key, value) => store.set(key, value)},
         Plugins: {
             folder,
             get: () => loaded,
             isEnabled: () => enabled,
-            reload: () => {
+            reload: filename => {
+                reloads.push(filename);
                 const version = /@version ([^\r\n]+)/.exec(fs.readFileSync(installedPath, "utf8"))[1];
                 enabled = !(failReload && version !== current);
                 loaded = {version, instance: enabled ? {} : undefined};
@@ -67,21 +76,151 @@ function setup(t, {tagVersion = next, source = addon(tagVersion), filename = ass
                 requests.push(url);
                 if (url === releaseApi) {
                     assert.equal(new Headers(options.headers).get("User-Agent"), "Bomzhikhi-BetterDiscord");
+                    if (fetchRelease) return fetchRelease(release);
                     return new Response(JSON.stringify(release));
                 }
                 if (fetchAsset) return fetchAsset(options);
                 return new Response(source);
             }
         },
-        UI: {showToast: text => toasts.push(text)},
+        UI: {buildSettingsPanel: panel => panel, showToast: (text, options) => toasts.push({text, ...options})},
         Logger: {warn: (...args) => warnings.push(args)}
     };
 
-    const updater = createUpdater(api, {filename, version: current, name: "Бомжихи"}, () => store.get("enabled") !== false);
-    updater.start();
-    t.after(() => updater.stop());
-    return {updater, run: () => launchCheck(), installedPath, original, source, api, store, requests, warnings, toasts};
+    const file = path.join(__dirname, "..", assetName);
+    const Plugin = vm.runInNewContext(fs.readFileSync(file, "utf8") + "\nmodule.exports", {
+        module: {}, require, TextDecoder, AbortController,
+        BdApi: class { static React = {}; constructor() { return api; } },
+        Date: class extends Date { static now() { return now; } },
+        document: {body: {}, createElement: () => ({setAttribute() {}, remove() {}})},
+        window: {addEventListener() {}, removeEventListener() {}},
+        MutationObserver: class { observe() {} disconnect() {} },
+        queueMicrotask: callback => { launchCheck = callback; },
+        setInterval(callback, delay) {
+            const id = Symbol();
+            timers.set(id, {callback, delay});
+            return id;
+        },
+        clearInterval: id => timers.delete(id)
+    }, {filename: file});
+    const meta = {filename, version: current, name: "Бомжихи"};
+    plugin = new Plugin(meta);
+    plugin.start();
+    return {
+        plugin, installedPath, original, source, api, store, requests, reloads, warnings, toasts,
+        get now() { return now; },
+        get intervals() { return [...timers.values()].map(timer => timer.delay); },
+        run: () => settle(launchCheck),
+        async tick(elapsed = 0) {
+            now += elapsed;
+            await Promise.all([...timers.values()].map(({callback}) => settle(callback)));
+        },
+        toggleAutomatic: value => plugin.getSettingsPanel().onChange(null, "automaticUpdates", value)
+    };
 }
+
+function manualCheck(plugin) {
+    const settings = plugin.getSettingsPanel();
+    const button = settings.settings.find(setting => setting.type === "button" && setting.children === "Проверить обновления");
+    assert.ok(button, "expected a manual update button");
+    assert.ok(!button.disabled, "expected the manual update button to be enabled");
+    return settle(() => button.onClick());
+}
+
+function pauseDownload() {
+    let reportStart;
+    let finish;
+    const signals = [];
+    const started = new Promise(resolve => { reportStart = resolve; });
+    const finished = new Promise(resolve => { finish = resolve; });
+    return {
+        started, finish, signals,
+        async fetchAsset({signal}) {
+            signals.push(signal);
+            reportStart();
+            await finished;
+            return new Response(addon(next));
+        }
+    };
+}
+
+test("plugin settings offer a manual update check that bypasses cooldown with automatic updates off", async t => {
+    const env = setup(t, {automaticUpdates: false});
+    env.store.set("lastReleaseCheck", env.now);
+
+    await manualCheck(env.plugin);
+
+    assert.equal(env.requests.length, 2);
+    assert.deepEqual(env.reloads, [assetName]);
+    assert.equal(fs.readFileSync(env.installedPath, "utf8"), env.source);
+    assert.equal(env.store.get("automaticUpdates"), false);
+    assert.deepEqual(env.intervals, []);
+    assert.equal(env.toasts[0].type, "info");
+    assert.match(env.toasts[0].text, /Проверяем обновления/);
+    assert.equal(env.toasts[0].forceShow, true);
+    assert.equal(env.toasts.at(-1).type, "success");
+    assert.ok(env.toasts.at(-1).text.includes(next));
+    assert.equal(env.toasts.at(-1).forceShow, true);
+});
+
+test("a manual check reports a request error and can immediately retry to confirm the installed version", async t => {
+    let fail = true;
+    const env = setup(t, {
+        automaticUpdates: false,
+        tagVersion: current,
+        fetchRelease: release => fail ? new Response(null, {status: 503}) : new Response(JSON.stringify(release))
+    });
+
+    await manualCheck(env.plugin);
+    assert.equal(env.toasts.at(-1).type, "error");
+    assert.match(env.toasts.at(-1).text, /Не удалось/);
+
+    fail = false;
+    await manualCheck(env.plugin);
+    assert.equal(env.toasts.at(-1).type, "info");
+    assert.match(env.toasts.at(-1).text, /актуальная версия/);
+    assert.deepEqual(env.requests, [releaseApi, releaseApi]);
+    assert.deepEqual(env.reloads, []);
+});
+
+test("manual clicks join an active automatic check and install once after automatic updates are turned off", async t => {
+    const download = pauseDownload();
+    const env = setup(t, {fetchAsset: download.fetchAsset});
+    const background = env.run();
+    await download.started;
+
+    const first = manualCheck(env.plugin);
+    const second = manualCheck(env.plugin);
+    env.toggleAutomatic(false);
+    download.finish();
+    await Promise.all([background, first, second]);
+
+    assert.deepEqual(download.signals.map(signal => signal.aborted), [false]);
+    assert.equal(env.requests.length, 2);
+    assert.deepEqual(env.reloads, [assetName]);
+    assert.deepEqual(env.toasts.map(toast => toast.type), ["info", "success"]);
+    assert.deepEqual(env.intervals, []);
+});
+
+test("automatic checks retain the background cooldown and resume when re-enabled", async t => {
+    const env = setup(t, {tagVersion: current});
+    assert.deepEqual(env.intervals, [fourHours]);
+    await env.run();
+    await env.tick(fourHours - 1);
+    assert.deepEqual(env.requests, [releaseApi]);
+    await env.tick(1);
+    assert.deepEqual(env.requests, [releaseApi, releaseApi]);
+    assert.deepEqual(env.toasts, []);
+
+    env.toggleAutomatic(false);
+    assert.deepEqual(env.intervals, []);
+    await env.tick(fourHours);
+    assert.equal(env.requests.length, 2);
+    env.toggleAutomatic(true);
+    assert.deepEqual(env.intervals, [fourHours]);
+    await env.run();
+    assert.deepEqual(env.requests, [releaseApi, releaseApi, releaseApi]);
+});
 
 test("installs the verified uploaded asset in the actual loaded filename once", async t => {
     const env = setup(t, {filename: "Bomzhikhi (1).plugin.js", source: "\uFEFF" + addon(next)});
@@ -136,24 +275,29 @@ test("restores and re-enables the old plugin if the release fails to start", asy
     assert.equal(env.toasts.length, 0);
 });
 
-test("disabling during download aborts the request and prevents replacement", async t => {
-    let finishDownload;
-    let downloadStarted;
-    const started = new Promise(resolve => { downloadStarted = resolve; });
-    const env = setup(t, {fetchAsset({signal}) {
-        return new Promise(resolve => {
-            finishDownload = () => {
-                assert.equal(signal.aborted, true);
-                resolve(new Response(addon(next)));
-            };
-            downloadStarted();
-        });
-    }});
+test("turning off automatic updates during a background download aborts it and prevents replacement", async t => {
+    const download = pauseDownload();
+    const env = setup(t, {fetchAsset: download.fetchAsset});
     const check = env.run();
-    await started;
-    env.updater.stop();
-    finishDownload();
+    await download.started;
+    env.toggleAutomatic(false);
+    download.finish();
     await check;
+    assert.deepEqual(download.signals.map(signal => signal.aborted), [true]);
     assert.equal(fs.readFileSync(env.installedPath, "utf8"), env.original);
     assert.equal(fs.existsSync(env.installedPath + ".previous"), false);
+});
+
+test("stopping the plugin during a manual download aborts it and prevents replacement", async t => {
+    const download = pauseDownload();
+    const env = setup(t, {automaticUpdates: false, fetchAsset: download.fetchAsset});
+    const check = manualCheck(env.plugin);
+    await download.started;
+    env.plugin.stop();
+    download.finish();
+    await check;
+    assert.deepEqual(download.signals.map(signal => signal.aborted), [true]);
+    assert.equal(fs.readFileSync(env.installedPath, "utf8"), env.original);
+    assert.equal(fs.existsSync(env.installedPath + ".previous"), false);
+    assert.deepEqual(env.toasts.map(toast => toast.type), ["info"]);
 });

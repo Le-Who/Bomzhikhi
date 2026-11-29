@@ -2,7 +2,7 @@
  * @name Бомжихи
  * @author Codex
  * @description Голосовые каналы по роли участников. Быстрое подключение, избранные роли и исключения для участников и категорий.
- * @version 1.4.3
+ * @version 1.4.4
  * @source https://github.com/Le-Who/Bomzhikhi
  */
 
@@ -30,7 +30,7 @@ function updateMetadataMatches(source, version) {
         fields.some(([, key, value]) => key === "version" && value.trim() === version);
 }
 
-function createReleaseUpdater(api, meta, isEnabled) {
+function createReleaseUpdater(api, meta, isAutomaticEnabled) {
     const filename = meta?.filename;
     const installed = meta?.version;
     if (meta?.name !== PLUGIN_NAME || typeof installed !== "string" || !STABLE_VERSION.test(installed) ||
@@ -40,30 +40,34 @@ function createReleaseUpdater(api, meta, isEnabled) {
     const path = require("path");
     const filenamePath = path.join(api.Plugins.folder, filename);
     const backupPath = filenamePath + ".previous";
-    let controller;
+    let activeCheck;
     let timer;
+    let stopped = false;
 
-    function canInstall(signal) {
-        return !signal.aborted && isEnabled() && api.Plugins.isEnabled(filename) &&
+    function canInstall({controller, manual}) {
+        return !controller.signal.aborted && (manual || isAutomaticEnabled()) && api.Plugins.isEnabled(filename) &&
             api.Plugins.get(filename)?.version === installed;
     }
 
-    async function check(signal) {
+    async function check(request) {
+        const {signal} = request.controller;
         const options = {signal, timeout: 15000};
         const response = await api.Net.fetch(RELEASE_API, {
             ...options,
             headers: {Accept: "application/vnd.github+json", "User-Agent": "Bomzhikhi-BetterDiscord"},
             redirect: "error"
         });
-        if (response.status === 404) return;
+        if (response.status === 404) return "no-release";
         if (!response.ok) throw new Error(`GitHub Releases: HTTP ${response.status}`);
         const release = await response.json();
         const tag = release?.tag_name;
         if (release?.draft !== false || release?.prerelease !== false ||
-            typeof tag !== "string" || !tag.startsWith("v")) return;
+            typeof tag !== "string" || !tag.startsWith("v")) return "no-release";
         const version = tag.slice(1);
-        if (!newerStableVersion(version, installed) || api.Data.load("rejectedUpdateVersion") === version ||
-            !Array.isArray(release.assets) || !canInstall(signal)) return;
+        if (!STABLE_VERSION.test(version)) return "no-release";
+        if (!newerStableVersion(version, installed)) return "current";
+        if (api.Data.load("rejectedUpdateVersion") === version ||
+            !Array.isArray(release.assets) || !canInstall(request)) return;
 
         const assetUrl = `${UPDATE_REPO}/releases/download/${tag}/${RELEASE_ASSET}`;
         const assets = release.assets.filter(asset => asset?.name === RELEASE_ASSET);
@@ -89,7 +93,7 @@ function createReleaseUpdater(api, meta, isEnabled) {
         if (!updateMetadataMatches(source, version)) throw new Error("Release asset metadata does not match");
         require("vm").compileFunction(source, ["require", "module", "exports", "__filename", "__dirname"]);
 
-        if (!canInstall(signal) || fs.realpathSync(filenamePath) !== path.join(folder, filename) ||
+        if (!canInstall(request) || fs.realpathSync(filenamePath) !== path.join(folder, filename) ||
             fs.readFileSync(filenamePath, "utf8") !== original) return;
         if (fs.existsSync(backupPath)) fs.unlinkSync(backupPath);
         fs.writeFileSync(backupPath, original, {flag: "wx"});
@@ -108,40 +112,81 @@ function createReleaseUpdater(api, meta, isEnabled) {
             if (!api.Plugins.isEnabled(filename)) api.Plugins.enable(filename);
             api.Data.save("rejectedUpdateVersion", version);
             api.Logger?.warn("Восстановлена предыдущая версия Бомжихи", error);
-            return;
+            return "restored";
         }
-        api.UI.showToast?.(`Бомжихи обновлены до версии ${version}`, {type: "success"});
+        api.UI.showToast?.(`Бомжихи обновлены до версии ${version}`, {type: "success", forceShow: request.manual});
+        return "installed";
     }
 
-    async function run() {
-        if (controller || timer === undefined) return;
-        const signalOwner = new AbortController();
-        controller = signalOwner;
+    function showCheckError() {
+        api.UI.showToast?.("Не удалось проверить или установить обновление Бомжих.", {type: "error", forceShow: true});
+    }
+
+    async function checkForUpdates(request) {
+        const {signal} = request.controller;
         try {
-            if (!canInstall(signalOwner.signal)) return;
-            const lastCheck = api.Data.load("lastReleaseCheck");
+            if (!canInstall(request)) {
+                if (request.manual) showCheckError();
+                return;
+            }
             const now = Date.now();
-            if (typeof lastCheck === "number" && now >= lastCheck && now - lastCheck < UPDATE_INTERVAL) return;
+            if (!request.manual) {
+                const lastCheck = api.Data.load("lastReleaseCheck");
+                if (typeof lastCheck === "number" && now >= lastCheck && now - lastCheck < UPDATE_INTERVAL) return;
+            }
             api.Data.save("lastReleaseCheck", now);
-            await check(signalOwner.signal);
+            const result = await check(request);
+            if (!request.manual || result === "installed" || (signal.aborted && result !== "restored")) return;
+            if (result === "current" || result === "no-release") {
+                const message = result === "current"
+                    ? "Установлена актуальная версия плагина «Бомжихи»."
+                    : "Новых стабильных версий плагина «Бомжихи» нет.";
+                api.UI.showToast?.(message, {type: "info", forceShow: true});
+            } else {
+                showCheckError();
+            }
         } catch (error) {
-            if (!signalOwner.signal.aborted) api.Logger?.warn("Не удалось обновить Бомжихи", error);
+            if (signal.aborted) return;
+            api.Logger?.warn("Не удалось обновить Бомжихи", error);
+            if (request.manual) showCheckError();
         } finally {
-            if (controller === signalOwner) controller = null;
+            activeCheck = null;
         }
+    }
+
+    function run(manual = false) {
+        if (stopped || (!manual && timer === undefined)) return;
+        if (activeCheck?.controller.signal.aborted) return activeCheck.done.then(() => run(manual));
+
+        const request = activeCheck ?? {controller: new AbortController(), manual: false};
+        if (manual && !request.manual) {
+            request.manual = true;
+            api.UI.showToast?.("Проверяем обновления Бомжих…", {type: "info", forceShow: true});
+        }
+        if (!activeCheck) {
+            activeCheck = request;
+            request.done = checkForUpdates(request);
+        }
+        return request.done;
+    }
+
+    function stopAutomatic() {
+        clearInterval(timer);
+        timer = undefined;
+        if (stopped || !activeCheck?.manual) activeCheck?.controller.abort();
     }
 
     return {
         start() {
-            if (timer !== undefined) return;
+            if (stopped || timer !== undefined) return;
             timer = setInterval(run, UPDATE_INTERVAL);
             queueMicrotask(run);
         },
+        stopAutomatic,
+        checkNow: () => run(true),
         stop() {
-            clearInterval(timer);
-            timer = undefined;
-            controller?.abort();
-            controller = null;
+            stopped = true;
+            stopAutomatic();
         }
     };
 }
@@ -1250,7 +1295,7 @@ module.exports = class Bomzhikhi {
         }
         try {
             this.releaseUpdater = createReleaseUpdater(this.api, this.meta,
-                () => Boolean(this.api) && this.api.Data.load("automaticUpdates") !== false);
+                () => this.api.Data.load("automaticUpdates") !== false);
             if (this.api.Data.load("automaticUpdates") !== false) this.releaseUpdater?.start();
         } catch (error) {
             this.api.Logger?.warn("Не удалось запустить проверку обновлений", error);
@@ -1260,20 +1305,32 @@ module.exports = class Bomzhikhi {
     getSettingsPanel() {
         const api = this.api ?? new BdApi("Bomzhikhi");
         return api.UI.buildSettingsPanel({
-            settings: [{
-                type: "switch",
-                id: "automaticUpdates",
-                name: "Автоматические обновления",
-                note: "Проверять GitHub Releases и устанавливать новые стабильные версии плагина.",
-                value: api.Data.load("automaticUpdates") !== false
-            }],
+            settings: [
+                {
+                    type: "switch",
+                    id: "automaticUpdates",
+                    name: "Автоматические обновления",
+                    note: "Проверять GitHub Releases и устанавливать новые стабильные версии плагина.",
+                    value: api.Data.load("automaticUpdates") !== false
+                },
+                {
+                    type: "button",
+                    id: "checkUpdates",
+                    name: "Проверка обновлений",
+                    note: "Проверить GitHub Releases и установить новый стабильный выпуск, если он доступен.",
+                    children: "Проверить обновления",
+                    disabled: !this.releaseUpdater,
+                    onClick: () => this.releaseUpdater?.checkNow()
+                }
+            ],
             onChange: (_category, id, enabled) => {
+                if (id !== "automaticUpdates") return;
                 api.Data.save(id, enabled);
                 if (enabled) {
                     api.Data.save("lastReleaseCheck", 0);
                     this.releaseUpdater?.start();
                 } else {
-                    this.releaseUpdater?.stop();
+                    this.releaseUpdater?.stopAutomatic();
                 }
             }
         });
