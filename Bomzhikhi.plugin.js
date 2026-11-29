@@ -2,7 +2,7 @@
  * @name Бомжихи
  * @author Codex
  * @description Голосовые каналы по роли участников. Быстрое подключение, избранные роли и исключения для участников и категорий.
- * @version 1.4.2
+ * @version 1.4.3
  * @source https://github.com/Le-Who/Bomzhikhi
  */
 
@@ -312,19 +312,26 @@ function createDiscordAdapter(api) {
         const selfId = users?.getCurrentUser?.()?.id;
         if (!selfId) return [];
         const currentChannelId = selectedChannel?.getVoiceChannelId?.();
+        const candidates = getVoiceCandidates(guildId);
+        const currentChannel = currentChannelId
+            ? channels?.getChannel?.(currentChannelId) ?? candidates.find(channel => channel?.id === currentChannelId)
+            : null;
+        const voiceChannels = currentChannel
+            ? [currentChannel, ...candidates.filter(channel => channel?.id !== currentChannelId)]
+            : candidates;
         const results = [];
 
-        for (const channel of getVoiceCandidates(guildId)) {
+        for (const channel of voiceChannels) {
             if (isExcludedCategory(channel, excludedCategoryIds) || !isVisibleVoice(channel, guildId)) continue;
+            const connected = currentChannelId === channel.id;
             const occupants = getVoiceUserIds(channel.id);
             const matches = getMatchingOccupants(guildId, roleId, occupants, selfId, excludedIds);
-            if (!matches.length) continue;
+            if (!connected && !matches.length) continue;
             const members = matches.map(({id, member}) => {
                 const user = users?.getUser?.(id);
                 return {id, name: member?.nick || user?.globalName || user?.username || id};
             });
             const category = getVisibleCategory(guildId, channel.parent_id);
-            const connected = currentChannelId === channel.id;
             const occupantCount = occupants.size;
             const userLimit = getUserLimit(channel);
             results.push({
@@ -636,6 +643,7 @@ body:has([aria-modal="true"]:not(#bomzhikhi-root *, [hidden], [aria-hidden="true
     border-radius: 8px;
     background: var(--bomzhikhi-surface);
 }
+#bomzhikhi-root .bomzhikhi-channel-group + .bomzhikhi-channel-group { margin-top: 12px; }
 #bomzhikhi-root .bomzhikhi-channel-title { margin: 0; font-size: inherit; font-weight: 650; }
 #bomzhikhi-root .bomzhikhi-channel-header { position: relative; display: flex; align-items: flex-start; gap: 10px; }
 #bomzhikhi-root .bomzhikhi-channel-heading { flex: 1; min-width: 0; }
@@ -777,7 +785,8 @@ function createPanel(api, adapter) {
             if (!selectedRole) return [];
             return adapter.getChannels(guildId, roleId, new Set(Object.keys(excluded)), excludedCategoryIds);
         }, [guildId, roleId, selectedRole, excluded, excludedCategoryIds, revision, manualRefresh]);
-        const channels = useMemo(() => [...matchingChannels].sort(channelSort === "name"
+        const currentChannel = matchingChannels.find(channel => channel.connected);
+        const otherChannels = useMemo(() => matchingChannels.filter(channel => !channel.connected).sort(channelSort === "name"
             ? compareByName
             : (a, b) => Number(b.joinable) - Number(a.joinable) || compareByName(a, b)
         ), [matchingChannels, channelSort]);
@@ -946,6 +955,42 @@ function createPanel(api, adapter) {
         const visibleJoinStatus = joinStatus?.guildId === guildId ? joinStatus : null;
         const exclusionEntries = Object.entries(excluded).sort((a, b) => a[1].localeCompare(b[1], "ru"));
 
+        const renderChannel = (channel, heading) =>
+            h(channel.connected ? "div" : "li", { key: channel.id, className: "bomzhikhi-channel" },
+                h("div", { className: "bomzhikhi-channel-header" },
+                    h("div", { className: "bomzhikhi-channel-heading" },
+                        h(heading, { className: "bomzhikhi-channel-title" },
+                            h("span", { className: "bomzhikhi-channel-name bomzhikhi-channel-label" }, channel.name)),
+                        channel.category && h("p", { className: "bomzhikhi-muted bomzhikhi-channel-category" }, channel.category),
+                        h("p", { className: "bomzhikhi-muted bomzhikhi-channel-occupancy" },
+                            channel.userLimit > 0
+                                ? `${channel.occupantCount} из ${channel.userLimit}`
+                                : `${channel.occupantCount} · без лимита`)),
+                    channel.connected || !channel.joinable
+                        ? h("span", {
+                            className: "bomzhikhi-tag bomzhikhi-muted",
+                            "data-state": channel.connected ? "connected" : "unavailable"
+                        }, channel.connected ? "Вы здесь" : "Вход недоступен")
+                        : h("button", {
+                            type: "button", className: "bomzhikhi-button bomzhikhi-channel-button",
+                            "aria-label": `Подключиться к каналу «${channel.name}»`,
+                            "aria-disabled": visibleJoinStatus?.pending || undefined,
+                            onClick: () => join(channel)
+                        }, "Подключиться")),
+                channel.members.length
+                    ? h("ul", { className: "bomzhikhi-members", "aria-label": `Участники канала «${channel.name}»` },
+                        channel.members.map(member => h("li", { key: member.id, className: "bomzhikhi-member" },
+                            h("span", { className: "bomzhikhi-member-name" }, member.name),
+                            h("button", {
+                                type: "button", className: "bomzhikhi-button",
+                                "aria-label": `Исключить из результатов: ${member.name}`,
+                                onClick: () => {
+                                    resultsRef.current?.focus();
+                                    onExclude(member);
+                                }
+                            }, "Исключить"))))
+                    : h("p", { className: "bomzhikhi-muted", role: "status" }, "Здесь нет участников, подходящих под фильтры."));
+
         return h("section", {
             className: "bomzhikhi-panel", role: "dialog", "aria-labelledby": "bomzhikhi-title",
             tabIndex: -1, ref: panelRef, onKeyDown: handleEscape
@@ -1045,43 +1090,21 @@ function createPanel(api, adapter) {
                 visibleJoinStatus && h("p", {
                     className: visibleJoinStatus.pending ? "bomzhikhi-muted" : "bomzhikhi-muted bomzhikhi-error", role: "status"
                 }, visibleJoinStatus.text),
-                !problem && !channels.length && h("p", { className: "bomzhikhi-muted", role: "status" },
+                !problem && !currentChannel && !otherChannels.length && h("p", { className: "bomzhikhi-muted", role: "status" },
                     !roles.length ? "Роли сервера пока недоступны."
                         : !selectedRole ? (roleId ? "Сохранённая роль недоступна. Выберите другую." : "Выберите роль, чтобы увидеть её участников в голосовых каналах.")
                         : "Сейчас в доступных каналах нет участников с этой ролью."),
-                channels.length > 0 && h("ul", { className: "bomzhikhi-channels" }, channels.map(channel =>
-                    h("li", { key: channel.id, className: "bomzhikhi-channel" },
-                        h("div", { className: "bomzhikhi-channel-header" },
-                            h("div", { className: "bomzhikhi-channel-heading" },
-                                h("h4", { className: "bomzhikhi-channel-title" },
-                                    h("span", { className: "bomzhikhi-channel-name bomzhikhi-channel-label" }, channel.name)),
-                                channel.category && h("p", { className: "bomzhikhi-muted bomzhikhi-channel-category" }, channel.category),
-                                h("p", { className: "bomzhikhi-muted bomzhikhi-channel-occupancy" },
-                                    channel.userLimit > 0
-                                        ? `${channel.occupantCount} из ${channel.userLimit}`
-                                        : `${channel.occupantCount} · без лимита`)),
-                            channel.connected || !channel.joinable
-                                ? h("span", {
-                                    className: "bomzhikhi-tag bomzhikhi-muted",
-                                    "data-state": channel.connected ? "connected" : "unavailable"
-                                }, channel.connected ? "Вы здесь" : "Вход недоступен")
-                                : h("button", {
-                                    type: "button", className: "bomzhikhi-button bomzhikhi-channel-button",
-                                    "aria-label": `Подключиться к каналу «${channel.name}»`,
-                                    "aria-disabled": visibleJoinStatus?.pending || undefined,
-                                    onClick: () => join(channel)
-                                }, "Подключиться")),
-                        h("ul", { className: "bomzhikhi-members", "aria-label": `Участники канала «${channel.name}»` },
-                            channel.members.map(member => h("li", { key: member.id, className: "bomzhikhi-member" },
-                                h("span", { className: "bomzhikhi-member-name" }, member.name),
-                                h("button", {
-                                    type: "button", className: "bomzhikhi-button",
-                                    "aria-label": `Исключить из результатов: ${member.name}`,
-                                    onClick: () => {
-                                        resultsRef.current?.focus();
-                                        onExclude(member);
-                                    }
-                                }, "Исключить")))))))),
+                currentChannel && h("section", {
+                    className: "bomzhikhi-channel-group", "aria-labelledby": "bomzhikhi-current-channel-heading"
+                },
+                    h("h4", { className: "bomzhikhi-section-title", id: "bomzhikhi-current-channel-heading" }, "Текущий голосовой канал"),
+                    renderChannel(currentChannel, "h5")),
+                otherChannels.length > 0 && h("div", { className: "bomzhikhi-channel-group" },
+                    currentChannel && h("h4", { className: "bomzhikhi-section-title", id: "bomzhikhi-other-channels-heading" }, "Другие каналы"),
+                    h("ul", {
+                        className: "bomzhikhi-channels",
+                        "aria-labelledby": currentChannel ? "bomzhikhi-other-channels-heading" : undefined
+                    }, otherChannels.map(channel => renderChannel(channel, currentChannel ? "h5" : "h4"))))),
             h("details", { className: "bomzhikhi-exclusions" },
                 h("summary", { ref: exclusionsRef }, `Исключённые участники (${exclusionEntries.length})`),
                 exclusionEntries.length

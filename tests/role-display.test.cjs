@@ -16,7 +16,7 @@ const roles = [
     {id: "1006", name: "\u200B"}
 ];
 
-function mountPanel(stores, preferences, voiceConnect) {
+function mountPanel(stores, preferences, voiceConnect, handlers = {}) {
     const state = [];
     const effects = [];
     const frames = new Map();
@@ -69,7 +69,7 @@ function mountPanel(stores, preferences, voiceConnect) {
     const render = () => {
         cursor = 0;
         effects.length = 0;
-        return renderChildren(Panel({guildId: "guild", preferences}));
+        return renderChildren(Panel({guildId: "guild", preferences, ...handlers}));
     };
     render();
     return {
@@ -108,15 +108,13 @@ function hasClass(node, value) {
 }
 
 function find(tree, predicate) {
-    if (typeof tree !== "object" || tree == null) return undefined;
-    if (Array.isArray(tree)) {
-        for (const child of tree) {
-            const match = find(child, predicate);
-            if (match) return match;
-        }
-        return undefined;
-    }
-    return predicate(tree) ? tree : find(tree.children, predicate);
+    return findAll(tree, predicate)[0];
+}
+
+function findAll(tree, predicate) {
+    if (typeof tree !== "object" || tree == null) return [];
+    if (Array.isArray(tree)) return tree.flatMap(child => findAll(child, predicate));
+    return (predicate(tree) ? [tree] : []).concat(findAll(tree.children, predicate));
 }
 
 function text(tree) {
@@ -209,4 +207,141 @@ test("voice channel rows show total occupancy, capacity, and store updates", asy
     assert.equal(flushFrames(), 1);
     assert.equal(occupancy("limited"), "3 из 4");
     assert.match(text(row("limited")), /Подключиться/);
+});
+
+function mountVoiceSearch(t, {includeCurrent = false} = {}) {
+    const current = {id: "current", type: 2, guild_id: "guild", parent_id: "category", name: "Zulu", userLimit: 4};
+    const other = {id: "other", type: 2, guild_id: "guild", name: "Alpha"};
+    const category = {id: "category", type: 4, guild_id: "guild", name: "Category"};
+    const foreign = {...other, id: "foreign", guild_id: "another-guild", name: "Foreign"};
+    const connection = {id: current.id, listed: includeCurrent ? [current, other] : [other]};
+    const occupants = {current: ["matching", "another-role", "self"], other: ["other-match"], foreign: ["matching"]};
+    const listeners = new Set();
+    const voiceCalls = [];
+    const channels = new Map([current, other, category, foreign].map(channel => [channel.id, channel]));
+    const stores = {
+        SelectedGuildStore: {getGuildId: () => "guild"},
+        SelectedChannelStore: {
+            getVoiceChannelId: () => connection.id,
+            addChangeListener: callback => listeners.add(callback),
+            removeChangeListener: callback => listeners.delete(callback)
+        },
+        GuildRoleStore: {getSortedRoles: () => roles},
+        GuildChannelStore: {getChannels: () => ({VOCAL: connection.listed.map(channel => ({channel}))})},
+        ChannelStore: {getChannel: id => channels.get(id)},
+        VoiceStateStore: {getVoiceStatesForChannel: id => (occupants[id] ?? []).map(userId => ({userId}))},
+        GuildMemberStore: {getMember: (_, id) => ({roles: [id === "another-role" ? "1003" : "1005"]})},
+        PermissionStore: {can: () => true},
+        UserStore: {getCurrentUser: () => ({id: "self"}), getUser: id => ({username: id})}
+    };
+    const preferences = {roleId: "1005", channelSort: "name", favoriteRoleIds: [], excluded: {}, excludedCategories: {}};
+    const {render, runEffects, flushFrames} = mountPanel(stores, preferences, {
+        handleVoiceConnect: ({channel}) => voiceCalls.push(channel.id)
+    }, {
+        onExclude: ({id, name}) => { preferences.excluded = {...preferences.excluded, [id]: name}; },
+        onRestore: id => {
+            const excluded = {...preferences.excluded};
+            delete excluded[id];
+            preferences.excluded = excluded;
+        }
+    });
+    const cleanup = runEffects();
+    t.after(() => cleanup.forEach(callback => callback?.()));
+    flushFrames();
+    return {
+        current, other, foreign, connection, preferences, render, voiceCalls,
+        async refresh() {
+            for (const notify of listeners) notify();
+            await Promise.resolve();
+            assert.equal(flushFrames(), 1);
+        }
+    };
+}
+
+function channelNames(panel) {
+    return findAll(panel, node => hasClass(node, "bomzhikhi-channel-name")).map(text);
+}
+
+function currentHeading(panel) {
+    return find(panel, node => /^h[1-6]$/.test(node.type) && text(node) === "Текущий голосовой канал");
+}
+
+function action(panel, label) {
+    return find(panel, node => node.type === "button" && node.props?.["aria-label"] === label);
+}
+
+test("the current voice channel appears above results even when absent from the guild voice list", t => {
+    const {render} = mountVoiceSearch(t);
+    const panel = render();
+
+    assert.ok(currentHeading(panel), "expected the current voice channel section");
+    assert.deepEqual(channelNames(panel), ["Zulu", "Alpha"]);
+    assert.ok(action(panel, "Исключить из результатов: matching"));
+    assert.equal(action(panel, "Подключиться к каналу «Zulu»"), undefined);
+});
+
+test("the current voice channel remains available when excluding and restoring its only matching member", t => {
+    const {render, voiceCalls} = mountVoiceSearch(t, {includeCurrent: true});
+    const excludeMatching = "Исключить из результатов: matching";
+
+    let panel = render();
+    assert.equal(action(panel, "Исключить из результатов: another-role"), undefined);
+    assert.equal(action(panel, "Исключить из результатов: self"), undefined);
+    action(panel, excludeMatching).props.onClick();
+    panel = render();
+    assert.equal(action(panel, excludeMatching), undefined);
+    assert.ok(action(panel, "Вернуть в результаты: matching"));
+    action(panel, "Исключить из результатов: other-match").props.onClick();
+
+    panel = render();
+    assert.deepEqual(channelNames(panel), ["Zulu"]);
+    assert.ok(currentHeading(panel));
+    assert.equal(text(find(panel, node => hasClass(node, "bomzhikhi-channel-occupancy"))), "3 из 4");
+    action(panel, "Вернуть в результаты: matching").props.onClick();
+    panel = render();
+    assert.ok(action(panel, excludeMatching));
+    assert.equal(action(panel, "Вернуть в результаты: matching"), undefined);
+    assert.deepEqual(voiceCalls, []);
+});
+
+test("joining a search result moves it to the current voice section without duplicating it", async t => {
+    const {current, other, connection, render, voiceCalls, refresh} = mountVoiceSearch(t);
+    const joinOther = "Подключиться к каналу «Alpha»";
+    const joinButton = action(render(), joinOther);
+
+    await joinButton.props.onClick();
+    assert.deepEqual(voiceCalls, [other.id]);
+    connection.id = other.id;
+    connection.listed = [current, other];
+    await joinButton.props.onClick();
+    await refresh();
+
+    const panel = render();
+    assert.ok(currentHeading(panel));
+    assert.deepEqual(channelNames(panel), ["Alpha", "Zulu"]);
+    assert.equal(action(panel, joinOther), undefined);
+    assert.ok(action(panel, "Подключиться к каналу «Zulu»"));
+    assert.deepEqual(voiceCalls, [other.id]);
+});
+
+test("the current voice channel respects the selected server, excluded categories, and role selection", async t => {
+    const {current, other, foreign, connection, preferences, render, refresh} = mountVoiceSearch(t);
+
+    connection.id = foreign.id;
+    connection.listed = [other, foreign];
+    await refresh();
+    assert.equal(currentHeading(render()), undefined);
+    assert.deepEqual(channelNames(render()), ["Alpha"]);
+
+    connection.id = current.id;
+    connection.listed = [current, other];
+    preferences.excludedCategories = {category: "Category"};
+    await refresh();
+    assert.equal(currentHeading(render()), undefined);
+    assert.deepEqual(channelNames(render()), ["Alpha"]);
+
+    preferences.excludedCategories = {};
+    preferences.roleId = null;
+    assert.equal(currentHeading(render()), undefined);
+    assert.deepEqual(channelNames(render()), []);
 });
