@@ -163,17 +163,23 @@ test("voice channel rows show total occupancy, capacity, and store updates", asy
     const limited = {id: "limited", type: 2, guild_id: "guild", name: "Limited", userLimit: 4};
     const unlimited = {id: "unlimited", type: 2, guild_id: "guild", name: "Unlimited", user_limit: 0};
     const snakeLimit = {id: "snake-limit", type: 2, guild_id: "guild", name: "Snake limit", user_limit: 8};
+    const blocked = {id: "blocked", type: 2, guild_id: "guild", name: "Blocked", userLimit: 4};
+    const moderator = {id: "moderator", type: 2, guild_id: "guild", name: "Moderator", userLimit: 1};
     const activeUsers = {
         limited: ["matching", "excluded", "another-role", "self"],
         unlimited: ["matching", "another-role"],
-        "snake-limit": ["matching"]
+        "snake-limit": ["matching"],
+        blocked: ["matching"],
+        moderator: ["matching"]
     };
     const listeners = new Set();
     const stores = {
         SelectedGuildStore: {getGuildId: () => "guild"},
         SelectedChannelStore: {getVoiceChannelId: () => "elsewhere"},
         GuildRoleStore: {getSortedRoles: () => roles},
-        GuildChannelStore: {getChannels: () => ({VOCAL: [limited, unlimited, snakeLimit].map(channel => ({channel}))})},
+        GuildChannelStore: {getChannels: () => ({
+            VOCAL: [limited, unlimited, snakeLimit, blocked, moderator].map(channel => ({channel}))
+        })},
         ChannelStore: {getChannel: () => undefined},
         VoiceStateStore: {
             getVoiceStatesForChannel: id => activeUsers[id].map(userId => ({userId})),
@@ -181,7 +187,11 @@ test("voice channel rows show total occupancy, capacity, and store updates", asy
             removeChangeListener: callback => listeners.delete(callback)
         },
         GuildMemberStore: {getMember: (_, id) => ({roles: id === "another-role" ? [] : ["1005"]})},
-        PermissionStore: {can: permission => permission !== (1n << 24n)},
+        PermissionStore: {can: (permission, channel) => {
+            if (permission === (1n << 20n)) return channel !== blocked;
+            if (permission === (1n << 24n)) return channel === moderator;
+            return true;
+        }},
         UserStore: {getCurrentUser: () => ({id: "self"}), getUser: id => ({username: id})}
     };
     const preferences = {roleId: "1005", favoriteRoleIds: [], excluded: {excluded: "excluded"}, excludedCategories: {}};
@@ -192,13 +202,17 @@ test("voice channel rows show total occupancy, capacity, and store updates", asy
     const row = id => find(render(), node => hasClass(node, "bomzhikhi-channel") && node.props.key === id);
     const occupancy = id => text(find(row(id), node => hasClass(node, "bomzhikhi-channel-occupancy")));
 
-    const [result] = adapter.getChannels("guild", "1005", new Set(["excluded"]), new Set());
+    const result = adapter.getChannels("guild", "1005", new Set(["excluded"]), new Set()).find(channel => channel.id === "limited");
     assert.deepEqual([result.occupantCount, result.userLimit, result.members.length], [4, 4, 1]);
     assert.equal(occupancy("limited"), "4 из 4");
-    assert.match(text(row("limited")), /Вход недоступен/);
+    assert.match(text(row("limited")), /Нет мест/);
     assert.equal(text(find(row("limited"), node => hasClass(node, "bomzhikhi-member-name"))), "matching");
     assert.equal(occupancy("unlimited"), "2 · без лимита");
     assert.equal(occupancy("snake-limit"), "1 из 8");
+    assert.equal(occupancy("blocked"), "1 из 4");
+    assert.match(text(row("blocked")), /Вход недоступен/);
+    assert.equal(occupancy("moderator"), "1 из 1");
+    assert.ok(action(row("moderator"), "Подключиться к каналу «Moderator»"));
 
     activeUsers.limited = activeUsers.limited.filter(id => id !== "another-role");
     for (const notify of listeners) notify();
@@ -209,13 +223,21 @@ test("voice channel rows show total occupancy, capacity, and store updates", asy
     assert.match(text(row("limited")), /Подключиться/);
 });
 
-function mountVoiceSearch(t, {includeCurrent = false} = {}) {
-    const current = {id: "current", type: 2, guild_id: "guild", parent_id: "category", name: "Zulu", userLimit: 4};
+function mountVoiceSearch(t, {
+    includeCurrent = false,
+    currentLimit = 4,
+    currentOccupants = ["matching", "another-role", "self"],
+    otherOccupants = ["other-match"],
+    membersWithOtherRole = ["another-role"],
+    uncachedMembers = [],
+    excluded = {}
+} = {}) {
+    const current = {id: "current", type: 2, guild_id: "guild", parent_id: "category", name: "Zulu", userLimit: currentLimit};
     const other = {id: "other", type: 2, guild_id: "guild", name: "Alpha"};
     const category = {id: "category", type: 4, guild_id: "guild", name: "Category"};
     const foreign = {...other, id: "foreign", guild_id: "another-guild", name: "Foreign"};
     const connection = {id: current.id, listed: includeCurrent ? [current, other] : [other]};
-    const occupants = {current: ["matching", "another-role", "self"], other: ["other-match"], foreign: ["matching"]};
+    const occupants = {current: currentOccupants, other: otherOccupants, foreign: ["matching"]};
     const listeners = new Set();
     const voiceCalls = [];
     const channels = new Map([current, other, category, foreign].map(channel => [channel.id, channel]));
@@ -226,16 +248,17 @@ function mountVoiceSearch(t, {includeCurrent = false} = {}) {
             addChangeListener: callback => listeners.add(callback),
             removeChangeListener: callback => listeners.delete(callback)
         },
-        GuildRoleStore: {getSortedRoles: () => roles},
+        GuildRoleStore: {getSortedRoles: () => [{id: "guild", name: "@everyone"}, ...roles]},
         GuildChannelStore: {getChannels: () => ({VOCAL: connection.listed.map(channel => ({channel}))})},
         ChannelStore: {getChannel: id => channels.get(id)},
         VoiceStateStore: {getVoiceStatesForChannel: id => (occupants[id] ?? []).map(userId => ({userId}))},
-        GuildMemberStore: {getMember: (_, id) => ({roles: [id === "another-role" ? "1003" : "1005"]})},
+        GuildMemberStore: {getMember: (_, id) => uncachedMembers.includes(id) ? undefined :
+            {roles: [membersWithOtherRole.includes(id) ? "1003" : "1005"]}},
         PermissionStore: {can: () => true},
         UserStore: {getCurrentUser: () => ({id: "self"}), getUser: id => ({username: id})}
     };
-    const preferences = {roleId: "1005", channelSort: "name", favoriteRoleIds: [], excluded: {}, excludedCategories: {}};
-    const {render, runEffects, flushFrames} = mountPanel(stores, preferences, {
+    const preferences = {roleId: "1005", channelSort: "name", favoriteRoleIds: [], excluded, excludedCategories: {}};
+    const {adapter, render, runEffects, flushFrames} = mountPanel(stores, preferences, {
         handleVoiceConnect: ({channel}) => voiceCalls.push(channel.id)
     }, {
         onExclude: ({id, name}) => { preferences.excluded = {...preferences.excluded, [id]: name}; },
@@ -249,7 +272,7 @@ function mountVoiceSearch(t, {includeCurrent = false} = {}) {
     t.after(() => cleanup.forEach(callback => callback?.()));
     flushFrames();
     return {
-        current, other, foreign, connection, preferences, render, voiceCalls,
+        adapter, current, other, foreign, connection, preferences, render, voiceCalls,
         async refresh() {
             for (const notify of listeners) notify();
             await Promise.resolve();
@@ -269,6 +292,72 @@ function currentHeading(panel) {
 function action(panel, label) {
     return find(panel, node => node.type === "button" && node.props?.["aria-label"] === label);
 }
+
+test("voice rows collapse matching members separately from total channel occupancy", t => {
+    const {render} = mountVoiceSearch(t);
+    const currentRow = find(render(), node => hasClass(node, "bomzhikhi-channel") && node.props.key === "current");
+    const memberDetails = find(currentRow, node => node.type === "details");
+    assert.equal(text(find(currentRow, node => hasClass(node, "bomzhikhi-channel-occupancy"))), "3 из 4");
+    assert.ok(memberDetails, "expected a member disclosure");
+    assert.ok(!memberDetails.props?.open, "the member disclosure starts collapsed");
+    assert.equal(text(find(memberDetails, node => node.type === "summary")).trim(), "Участники с ролью (2)");
+    assert.match(text(memberDetails), /У вас есть эта роль\./);
+    assert.ok(action(memberDetails, "Исключить из результатов: matching"));
+    assert.equal(action(memberDetails, "Исключить из результатов: another-role"), undefined);
+    assert.equal(action(memberDetails, "Исключить из результатов: self"), undefined);
+});
+
+test("a four-of-eight channel reports both role matches when one is excluded", t => {
+    const {adapter, other, preferences, render, voiceCalls} = mountVoiceSearch(t, {
+        currentLimit: 8,
+        currentOccupants: ["matching", "excluded-match", "another-role", "self"],
+        membersWithOtherRole: ["another-role", "self"],
+        excluded: {"excluded-match": "excluded-match", "another-role": "another-role", "other-match": "other-match"}
+    });
+    const currentRow = () => find(render(), node => hasClass(node, "bomzhikhi-channel") && node.props.key === "current");
+    const memberDetails = () => find(currentRow(), node => node.type === "details");
+    const summary = () => text(find(memberDetails(), node => node.type === "summary")).trim();
+
+    assert.equal(text(find(currentRow(), node => hasClass(node, "bomzhikhi-channel-occupancy"))), "4 из 8");
+    assert.match(summary(), /Участники с ролью \(2\).*Исключено:\s*1/);
+    assert.ok(action(memberDetails(), "Исключить из результатов: matching"));
+    for (const id of ["excluded-match", "another-role", "other-match", "self"]) {
+        assert.equal(action(memberDetails(), `Исключить из результатов: ${id}`), undefined);
+    }
+    assert.deepEqual(channelNames(render()), ["Zulu"]);
+    assert.equal(adapter.join("guild", other.id, preferences.roleId, new Set(Object.keys(preferences.excluded)), new Set()), false);
+
+    action(memberDetails(), "Исключить из результатов: matching").props.onClick();
+    assert.match(summary(), /Участники с ролью \(2\).*Исключено:\s*2/);
+    assert.match(text(memberDetails()), /Вернуть участников можно в разделе «Исключения»\./);
+    assert.equal(action(memberDetails(), "Исключить из результатов: matching"), undefined);
+    assert.deepEqual(channelNames(render()), ["Zulu"]);
+
+    action(render(), "Вернуть в результаты: excluded-match").props.onClick();
+    assert.match(summary(), /Участники с ролью \(2\).*Исключено:\s*1/);
+    assert.ok(action(memberDetails(), "Исключить из результатов: excluded-match"));
+    assert.deepEqual(voiceCalls, []);
+});
+
+test("@everyone includes the current user and uncached voice participants without making self excludable", t => {
+    const {render, preferences} = mountVoiceSearch(t, {
+        currentOccupants: ["uncached", "self"],
+        uncachedMembers: ["uncached", "self"]
+    });
+    const currentMembers = () => {
+        const currentRow = find(render(), node => hasClass(node, "bomzhikhi-channel") && node.props.key === "current");
+        return find(currentRow, node => node.type === "details");
+    };
+    const memberSummary = () => text(find(currentMembers(), node => node.type === "summary")).trim();
+
+    assert.equal(memberSummary(), "Участники с ролью (0)");
+    assert.match(text(currentMembers()), /В канале нет участников с этой ролью\./);
+    preferences.roleId = "guild";
+    assert.equal(memberSummary(), "Участники с ролью (2)");
+    assert.match(text(currentMembers()), /У вас есть эта роль\./);
+    assert.ok(action(currentMembers(), "Исключить из результатов: uncached"));
+    assert.equal(action(currentMembers(), "Исключить из результатов: self"), undefined);
+});
 
 test("the current voice channel appears above results even when absent from the guild voice list", t => {
     const {render} = mountVoiceSearch(t);

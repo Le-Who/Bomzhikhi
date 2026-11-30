@@ -2,7 +2,7 @@
  * @name Бомжихи
  * @author Codex
  * @description Голосовые каналы по роли участников. Быстрое подключение, избранные роли и исключения для участников и категорий.
- * @version 1.4.4
+ * @version 1.5.0
  * @source https://github.com/Le-Who/Bomzhikhi
  */
 
@@ -334,13 +334,19 @@ function createDiscordAdapter(api) {
     }
 
     function getMatchingOccupants(guildId, roleId, occupants, selfId, excludedIds) {
-        const matches = [];
+        const visible = [];
+        let roleMatchCount = 0;
+        let excludedRoleMatchCount = 0;
+        let selfMatches = false;
         for (const id of occupants) {
-            if (id === selfId || excludedIds?.has(id)) continue;
             const member = guildMembers?.getMember?.(guildId, id);
-            if (roleId === guildId || member?.roles?.includes(roleId)) matches.push({id, member});
+            if (roleId !== guildId && !member?.roles?.includes(roleId)) continue;
+            roleMatchCount++;
+            if (id === selfId) selfMatches = true;
+            else if (excludedIds?.has(id)) excludedRoleMatchCount++;
+            else visible.push({id, member});
         }
-        return matches;
+        return {visible, roleMatchCount, excludedRoleMatchCount, selfMatches};
     }
 
     function getUserLimit(channel) {
@@ -370,9 +376,10 @@ function createDiscordAdapter(api) {
             if (isExcludedCategory(channel, excludedCategoryIds) || !isVisibleVoice(channel, guildId)) continue;
             const connected = currentChannelId === channel.id;
             const occupants = getVoiceUserIds(channel.id);
-            const matches = getMatchingOccupants(guildId, roleId, occupants, selfId, excludedIds);
-            if (!connected && !matches.length) continue;
-            const members = matches.map(({id, member}) => {
+            const {visible, roleMatchCount, excludedRoleMatchCount, selfMatches} =
+                getMatchingOccupants(guildId, roleId, occupants, selfId, excludedIds);
+            if (!connected && !visible.length) continue;
+            const members = visible.map(({id, member}) => {
                 const user = users?.getUser?.(id);
                 return {id, name: member?.nick || user?.globalName || user?.username || id};
             });
@@ -388,6 +395,9 @@ function createDiscordAdapter(api) {
                 occupantCount,
                 userLimit,
                 joinable: !connected && canJoin(channel, occupantCount, userLimit),
+                roleMatchCount,
+                excludedRoleMatchCount,
+                selfMatches,
                 members
             });
         }
@@ -446,7 +456,7 @@ function createDiscordAdapter(api) {
                 if (!canJoin(channel, occupants.size, getUserLimit(channel))) return false;
                 if (roleId != null) {
                     const selfId = users?.getCurrentUser?.()?.id;
-                    if (!selfId || !getMatchingOccupants(guildId, roleId, occupants, selfId, excludedIds).length) {
+                    if (!selfId || !getMatchingOccupants(guildId, roleId, occupants, selfId, excludedIds).visible.length) {
                         return false;
                     }
                 }
@@ -466,37 +476,48 @@ function createDiscordAdapter(api) {
 
 const panelCss = `
 #bomzhikhi-root {
-    --bomzhikhi-panel: #25262b;
-    --bomzhikhi-surface: #2e3036;
-    --bomzhikhi-input: #1c1d21;
-    --bomzhikhi-hover: #3c3e47;
-    --bomzhikhi-selected: #353e55;
-    --bomzhikhi-selected-hover: #404d69;
-    --bomzhikhi-border: #525762;
-    --bomzhikhi-text: #f5f6fa;
-    --bomzhikhi-muted: #bec3ce;
-    --bomzhikhi-focus: #9ab8ff;
-    --bomzhikhi-primary: #a2aef2;
-    --bomzhikhi-primary-text: #181b35;
-    --bomzhikhi-primary-hover: #bbc4ff;
-    --bomzhikhi-error: #ffa4ab;
+    --bomzhikhi-panel: #1a1b23;
+    --bomzhikhi-surface: #242630;
+    --bomzhikhi-input: #181922;
+    --bomzhikhi-hover: #303241;
+    --bomzhikhi-border: #404252;
+    --bomzhikhi-control-border: #706b82;
+    --bomzhikhi-divider: #323442;
+    --bomzhikhi-text: #f6f4fb;
+    --bomzhikhi-muted: #b4b5c7;
+    --bomzhikhi-accent: #c2b4ff;
+    --bomzhikhi-focus: #c4b7ff;
+    --bomzhikhi-selected: #322b4b;
+    --bomzhikhi-primary: #6c50cd;
+    --bomzhikhi-primary-hover: #765ad3;
+    --bomzhikhi-primary-text: #fff;
+    --bomzhikhi-favorite: #ffd479;
+    --bomzhikhi-connected: #a5eedc;
+    --bomzhikhi-connected-surface: #1e3031;
+    --bomzhikhi-connected-border: #447973;
+    --bomzhikhi-error: #ffb0bb;
     color-scheme: dark;
 }
 .theme-light #bomzhikhi-root {
-    --bomzhikhi-panel: #f8f9fc;
-    --bomzhikhi-surface: #eef0f5;
-    --bomzhikhi-input: #ffffff;
-    --bomzhikhi-hover: #e1e5ef;
-    --bomzhikhi-selected: #e0e7fc;
-    --bomzhikhi-selected-hover: #d6e1fc;
-    --bomzhikhi-border: #a4abba;
-    --bomzhikhi-text: #202432;
-    --bomzhikhi-muted: #4a5263;
-    --bomzhikhi-focus: #29418b;
-    --bomzhikhi-primary: #3c4eb7;
-    --bomzhikhi-primary-text: #fff;
-    --bomzhikhi-primary-hover: #3445a0;
-    --bomzhikhi-error: #a21c32;
+    --bomzhikhi-panel: #fcfbff;
+    --bomzhikhi-surface: #f2f0f8;
+    --bomzhikhi-input: #fff;
+    --bomzhikhi-hover: #e8e4f2;
+    --bomzhikhi-border: #bdb7cb;
+    --bomzhikhi-control-border: #91889f;
+    --bomzhikhi-divider: #dbd6e6;
+    --bomzhikhi-text: #242133;
+    --bomzhikhi-muted: #5c576f;
+    --bomzhikhi-accent: #5c40ad;
+    --bomzhikhi-focus: #6545c5;
+    --bomzhikhi-selected: #ebe2fd;
+    --bomzhikhi-primary: #6046bc;
+    --bomzhikhi-primary-hover: #5138a8;
+    --bomzhikhi-favorite: #835707;
+    --bomzhikhi-connected: #245e55;
+    --bomzhikhi-connected-surface: #e7f5f0;
+    --bomzhikhi-connected-border: #80a89b;
+    --bomzhikhi-error: #a02140;
     color-scheme: light;
 }
 #bomzhikhi-root .bomzhikhi-panel {
@@ -513,10 +534,10 @@ const panelCss = `
     color: var(--bomzhikhi-text);
     background: var(--bomzhikhi-panel);
     border: 1px solid var(--bomzhikhi-border);
-    border-radius: 14px;
-    box-shadow: 0 12px 36px #0006;
+    border-radius: 16px;
+    box-shadow: 0 16px 48px #10101a50;
     overflow: hidden;
-    font: 14px/1.45 var(--font-primary, sans-serif);
+    font: 14px/1.4 var(--font-primary, "Segoe UI", sans-serif);
 }
 body:has([aria-modal="true"]:not(#bomzhikhi-root *, [hidden], [aria-hidden="true"])) #bomzhikhi-root .bomzhikhi-panel {
     visibility: hidden;
@@ -531,213 +552,339 @@ body:has([aria-modal="true"]:not(#bomzhikhi-root *, [hidden], [aria-hidden="true
 #bomzhikhi-root .bomzhikhi-header {
     display: flex;
     align-items: center;
-    justify-content: space-between;
-    gap: 14px;
-    padding-inline-end: 16px;
-    border-bottom: 1px solid var(--bomzhikhi-border);
+    padding-inline-end: 14px;
+    border-bottom: 1px solid var(--bomzhikhi-divider);
 }
-#bomzhikhi-root .bomzhikhi-title {
+#bomzhikhi-root .bomzhikhi-header-main {
     flex: 1;
-    align-self: stretch;
+    min-width: 0;
     display: flex;
     align-items: center;
-    margin: 0;
-    padding: 13px 16px;
-    font-size: 17px;
-    font-weight: 700;
+    gap: 11px;
+    padding: 12px 15px;
     cursor: grab;
     touch-action: none;
     user-select: none;
 }
-#bomzhikhi-root .bomzhikhi-title:active { cursor: grabbing; }
-#bomzhikhi-root .bomzhikhi-content { min-height: 0; overflow: auto; padding: 15px 16px; }
-#bomzhikhi-root :is(.bomzhikhi-section, .bomzhikhi-category-exclusions) + .bomzhikhi-section { margin-top: 17px; }
-#bomzhikhi-root .bomzhikhi-section-title { margin: 0 0 6px; font-size: 13px; font-weight: 650; }
+#bomzhikhi-root .bomzhikhi-header-main:active { cursor: grabbing; }
+#bomzhikhi-root .bomzhikhi-brand-icon {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    justify-content: center;
+    gap: 3px;
+    width: 38px;
+    height: 38px;
+    color: var(--bomzhikhi-accent);
+    background: var(--bomzhikhi-selected);
+    border-radius: 10px;
+}
+#bomzhikhi-root .bomzhikhi-brand-icon span {
+    width: 3px;
+    height: 12px;
+    border-radius: 2px;
+    background: currentColor;
+}
+#bomzhikhi-root .bomzhikhi-brand-icon span:nth-child(2) { height: 21px; }
+#bomzhikhi-root :is(.bomzhikhi-title, .bomzhikhi-subtitle) { margin: 0; }
+#bomzhikhi-root .bomzhikhi-title { font-size: 18px; font-weight: 750; line-height: 1.2; }
+#bomzhikhi-root .bomzhikhi-subtitle { color: var(--bomzhikhi-muted); font-size: 12px; }
+#bomzhikhi-root .bomzhikhi-content {
+    min-height: 0;
+    padding: 0 14px;
+    overflow: auto;
+    overscroll-behavior: contain;
+}
+#bomzhikhi-root :is(.bomzhikhi-content, .bomzhikhi-role-scroll, .bomzhikhi-filters-body, .bomzhikhi-category-exclusions .bomzhikhi-members) {
+    scrollbar-color: var(--bomzhikhi-border) transparent;
+    scrollbar-width: thin;
+}
+#bomzhikhi-root .bomzhikhi-toolbar {
+    display: grid;
+    grid-template-columns: max-content minmax(0, 1fr);
+    align-items: center;
+    gap: 7px 12px;
+    padding-block: 11px;
+    border-bottom: 1px solid var(--bomzhikhi-divider);
+}
+#bomzhikhi-root .bomzhikhi-toolbar .bomzhikhi-section-title { margin: 0; }
+#bomzhikhi-root .bomzhikhi-section-title { margin: 0 0 6px; font-size: 13px; font-weight: 700; }
 #bomzhikhi-root .bomzhikhi-button {
     display: inline-flex;
     align-items: center;
-    gap: 8px;
+    justify-content: center;
+    gap: 7px;
+    min-height: 34px;
     max-width: 100%;
-    min-height: 32px;
     padding: 4px 9px;
-    border: 1px solid transparent;
-    border-radius: 6px;
-    color: inherit;
+    border: 1px solid var(--bomzhikhi-control-border);
+    border-radius: 7px;
     background: var(--bomzhikhi-surface);
+    color: var(--bomzhikhi-text);
     font: inherit;
+    font-weight: 600;
     text-align: start;
     cursor: pointer;
 }
-#bomzhikhi-root .bomzhikhi-button:hover:not(:disabled):not([aria-disabled="true"]) {
+#bomzhikhi-root .bomzhikhi-button:hover:not(:disabled, [aria-disabled="true"]),
+#bomzhikhi-root .bomzhikhi-channel-sort:hover {
     background: var(--bomzhikhi-hover);
 }
-#bomzhikhi-root .bomzhikhi-button:is(:disabled, [aria-disabled="true"]) { cursor: default; }
-#bomzhikhi-root :is(.bomzhikhi-button, .bomzhikhi-search, .bomzhikhi-panel, .bomzhikhi-section-title):focus-visible {
+#bomzhikhi-root .bomzhikhi-button:is(:disabled, [aria-disabled="true"]) { color: var(--bomzhikhi-muted); cursor: default; }
+#bomzhikhi-root :is(.bomzhikhi-button, .bomzhikhi-search, .bomzhikhi-channel-sort, .bomzhikhi-panel, .bomzhikhi-section-title, summary, input):focus-visible {
     outline: 2px solid var(--bomzhikhi-focus);
     outline-offset: -2px;
 }
-#bomzhikhi-root .bomzhikhi-close { min-width: 32px; justify-content: center; font-size: 21px; line-height: 1; }
-#bomzhikhi-root .bomzhikhi-role-controls, #bomzhikhi-root .bomzhikhi-results-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 6px;
+#bomzhikhi-root :is(.bomzhikhi-close, .bomzhikhi-favorite-button, .bomzhikhi-refresh) {
+    flex: none;
+    width: 34px;
+    padding-inline: 0;
+    font-size: 20px;
+    line-height: 1;
 }
-#bomzhikhi-root .bomzhikhi-role-button { flex: 1; min-width: 0; justify-content: space-between; }
-#bomzhikhi-root .bomzhikhi-favorite-button, #bomzhikhi-root .bomzhikhi-refresh { flex: none; font-size: 12px; }
-#bomzhikhi-root .bomzhikhi-favorite-button { justify-content: center; min-width: 32px; font-size: 16px; }
-#bomzhikhi-root .bomzhikhi-favorite-button[aria-pressed="true"] { background: var(--bomzhikhi-selected); border-color: var(--bomzhikhi-border); }
-#bomzhikhi-root .bomzhikhi-results-header { flex-wrap: wrap; }
-#bomzhikhi-root .bomzhikhi-results-header .bomzhikhi-section-title { margin: 0; margin-inline-end: auto; }
+#bomzhikhi-root .bomzhikhi-close { border-color: transparent; background: transparent; color: var(--bomzhikhi-muted); }
+#bomzhikhi-root .bomzhikhi-close:hover { color: var(--bomzhikhi-text); }
+#bomzhikhi-root .bomzhikhi-role-controls,
+#bomzhikhi-root .bomzhikhi-results-header,
 #bomzhikhi-root .bomzhikhi-results-actions {
     display: flex;
-    flex-wrap: wrap;
     align-items: center;
-    gap: 6px;
-    max-width: 100%;
+    gap: 7px;
+    min-width: 0;
 }
-#bomzhikhi-root .bomzhikhi-channel-sort {
-    min-height: 32px;
-    max-width: 100%;
-    padding: 4px 6px;
-    border: 1px solid var(--bomzhikhi-border);
-    border-radius: 6px;
-    color: var(--bomzhikhi-text);
-    background: var(--bomzhikhi-surface);
-    font: inherit;
-    font-size: 12px;
+#bomzhikhi-root .bomzhikhi-role-button { flex: 1; min-width: 0; justify-content: space-between; }
+#bomzhikhi-root .bomzhikhi-role-button > span[aria-hidden="true"] { flex: none; color: var(--bomzhikhi-muted); }
+#bomzhikhi-root .bomzhikhi-role-button[aria-expanded="true"],
+#bomzhikhi-root .bomzhikhi-favorite-button[aria-pressed="true"] {
+    border-color: var(--bomzhikhi-accent);
+    background: var(--bomzhikhi-selected);
 }
-#bomzhikhi-root .bomzhikhi-channel-sort:focus-visible {
-    outline: 2px solid var(--bomzhikhi-focus);
-    outline-offset: -2px;
-}
-#bomzhikhi-root .bomzhikhi-role-scroll { max-height: 164px; overflow: auto; margin-top: 6px; }
-#bomzhikhi-root .bomzhikhi-role-group-title { margin: 5px 8px 2px; font-size: 11px; color: var(--bomzhikhi-muted); }
-#bomzhikhi-root .bomzhikhi-category-exclusions .bomzhikhi-members { max-height: 164px; overflow: auto; }
-#bomzhikhi-root .bomzhikhi-category-option { display: flex; align-items: flex-start; gap: 8px; padding: 5px; cursor: pointer; }
-#bomzhikhi-root .bomzhikhi-category-label { display: grid; min-width: 0; overflow-wrap: anywhere; }
-#bomzhikhi-root .bomzhikhi-category-option input { flex: none; margin: 3px 0; accent-color: var(--bomzhikhi-primary); }
-#bomzhikhi-root .bomzhikhi-category-option input:focus-visible, #bomzhikhi-root .bomzhikhi-exclusions summary:focus-visible {
-    outline: 2px solid var(--bomzhikhi-focus);
-    outline-offset: 2px;
-}
-#bomzhikhi-root .bomzhikhi-refresh-feedback:empty { margin: 0; }
+#bomzhikhi-root .bomzhikhi-favorite-button { color: var(--bomzhikhi-favorite); }
 #bomzhikhi-root .bomzhikhi-role-picker {
+    grid-column: 1 / -1;
     padding: 7px;
-    margin-top: 5px;
     border: 1px solid var(--bomzhikhi-border);
     border-radius: 8px;
     background: var(--bomzhikhi-surface);
 }
 #bomzhikhi-root .bomzhikhi-search {
-    display: block;
     width: 100%;
     min-height: 34px;
-    padding: 5px 8px;
-    color: inherit;
+    padding: 5px 9px;
+    border: 1px solid var(--bomzhikhi-control-border);
+    border-radius: 6px;
     background: var(--bomzhikhi-input);
-    border: 0;
-    border-radius: 5px;
+    color: var(--bomzhikhi-text);
     font: inherit;
 }
 #bomzhikhi-root .bomzhikhi-search::placeholder { color: var(--bomzhikhi-muted); opacity: 1; }
+#bomzhikhi-root .bomzhikhi-role-scroll { max-height: 164px; margin-top: 5px; overflow: auto; }
+#bomzhikhi-root .bomzhikhi-role-group-title { margin: 5px 6px 2px; color: var(--bomzhikhi-muted); font-size: 12px; }
 #bomzhikhi-root :is(.bomzhikhi-role-list, .bomzhikhi-channels, .bomzhikhi-members) { padding: 0; margin: 0; list-style: none; }
 #bomzhikhi-root .bomzhikhi-role-option {
     width: 100%;
-    min-width: 0;
     flex-direction: column;
     align-items: flex-start;
     gap: 0;
-    overflow-wrap: anywhere;
-    white-space: normal;
+    padding-inline: 8px;
+    border-color: transparent;
+    background: transparent;
 }
-#bomzhikhi-root .bomzhikhi-role-selection {
-    display: flex;
-    flex-direction: column;
-    align-items: flex-start;
-    min-width: 0;
-}
-#bomzhikhi-root .bomzhikhi-role-label {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    max-width: 100%;
-    min-width: 0;
-}
-#bomzhikhi-root .bomzhikhi-role-icon {
-    flex: none;
-    width: 18px;
-    height: 18px;
-    object-fit: contain;
-}
-#bomzhikhi-root .bomzhikhi-role-name { max-width: 100%; color: var(--bomzhikhi-text); overflow-wrap: anywhere; }
-#bomzhikhi-root .bomzhikhi-role-id { max-width: 100%; color: var(--bomzhikhi-muted); font-size: 11px; overflow-wrap: anywhere; }
 #bomzhikhi-root .bomzhikhi-role-option[aria-pressed="true"] {
-    border-color: var(--bomzhikhi-border);
-    border-inline-start: 3px solid var(--bomzhikhi-focus);
-    padding-inline-start: 7px;
+    border-inline-start-color: var(--bomzhikhi-accent);
     background: var(--bomzhikhi-selected);
-    font-weight: 700;
 }
-#bomzhikhi-root .bomzhikhi-role-option[aria-pressed="true"]:hover:not(:disabled):not([aria-disabled="true"]) {
-    background: var(--bomzhikhi-selected-hover);
+#bomzhikhi-root :is(.bomzhikhi-role-selection, .bomzhikhi-category-label) { display: grid; min-width: 0; overflow-wrap: anywhere; }
+#bomzhikhi-root .bomzhikhi-role-label { display: flex; align-items: center; gap: 6px; min-width: 0; }
+#bomzhikhi-root .bomzhikhi-role-icon { flex: none; width: 18px; height: 18px; object-fit: contain; }
+#bomzhikhi-root .bomzhikhi-role-name { min-width: 0; overflow-wrap: anywhere; }
+#bomzhikhi-root .bomzhikhi-role-id { color: var(--bomzhikhi-muted); font-size: 11px; overflow-wrap: anywhere; }
+#bomzhikhi-root .bomzhikhi-results { padding-block: 10px 12px; }
+#bomzhikhi-root .bomzhikhi-results-header { flex-wrap: wrap; justify-content: space-between; margin-bottom: 9px; }
+#bomzhikhi-root .bomzhikhi-results-title { display: flex; align-items: center; gap: 6px; }
+#bomzhikhi-root .bomzhikhi-results-title .bomzhikhi-section-title { margin: 0; font-size: 15px; }
+#bomzhikhi-root :is(.bomzhikhi-results-count, .bomzhikhi-filters-count) {
+    min-width: 20px;
+    border-radius: 5px;
+    padding: 1px 5px;
+    background: var(--bomzhikhi-surface);
+    color: var(--bomzhikhi-muted);
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    text-align: center;
 }
+#bomzhikhi-root .bomzhikhi-results-actions { flex-wrap: wrap; }
+#bomzhikhi-root .bomzhikhi-channel-sort {
+    min-width: 0;
+    max-width: 100%;
+    min-height: 34px;
+    padding-inline: 7px 4px;
+    border: 1px solid var(--bomzhikhi-control-border);
+    border-radius: 7px;
+    color: var(--bomzhikhi-text);
+    background: var(--bomzhikhi-surface);
+    font: 600 12px/1.4 var(--font-primary, "Segoe UI", sans-serif);
+    cursor: pointer;
+}
+#bomzhikhi-root .bomzhikhi-refresh-feedback:empty { margin: 0; }
+#bomzhikhi-root .bomzhikhi-channel-group + .bomzhikhi-channel-group { margin-top: 11px; }
+#bomzhikhi-root .bomzhikhi-channel-group > .bomzhikhi-section-title { color: var(--bomzhikhi-muted); font-size: 12px; }
+#bomzhikhi-root .bomzhikhi-channels { display: grid; gap: 7px; }
 #bomzhikhi-root .bomzhikhi-channel {
-    padding: 8px 10px;
-    margin: 0 0 6px;
-    border-radius: 8px;
+    min-width: 0;
+    padding: 8px 9px;
+    border: 1px solid var(--bomzhikhi-divider);
+    border-radius: 9px;
     background: var(--bomzhikhi-surface);
 }
-#bomzhikhi-root .bomzhikhi-channel-group + .bomzhikhi-channel-group { margin-top: 12px; }
-#bomzhikhi-root .bomzhikhi-channel-title { margin: 0; font-size: inherit; font-weight: 650; }
-#bomzhikhi-root .bomzhikhi-channel-header { position: relative; display: flex; align-items: flex-start; gap: 10px; }
-#bomzhikhi-root .bomzhikhi-channel-heading { flex: 1; min-width: 0; }
+#bomzhikhi-root .bomzhikhi-channel[data-state="connected"] {
+    border-color: var(--bomzhikhi-connected-border);
+    background: var(--bomzhikhi-connected-surface);
+}
+#bomzhikhi-root .bomzhikhi-channel-header { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 9px; }
+#bomzhikhi-root .bomzhikhi-channel-heading {
+    flex: 1 1 128px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 0 8px;
+    min-width: 0;
+}
+#bomzhikhi-root .bomzhikhi-channel-title { flex-basis: 100%; margin: 0; font-size: 14px; font-weight: 700; overflow-wrap: anywhere; }
+#bomzhikhi-root :is(.bomzhikhi-channel-category, .bomzhikhi-channel-occupancy) {
+    margin: 1px 0 0;
+    overflow-wrap: anywhere;
+    font-size: 12px;
+}
+#bomzhikhi-root .bomzhikhi-channel-occupancy { font-variant-numeric: tabular-nums; }
+#bomzhikhi-root .bomzhikhi-channel-category + .bomzhikhi-channel-occupancy::before { content: ""; display: inline-block; vertical-align: 0.15em; width: 3px; height: 3px; margin-inline-end: 6px; border-radius: 50%; background: currentColor; }
 #bomzhikhi-root .bomzhikhi-channel-button {
     flex: none;
     min-height: 32px;
-    padding-inline: 10px;
-    color: var(--bomzhikhi-primary-text);
+    border-color: transparent;
     background: var(--bomzhikhi-primary);
+    color: var(--bomzhikhi-primary-text);
     font-size: 12px;
-    font-weight: 650;
-    text-align: center;
 }
-#bomzhikhi-root .bomzhikhi-channel-button::after { content: ""; position: absolute; inset: 0; }
-#bomzhikhi-root .bomzhikhi-channel-button:hover:not(:disabled):not([aria-disabled="true"]) {
-    background: var(--bomzhikhi-primary-hover);
-}
-#bomzhikhi-root .bomzhikhi-channel-button:focus-visible { outline-color: var(--bomzhikhi-primary-text); outline-offset: -4px; }
+#bomzhikhi-root .bomzhikhi-channel-button:hover:not(:disabled, [aria-disabled="true"]) { background: var(--bomzhikhi-primary-hover); }
+#bomzhikhi-root .bomzhikhi-channel-button:focus-visible { outline-color: var(--bomzhikhi-primary-text); }
 #bomzhikhi-root .bomzhikhi-channel-button:is(:disabled, [aria-disabled="true"]) {
-    color: var(--bomzhikhi-muted);
     background: var(--bomzhikhi-hover);
+    border-color: var(--bomzhikhi-border);
 }
-@media (max-width: 355px) {
-    #bomzhikhi-root .bomzhikhi-channel-header { flex-wrap: wrap; gap: 6px; }
-    #bomzhikhi-root .bomzhikhi-channel-heading { flex-basis: 100%; }
+#bomzhikhi-root .bomzhikhi-tag { color: var(--bomzhikhi-muted); font-size: 12px; }
+#bomzhikhi-root .bomzhikhi-channel-header .bomzhikhi-tag {
+    flex: none;
+    padding: 3px 6px;
+    border: 1px solid var(--bomzhikhi-border);
+    border-radius: 6px;
+    font-weight: 650;
 }
-#bomzhikhi-root .bomzhikhi-channel-name { display: block; font-weight: 650; overflow-wrap: anywhere; }
-#bomzhikhi-root .bomzhikhi-channel-label { min-width: 0; overflow-wrap: anywhere; white-space: normal; }
-#bomzhikhi-root .bomzhikhi-tag { flex: none; color: var(--bomzhikhi-muted); font-size: 11px; font-weight: 500; }
-#bomzhikhi-root .bomzhikhi-tag[data-state="connected"] { color: var(--bomzhikhi-text); font-weight: 650; }
-#bomzhikhi-root .bomzhikhi-members { margin-top: 4px; }
+#bomzhikhi-root .bomzhikhi-tag[data-state="connected"] {
+    border-color: var(--bomzhikhi-connected-border);
+    color: var(--bomzhikhi-connected);
+}
+#bomzhikhi-root .bomzhikhi-channel-members { margin-top: 7px; border-top: 1px solid var(--bomzhikhi-divider); }
+#bomzhikhi-root :is(.bomzhikhi-channel-members, .bomzhikhi-category-exclusions, .bomzhikhi-filters) > summary {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-height: 30px;
+    border-radius: 5px;
+    padding: 3px 5px;
+    list-style: none;
+    cursor: pointer;
+}
+#bomzhikhi-root summary::-webkit-details-marker { display: none; }
+#bomzhikhi-root :is(.bomzhikhi-channel-members, .bomzhikhi-category-exclusions, .bomzhikhi-filters) > summary::before {
+    content: "";
+    flex: none;
+    width: 6px;
+    height: 6px;
+    margin: 0 3px 2px 1px;
+    border: solid currentColor;
+    border-width: 0 1.5px 1.5px 0;
+    transform: rotate(-45deg);
+}
+#bomzhikhi-root :is(.bomzhikhi-channel-members, .bomzhikhi-category-exclusions, .bomzhikhi-filters)[open] > summary::before {
+    transform: rotate(45deg);
+}
+#bomzhikhi-root summary:hover { background: var(--bomzhikhi-hover); }
+#bomzhikhi-root .bomzhikhi-channel-members > summary { color: var(--bomzhikhi-muted); font-size: 12px; }
 #bomzhikhi-root .bomzhikhi-member {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 9px;
-    min-height: 32px;
-    padding-inline-start: 5px;
+    gap: 7px;
+    min-height: 31px;
+    padding: 2px 2px 2px 5px;
 }
+#bomzhikhi-root .bomzhikhi-member + .bomzhikhi-member { border-top: 1px solid var(--bomzhikhi-divider); }
 #bomzhikhi-root .bomzhikhi-member-name { min-width: 0; overflow-wrap: anywhere; }
-#bomzhikhi-root .bomzhikhi-member .bomzhikhi-button { min-height: 28px; flex: none; font-size: 12px; }
-#bomzhikhi-root .bomzhikhi-muted { margin-block: 4px; color: var(--bomzhikhi-muted); font-size: 12px; }
-#bomzhikhi-root :is(.bomzhikhi-channel-category, .bomzhikhi-channel-occupancy) { margin-inline: 0; overflow-wrap: anywhere; }
+#bomzhikhi-root .bomzhikhi-member .bomzhikhi-button {
+    flex: none;
+    min-height: 26px;
+    padding-block: 2px;
+    background: transparent;
+    color: var(--bomzhikhi-muted);
+    font-size: 12px;
+}
+#bomzhikhi-root .bomzhikhi-member .bomzhikhi-button:hover {
+    background: var(--bomzhikhi-hover);
+    color: var(--bomzhikhi-text);
+}
+#bomzhikhi-root .bomzhikhi-muted { color: var(--bomzhikhi-muted); font-size: 12px; }
+#bomzhikhi-root p.bomzhikhi-muted:not(.bomzhikhi-channel-category, .bomzhikhi-channel-occupancy, :empty) { margin: 5px 0; }
 #bomzhikhi-root .bomzhikhi-error { color: var(--bomzhikhi-error); }
-#bomzhikhi-root .bomzhikhi-exclusions { margin-top: 17px; }
-#bomzhikhi-root .bomzhikhi-exclusions summary {
+#bomzhikhi-root .bomzhikhi-empty {
+    padding: 12px;
+    border: 1px solid var(--bomzhikhi-divider);
+    border-radius: 8px;
+    background: var(--bomzhikhi-surface);
+    color: var(--bomzhikhi-muted);
+    overflow-wrap: anywhere;
+}
+#bomzhikhi-root .bomzhikhi-filters {
+    flex: none;
+    margin: 0 14px;
+    border-top: 1px solid var(--bomzhikhi-divider);
+    padding-block: 4px 6px;
+}
+#bomzhikhi-root .bomzhikhi-filters > summary { min-height: 34px; font-weight: 650; }
+#bomzhikhi-root .bomzhikhi-filters-body {
+    max-height: min(240px, 40vh);
+    max-height: min(240px, 40dvh);
+    padding: 4px 0;
+    overflow: auto;
+    overscroll-behavior: contain;
+}
+#bomzhikhi-root .bomzhikhi-category-exclusions > summary { font-size: 13px; font-weight: 600; }
+#bomzhikhi-root .bomzhikhi-participant-exclusions { padding: 7px 5px 0; }
+#bomzhikhi-root .bomzhikhi-category-exclusions .bomzhikhi-members { max-height: 164px; overflow: auto; }
+#bomzhikhi-root .bomzhikhi-category-option {
+    display: flex;
+    gap: 7px;
+    padding: 5px;
     cursor: pointer;
-    font-weight: 650;
-    padding: 4px;
+}
+#bomzhikhi-root .bomzhikhi-category-option input {
+    flex: none;
+    width: 15px;
+    height: 15px;
+    margin: 2px 0;
+    accent-color: var(--bomzhikhi-primary);
+}
+@media (max-width: 380px) {
+    #bomzhikhi-root .bomzhikhi-panel { inset-inline-end: 8px; width: calc(100vw - 16px); }
+    #bomzhikhi-root .bomzhikhi-content { padding-inline: 10px; }
+    #bomzhikhi-root .bomzhikhi-filters { margin-inline: 10px; }
+}
+@media (max-height: 430px) {
+    #bomzhikhi-root .bomzhikhi-panel {
+        inset-block-end: 8px;
+        max-height: calc(100vh - 16px);
+        max-height: calc(100dvh - 16px);
+    }
 }
 `;
 
@@ -779,6 +926,7 @@ function createPanel(api, adapter) {
         const panelRef = useRef(null);
         const titleRef = useRef(null);
         const searchRef = useRef(null);
+        const rolePickerRef = useRef(null);
         const roleButtonRef = useRef(null);
         const resultsRef = useRef(null);
         const exclusionsRef = useRef(null);
@@ -823,7 +971,7 @@ function createPanel(api, adapter) {
             const query = normalizeRoleName(input);
             return roles.filter(role => role.searchName.includes(query) || role.searchEmoji.includes(query));
         }, [roles, roleQuery]);
-        const groupedFavorites = !roleQuery?.trim();
+        const groupedFavorites = pickerOpen && !roleQuery.trim();
         const favoriteRoles = groupedFavorites ? matchingRoles.filter(role => favoriteIds.has(role.id)) : [];
         const otherRoles = groupedFavorites ? matchingRoles.filter(role => !favoriteIds.has(role.id)) : matchingRoles;
         const matchingChannels = useMemo(() => {
@@ -962,6 +1110,30 @@ function createPanel(api, adapter) {
             setManualRefresh(current => current + 1);
         };
 
+        const handlePickerKeys = event => {
+            if (event.nativeEvent.isComposing || event.defaultPrevented) return;
+            const inSearch = event.target === searchRef.current;
+            if (inSearch && event.key === "Enter" && matchingRoles.length) {
+                event.preventDefault();
+                selectRole((favoriteRoles[0] ?? matchingRoles[0]).id);
+                return;
+            }
+            if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key) ||
+                (inSearch && (event.key === "Home" || event.key === "End"))) return;
+
+            const options = [...rolePickerRef.current.querySelectorAll(".bomzhikhi-role-option")];
+            if (!options.length) return;
+            const index = options.indexOf(event.target);
+            if (!inSearch && index < 0) return;
+
+            event.preventDefault();
+            if (event.key === "Home") options[0].focus();
+            else if (event.key === "End") options.at(-1).focus();
+            else if (event.key === "ArrowDown") options[Math.min(index + 1, options.length - 1)].focus();
+            else if (inSearch) options.at(-1).focus();
+            else (options[index - 1] ?? searchRef.current).focus();
+        };
+
         const renderRoleList = list => h("ul", { className: "bomzhikhi-role-list" }, list.map(role =>
             h("li", { key: role.id },
                 h("button", {
@@ -973,7 +1145,7 @@ function createPanel(api, adapter) {
                 role.showId && h("small", { className: "bomzhikhi-role-id bomzhikhi-muted" }, role.id)))));
 
         const handleEscape = (event) => {
-            if (event.key !== "Escape" || event.defaultPrevented) return;
+            if (event.key !== "Escape" || event.defaultPrevented || event.nativeEvent.isComposing) return;
             event.preventDefault();
             event.stopPropagation();
             if (pickerOpen) closePicker();
@@ -1000,29 +1172,43 @@ function createPanel(api, adapter) {
         const visibleJoinStatus = joinStatus?.guildId === guildId ? joinStatus : null;
         const exclusionEntries = Object.entries(excluded).sort((a, b) => a[1].localeCompare(b[1], "ru"));
 
-        const renderChannel = (channel, heading) =>
-            h(channel.connected ? "div" : "li", { key: channel.id, className: "bomzhikhi-channel" },
+        const renderChannel = (channel, heading) => {
+            const limited = channel.userLimit > 0;
+            const full = limited && channel.occupantCount >= channel.userLimit;
+            const occupancy = limited
+                ? `${channel.occupantCount} из ${channel.userLimit}`
+                : `${channel.occupantCount} · без лимита`;
+            const status = channel.connected ? "Вы здесь" : full ? "Нет мест" : "Вход недоступен";
+            const memberSummary = `Участники с ролью (${channel.roleMatchCount})` +
+                (channel.excludedRoleMatchCount ? ` · Исключено: ${channel.excludedRoleMatchCount}` : "");
+
+            return h(channel.connected ? "div" : "li", {
+                key: channel.id, className: "bomzhikhi-channel", "data-state": channel.connected ? "connected" : undefined
+            },
                 h("div", { className: "bomzhikhi-channel-header" },
                     h("div", { className: "bomzhikhi-channel-heading" },
                         h(heading, { className: "bomzhikhi-channel-title" },
                             h("span", { className: "bomzhikhi-channel-name bomzhikhi-channel-label" }, channel.name)),
                         channel.category && h("p", { className: "bomzhikhi-muted bomzhikhi-channel-category" }, channel.category),
-                        h("p", { className: "bomzhikhi-muted bomzhikhi-channel-occupancy" },
-                            channel.userLimit > 0
-                                ? `${channel.occupantCount} из ${channel.userLimit}`
-                                : `${channel.occupantCount} · без лимита`)),
+                        h("p", {
+                            className: "bomzhikhi-muted bomzhikhi-channel-occupancy",
+                            title: `Заполненность канала: ${occupancy}`
+                        }, occupancy)),
                     channel.connected || !channel.joinable
                         ? h("span", {
                             className: "bomzhikhi-tag bomzhikhi-muted",
                             "data-state": channel.connected ? "connected" : "unavailable"
-                        }, channel.connected ? "Вы здесь" : "Вход недоступен")
+                        }, status)
                         : h("button", {
                             type: "button", className: "bomzhikhi-button bomzhikhi-channel-button",
                             "aria-label": `Подключиться к каналу «${channel.name}»`,
                             "aria-disabled": visibleJoinStatus?.pending || undefined,
                             onClick: () => join(channel)
                         }, "Подключиться")),
-                channel.members.length
+                h("details", { className: "bomzhikhi-channel-members" },
+                    h("summary", null, memberSummary),
+                    channel.selfMatches && h("p", { className: "bomzhikhi-muted" }, "У вас есть эта роль."),
+                    channel.members.length
                     ? h("ul", { className: "bomzhikhi-members", "aria-label": `Участники канала «${channel.name}»` },
                         channel.members.map(member => h("li", { key: member.id, className: "bomzhikhi-member" },
                             h("span", { className: "bomzhikhi-member-name" }, member.name),
@@ -1034,29 +1220,40 @@ function createPanel(api, adapter) {
                                     onExclude(member);
                                 }
                             }, "Исключить"))))
-                    : h("p", { className: "bomzhikhi-muted", role: "status" }, "Здесь нет участников, подходящих под фильтры."));
+                    : channel.excludedRoleMatchCount
+                        ? h("p", { className: "bomzhikhi-muted" }, "Вернуть участников можно в разделе «Исключения».")
+                        : !channel.selfMatches && h("p", { className: "bomzhikhi-muted" }, "В канале нет участников с этой ролью.")));
+        };
 
         return h("section", {
             className: "bomzhikhi-panel", role: "dialog", "aria-labelledby": "bomzhikhi-title",
             tabIndex: -1, ref: panelRef, onKeyDown: handleEscape
         },
         h("header", { className: "bomzhikhi-header" },
-            h("h2", { id: "bomzhikhi-title", className: "bomzhikhi-title", ref: titleRef }, "Бомжихи"),
+            h("div", { className: "bomzhikhi-header-main", ref: titleRef },
+                h("span", { className: "bomzhikhi-brand-icon", "aria-hidden": true }, h("span"), h("span"), h("span")),
+                h("div", null,
+                    h("h2", { id: "bomzhikhi-title", className: "bomzhikhi-title" }, "Бомжихи"),
+                    h("p", { className: "bomzhikhi-subtitle" }, "Голосовые каналы"))),
             h("button", {
                 type: "button", className: "bomzhikhi-button bomzhikhi-close", "aria-label": "Закрыть", onClick: onClose
-            }, "×")),
+            }, h("span", { "aria-hidden": true }, "×"))),
         h("div", { className: "bomzhikhi-content" },
-            h("section", { className: "bomzhikhi-section", "aria-labelledby": "bomzhikhi-role-heading" },
-                h("h3", { id: "bomzhikhi-role-heading", className: "bomzhikhi-section-title" }, "Роль сервера"),
+            h("section", { className: "bomzhikhi-section bomzhikhi-toolbar", "aria-labelledby": "bomzhikhi-role-heading" },
+                h("h3", { id: "bomzhikhi-role-heading", className: "bomzhikhi-section-title" }, "Роль"),
                 h("div", { className: "bomzhikhi-role-controls" },
                 h("button", {
                     type: "button", className: "bomzhikhi-button bomzhikhi-role-button",
                     ref: roleButtonRef, "aria-expanded": pickerOpen,
+                    "aria-labelledby": "bomzhikhi-role-heading bomzhikhi-role-selection",
                     "aria-controls": pickerOpen ? "bomzhikhi-role-picker" : undefined,
                     disabled: roles.length === 0,
                     onClick: () => pickerOpen ? closePicker() : setRoleQuery("")
                 },
-                h("span", { className: "bomzhikhi-role-selection", title: selectedRole ? `ID: ${selectedRole.id}` : undefined },
+                h("span", {
+                    id: "bomzhikhi-role-selection", className: "bomzhikhi-role-selection",
+                    title: selectedRole ? `ID: ${selectedRole.id}` : undefined
+                },
                     h(RoleLabel, {role: selectedRole}),
                     selectedRole?.showId && h("small", { className: "bomzhikhi-role-id bomzhikhi-muted" }, selectedRole.id)),
                 h("span", { "aria-hidden": true }, pickerOpen ? "▴" : "▾")),
@@ -1066,16 +1263,13 @@ function createPanel(api, adapter) {
                     title: favoriteIds.has(roleId) ? "Убрать роль из избранного" : "Добавить роль в избранное",
                     onClick: () => onToggleFavorite(roleId)
                 }, h("span", { "aria-hidden": true }, favoriteIds.has(roleId) ? "★" : "☆"))),
-                pickerOpen && h("div", { className: "bomzhikhi-role-picker", id: "bomzhikhi-role-picker" },
+                pickerOpen && h("div", {
+                    className: "bomzhikhi-role-picker", id: "bomzhikhi-role-picker", ref: rolePickerRef, onKeyDown: handlePickerKeys
+                },
                     h("input", {
                         type: "search", className: "bomzhikhi-search", ref: searchRef,
                         placeholder: "Название, эмодзи или ID роли", "aria-label": "Поиск по названию, эмодзи или ID роли",
-                        value: roleQuery, onChange: event => setRoleQuery(event.target.value),
-                        onKeyDown: event => {
-                            if (event.key !== "Enter" || event.nativeEvent.isComposing || matchingRoles.length === 0) return;
-                            event.preventDefault();
-                            selectRole((favoriteRoles[0] ?? matchingRoles[0]).id);
-                        }
+                        value: roleQuery, onChange: event => setRoleQuery(event.target.value)
                     }),
                     matchingRoles.length
                         ? h("div", { className: "bomzhikhi-role-scroll" },
@@ -1086,38 +1280,13 @@ function createPanel(api, adapter) {
                                 favoriteRoles.length > 0 && h("h4", { className: "bomzhikhi-role-group-title" }, "Другие роли"),
                                 renderRoleList(otherRoles)))
                         : h("p", { className: "bomzhikhi-muted", role: "status" }, "Роли не найдены."))),
-            h("details", {
-                className: "bomzhikhi-exclusions bomzhikhi-category-exclusions",
-                onToggle: event => setCategoriesOpen(event.currentTarget.open)
-            },
-                h("summary", { ref: categorySummaryRef }, `Исключённые категории (${excludedCategoryIds.size})`),
-                categoriesOpen && (categories.length > 0
-                    ? h(React.Fragment, null,
-                        h("p", { className: "bomzhikhi-muted" }, "Отметьте категории, чтобы скрыть их голосовые каналы из результатов."),
-                        h("ul", { className: "bomzhikhi-members" }, categories.map(category => {
-                            const key = normalizeRoleName(category.name);
-                            return h("li", { key: category.id },
-                                h("label", { className: "bomzhikhi-category-option", title: `ID: ${category.id}` },
-                                    h("input", {
-                                        type: "checkbox", checked: excludedCategoryIds.has(category.id),
-                                        onChange: event => {
-                                            const checked = event.target.checked;
-                                            if (category.unavailable && !checked) categorySummaryRef.current?.focus();
-                                            onSetCategoryExcluded({ id: category.id, name: category.name }, checked);
-                                        }
-                                    }),
-                                    h("span", { className: "bomzhikhi-category-label" },
-                                        h("span", null, key ? trimRolePadding(category.name) : "Категория без видимого названия"),
-                                        (!key || categoryNames.get(key) > 1) &&
-                                            h("small", { className: "bomzhikhi-role-id" }, category.id),
-                                        category.unavailable && h("small", { className: "bomzhikhi-tag" }, "Недоступна"))));
-                        })))
-                    : h("p", { className: "bomzhikhi-muted" }, "На сервере нет доступных категорий."))),
-            h("section", { className: "bomzhikhi-section", "aria-labelledby": "bomzhikhi-results-heading" },
+            h("section", { className: "bomzhikhi-section bomzhikhi-results", "aria-labelledby": "bomzhikhi-results-heading" },
                 h("div", { className: "bomzhikhi-results-header" },
-                    h("h3", {
-                        className: "bomzhikhi-section-title", id: "bomzhikhi-results-heading", tabIndex: -1, ref: resultsRef
-                    }, "Каналы"),
+                    h("div", { className: "bomzhikhi-results-title" },
+                        h("h3", {
+                            className: "bomzhikhi-section-title", id: "bomzhikhi-results-heading", tabIndex: -1, ref: resultsRef
+                        }, "Каналы"),
+                        selectedRole && h("span", { className: "bomzhikhi-results-count" }, String(matchingChannels.length))),
                     h("div", { className: "bomzhikhi-results-actions" },
                         h("select", {
                             className: "bomzhikhi-channel-sort", "aria-label": "Порядок каналов",
@@ -1126,8 +1295,9 @@ function createPanel(api, adapter) {
                         h("option", { value: "availability" }, "Сначала доступные"),
                         h("option", { value: "name" }, "По названию")),
                         h("button", {
-                            type: "button", className: "bomzhikhi-button bomzhikhi-refresh", onClick: refreshResults
-                        }, "Обновить"))),
+                            type: "button", className: "bomzhikhi-button bomzhikhi-refresh", onClick: refreshResults,
+                            "aria-label": "Обновить список каналов", title: "Обновить список каналов"
+                        }, h("span", { "aria-hidden": true }, "↻")))),
                 h("p", { className: "bomzhikhi-muted bomzhikhi-refresh-feedback", role: "status" },
                     manualRefresh > 0 && h("span", { key: manualRefresh },
                         problem ? "Данные обновлены частично." : "Список обновлён.")),
@@ -1135,7 +1305,7 @@ function createPanel(api, adapter) {
                 visibleJoinStatus && h("p", {
                     className: visibleJoinStatus.pending ? "bomzhikhi-muted" : "bomzhikhi-muted bomzhikhi-error", role: "status"
                 }, visibleJoinStatus.text),
-                !problem && !currentChannel && !otherChannels.length && h("p", { className: "bomzhikhi-muted", role: "status" },
+                !problem && !currentChannel && !otherChannels.length && h("p", { className: "bomzhikhi-muted bomzhikhi-empty", role: "status" },
                     !roles.length ? "Роли сервера пока недоступны."
                         : !selectedRole ? (roleId ? "Сохранённая роль недоступна. Выберите другую." : "Выберите роль, чтобы увидеть её участников в голосовых каналах.")
                         : "Сейчас в доступных каналах нет участников с этой ролью."),
@@ -1149,29 +1319,67 @@ function createPanel(api, adapter) {
                     h("ul", {
                         className: "bomzhikhi-channels",
                         "aria-labelledby": currentChannel ? "bomzhikhi-other-channels-heading" : undefined
-                    }, otherChannels.map(channel => renderChannel(channel, currentChannel ? "h5" : "h4"))))),
-            h("details", { className: "bomzhikhi-exclusions" },
-                h("summary", { ref: exclusionsRef }, `Исключённые участники (${exclusionEntries.length})`),
-                exclusionEntries.length
-                    ? h("ul", { className: "bomzhikhi-members" }, exclusionEntries.map(([id, name]) =>
-                        h("li", { key: id, className: "bomzhikhi-member" },
-                            h("span", { className: "bomzhikhi-member-name" }, name),
-                            h("button", {
-                                type: "button", className: "bomzhikhi-button",
-                                "aria-label": `Вернуть в результаты: ${name}`,
-                                onClick: () => {
-                                    exclusionsRef.current?.focus();
-                                    onRestore(id);
-                                }
-                            }, "Вернуть"))))
-                    : h("p", { className: "bomzhikhi-muted" }, "Список пуст."))));
+                    }, otherChannels.map(channel => renderChannel(channel, currentChannel ? "h5" : "h4")))))),
+        h("details", { className: "bomzhikhi-filters" },
+            h("summary", { className: "bomzhikhi-filters-summary", ref: exclusionsRef },
+                "Исключения", h("span", { className: "bomzhikhi-filters-count" }, String(exclusionEntries.length + excludedCategoryIds.size))),
+            h("div", { className: "bomzhikhi-filters-body" },
+                h("details", {
+                    className: "bomzhikhi-exclusions bomzhikhi-category-exclusions",
+                    onToggle: event => setCategoriesOpen(event.currentTarget.open)
+                },
+                    h("summary", { ref: categorySummaryRef }, `Исключённые категории (${excludedCategoryIds.size})`),
+                    categoriesOpen && (categories.length > 0
+                        ? h(React.Fragment, null,
+                            h("p", { className: "bomzhikhi-muted" }, "Отметьте категории, чтобы скрыть их голосовые каналы из результатов."),
+                            h("ul", { className: "bomzhikhi-members" }, categories.map(category => {
+                                const key = normalizeRoleName(category.name);
+                                return h("li", { key: category.id },
+                                    h("label", { className: "bomzhikhi-category-option", title: `ID: ${category.id}` },
+                                        h("input", {
+                                            type: "checkbox", checked: excludedCategoryIds.has(category.id),
+                                            onChange: event => {
+                                                const checked = event.target.checked;
+                                                if (category.unavailable && !checked) categorySummaryRef.current?.focus();
+                                                onSetCategoryExcluded({ id: category.id, name: category.name }, checked);
+                                            }
+                                        }),
+                                        h("span", { className: "bomzhikhi-category-label" },
+                                            h("span", null, key ? trimRolePadding(category.name) : "Категория без видимого названия"),
+                                            (!key || categoryNames.get(key) > 1) &&
+                                                h("small", { className: "bomzhikhi-role-id" }, category.id),
+                                            category.unavailable && h("small", { className: "bomzhikhi-tag" }, "Недоступна"))));
+                            })))
+                        : h("p", { className: "bomzhikhi-muted" }, "На сервере нет доступных категорий."))),
+                h("section", {
+                    className: "bomzhikhi-exclusions bomzhikhi-participant-exclusions",
+                    "aria-labelledby": "bomzhikhi-participant-exclusions-heading"
+                },
+                    h("h4", {
+                        className: "bomzhikhi-section-title", id: "bomzhikhi-participant-exclusions-heading"
+                    }, `Исключённые участники (${exclusionEntries.length})`),
+                    exclusionEntries.length
+                        ? h("ul", { className: "bomzhikhi-members" }, exclusionEntries.map(([id, name]) =>
+                            h("li", { key: id, className: "bomzhikhi-member" },
+                                h("span", { className: "bomzhikhi-member-name" }, name),
+                                h("button", {
+                                    type: "button", className: "bomzhikhi-button",
+                                    "aria-label": `Вернуть в результаты: ${name}`,
+                                    onClick: () => {
+                                        exclusionsRef.current?.focus();
+                                        onRestore(id);
+                                    }
+                                }, "Вернуть"))))
+                        : h("p", { className: "bomzhikhi-muted" }, "Список пуст.")))));
     };
 }
 
 const launcherCss = `
 #bomzhikhi-launcher {
     box-sizing: border-box;
-    display: block;
+    display: flex;
+    align-items: center;
+    gap: 7px;
     flex: 0 0 auto;
     width: calc(100% - 16px);
     margin: 6px 8px;
@@ -1181,9 +1389,21 @@ const launcherCss = `
     background: var(--background-mod-subtle, #33353f);
     color: var(--text-normal, #f2f3f5);
     font: 600 13px/1.4 var(--font-primary, sans-serif);
-    text-align: center;
+    text-align: start;
     cursor: pointer;
 }
+#bomzhikhi-launcher::before {
+    content: "";
+    flex: none;
+    width: 12px;
+    height: 15px;
+    color: #c2b4ff;
+    background:
+        linear-gradient(currentColor, currentColor) left center / 2px 8px no-repeat,
+        linear-gradient(currentColor, currentColor) center / 2px 14px no-repeat,
+        linear-gradient(currentColor, currentColor) right center / 2px 8px no-repeat;
+}
+.theme-light #bomzhikhi-launcher::before { color: #5c40ad; }
 #bomzhikhi-launcher:hover, #bomzhikhi-launcher[aria-expanded="true"] {
     background: var(--background-mod-strong, #454753);
 }
