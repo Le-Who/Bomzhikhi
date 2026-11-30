@@ -230,7 +230,8 @@ function mountVoiceSearch(t, {
     otherOccupants = ["other-match"],
     membersWithOtherRole = ["another-role"],
     uncachedMembers = [],
-    excluded = {}
+    excluded = {},
+    expandRoleMembersByDefault = false
 } = {}) {
     const current = {id: "current", type: 2, guild_id: "guild", parent_id: "category", name: "Zulu", userLimit: currentLimit};
     const other = {id: "other", type: 2, guild_id: "guild", name: "Alpha"};
@@ -261,6 +262,7 @@ function mountVoiceSearch(t, {
     const {adapter, render, runEffects, flushFrames} = mountPanel(stores, preferences, {
         handleVoiceConnect: ({channel}) => voiceCalls.push(channel.id)
     }, {
+        expandRoleMembersByDefault,
         onExclude: ({id, name}) => { preferences.excluded = {...preferences.excluded, [id]: name}; },
         onRestore: id => {
             const excluded = {...preferences.excluded};
@@ -293,6 +295,36 @@ function action(panel, label) {
     return find(panel, node => node.type === "button" && node.props?.["aria-label"] === label);
 }
 
+test("the role-member default is global, persists, and rerenders an open panel", () => {
+    const {exports: Plugin} = vm.runInNewContext(
+        fs.readFileSync(filename, "utf8") + "\nmodule",
+        {module: {}},
+        {filename}
+    );
+    const saved = new Map([["guildPreferences", {guild: {roleId: "1005"}}]]);
+    const api = {
+        Data: {load: key => saved.get(key), save: (key, value) => saved.set(key, value)},
+        UI: {buildSettingsPanel: configuration => configuration}
+    };
+    const makePlugin = () => Object.assign(new Plugin(), {api});
+    const preferenceId = "expandRoleMembersByDefault";
+    const readSwitch = plugin => plugin.getSettingsPanel().settings.find(setting => setting.id === preferenceId);
+    const plugin = makePlugin();
+    let renders = 0;
+    plugin.panelMount = {};
+    plugin.renderPanel = () => { renders += 1; };
+
+    assert.equal(readSwitch(plugin)?.value, false);
+    plugin.getSettingsPanel().onChange(null, preferenceId, true);
+    assert.equal(saved.get(preferenceId), true);
+    assert.equal(readSwitch(makePlugin()).value, true);
+    assert.equal(renders, 1);
+    assert.equal(saved.get("guildPreferences").guild.roleId, "1005");
+    plugin.getSettingsPanel().onChange(null, preferenceId, false);
+    assert.equal(readSwitch(makePlugin()).value, false);
+    assert.equal(renders, 2);
+});
+
 test("voice rows collapse matching members separately from total channel occupancy", t => {
     const {render} = mountVoiceSearch(t);
     const currentRow = find(render(), node => hasClass(node, "bomzhikhi-channel") && node.props.key === "current");
@@ -305,6 +337,12 @@ test("voice rows collapse matching members separately from total channel occupan
     assert.ok(action(memberDetails, "Исключить из результатов: matching"));
     assert.equal(action(memberDetails, "Исключить из результатов: another-role"), undefined);
     assert.equal(action(memberDetails, "Исключить из результатов: self"), undefined);
+});
+
+test("the enabled member default opens current and other voice channel disclosures", t => {
+    const {render} = mountVoiceSearch(t, {expandRoleMembersByDefault: true});
+    const memberLists = findAll(render(), node => hasClass(node, "bomzhikhi-channel-members"));
+    assert.deepEqual(memberLists.map(node => node.props.open), [true, true]);
 });
 
 test("a four-of-eight channel reports both role matches when one is excluded", t => {

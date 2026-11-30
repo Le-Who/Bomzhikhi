@@ -2,7 +2,7 @@
  * @name Бомжихи
  * @author Codex
  * @description Голосовые каналы по роли участников. Быстрое подключение, избранные роли и исключения для участников и категорий.
- * @version 1.5.0
+ * @version 1.6.0
  * @source https://github.com/Le-Who/Bomzhikhi
  */
 
@@ -539,7 +539,7 @@ const panelCss = `
     overflow: hidden;
     font: 14px/1.4 var(--font-primary, "Segoe UI", sans-serif);
 }
-body:has([aria-modal="true"]:not(#bomzhikhi-root *, [hidden], [aria-hidden="true"])) #bomzhikhi-root .bomzhikhi-panel {
+body:has(:is([aria-modal="true"], .bd-modal-wrapper):not(#bomzhikhi-root *, [hidden], [aria-hidden="true"])) #bomzhikhi-root .bomzhikhi-panel {
     visibility: hidden;
     pointer-events: none;
 }
@@ -635,15 +635,15 @@ body:has([aria-modal="true"]:not(#bomzhikhi-root *, [hidden], [aria-hidden="true
     outline: 2px solid var(--bomzhikhi-focus);
     outline-offset: -2px;
 }
-#bomzhikhi-root :is(.bomzhikhi-close, .bomzhikhi-favorite-button, .bomzhikhi-refresh) {
+#bomzhikhi-root :is(.bomzhikhi-close, .bomzhikhi-settings, .bomzhikhi-favorite-button, .bomzhikhi-refresh) {
     flex: none;
     width: 34px;
     padding-inline: 0;
     font-size: 20px;
     line-height: 1;
 }
-#bomzhikhi-root .bomzhikhi-close { border-color: transparent; background: transparent; color: var(--bomzhikhi-muted); }
-#bomzhikhi-root .bomzhikhi-close:hover { color: var(--bomzhikhi-text); }
+#bomzhikhi-root :is(.bomzhikhi-close, .bomzhikhi-settings) { border-color: transparent; background: transparent; color: var(--bomzhikhi-muted); }
+#bomzhikhi-root :is(.bomzhikhi-close, .bomzhikhi-settings):hover { color: var(--bomzhikhi-text); }
 #bomzhikhi-root .bomzhikhi-role-controls,
 #bomzhikhi-root .bomzhikhi-results-header,
 #bomzhikhi-root .bomzhikhi-results-actions {
@@ -916,7 +916,8 @@ function createPanel(api, adapter) {
     }
 
     return function Panel({
-        guildId, preferences, onRole, onExclude, onRestore, onClose, onToggleFavorite, onSetCategoryExcluded, onChannelSort
+        guildId, preferences, expandRoleMembersByDefault = false, onOpenSettings,
+        onRole, onExclude, onRestore, onClose, onToggleFavorite, onSetCategoryExcluded, onChannelSort
     }) {
         const [revision, setRevision] = useState(0);
         const [manualRefresh, setManualRefresh] = useState(0);
@@ -1205,7 +1206,10 @@ function createPanel(api, adapter) {
                             "aria-disabled": visibleJoinStatus?.pending || undefined,
                             onClick: () => join(channel)
                         }, "Подключиться")),
-                h("details", { className: "bomzhikhi-channel-members" },
+                h("details", {
+                    className: "bomzhikhi-channel-members",
+                    open: expandRoleMembersByDefault
+                },
                     h("summary", null, memberSummary),
                     channel.selfMatches && h("p", { className: "bomzhikhi-muted" }, "У вас есть эта роль."),
                     channel.members.length
@@ -1235,6 +1239,10 @@ function createPanel(api, adapter) {
                 h("div", null,
                     h("h2", { id: "bomzhikhi-title", className: "bomzhikhi-title" }, "Бомжихи"),
                     h("p", { className: "bomzhikhi-subtitle" }, "Голосовые каналы"))),
+            h("button", {
+                type: "button", className: "bomzhikhi-button bomzhikhi-settings",
+                "aria-label": "Настройки", "aria-haspopup": "dialog", title: "Настройки", onClick: onOpenSettings
+            }, h("span", { "aria-hidden": true }, "⚙︎")),
             h("button", {
                 type: "button", className: "bomzhikhi-button bomzhikhi-close", "aria-label": "Закрыть", onClick: onClose
             }, h("span", { "aria-hidden": true }, "×"))),
@@ -1528,6 +1536,12 @@ module.exports = class Bomzhikhi {
             settings: [
                 {
                     type: "switch",
+                    id: "expandRoleMembersByDefault",
+                    name: "Раскрывать участников с ролью по умолчанию",
+                    value: api.Data.load("expandRoleMembersByDefault") === true
+                },
+                {
+                    type: "switch",
                     id: "automaticUpdates",
                     name: "Автоматические обновления",
                     note: "Проверять GitHub Releases и устанавливать новые стабильные версии плагина.",
@@ -1544,6 +1558,12 @@ module.exports = class Bomzhikhi {
                 }
             ],
             onChange: (_category, id, enabled) => {
+                if (typeof enabled !== "boolean") return;
+                if (id === "expandRoleMembersByDefault") {
+                    api.Data.save(id, enabled);
+                    if (this.panelMount) this.renderPanel();
+                    return;
+                }
                 if (id !== "automaticUpdates") return;
                 api.Data.save(id, enabled);
                 if (enabled) {
@@ -1553,6 +1573,13 @@ module.exports = class Bomzhikhi {
                     this.releaseUpdater?.stopAutomatic();
                 }
             }
+        });
+    }
+
+    openSettings(trigger) {
+        trigger.focus();
+        this.api.UI.showConfirmationModal("Настройки «Бомжихи»", this.getSettingsPanel(), {
+            confirmText: "Готово", cancelText: null
         });
     }
 
@@ -1697,6 +1724,8 @@ module.exports = class Bomzhikhi {
             key: guildId,
             guildId,
             preferences: this.getPreferences(guildId),
+            expandRoleMembersByDefault: this.api.Data.load("expandRoleMembersByDefault") === true,
+            onOpenSettings: event => this.openSettings(event.currentTarget),
             onRole: roleId => this.updatePreferences(guildId, prefs => ({...prefs, roleId})),
             onChannelSort: channelSort => this.updatePreferences(guildId, prefs => {
                 if ((channelSort !== "availability" && channelSort !== "name") || prefs.channelSort === channelSort) return prefs;
