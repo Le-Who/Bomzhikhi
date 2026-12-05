@@ -16,7 +16,7 @@ const roles = [
     {id: "1006", name: "\u200B"}
 ];
 
-function mountPanel(stores, preferences, voiceConnect, handlers = {}) {
+function mountPanel(stores, preferences, voiceConnect, handlers = {}, getByStrings) {
     const state = [];
     const effects = [];
     const frames = new Map();
@@ -26,7 +26,7 @@ function mountPanel(stores, preferences, voiceConnect, handlers = {}) {
         createElement: (type, props, ...children) => ({type, props, children}),
         useState(initial) {
             const index = cursor++;
-            if (!(index in state)) state[index] = initial;
+            if (!(index in state)) state[index] = typeof initial === "function" ? initial() : initial;
             return [state[index], value => {
                 state[index] = typeof value === "function" ? value(state[index]) : value;
             }];
@@ -57,7 +57,7 @@ function mountPanel(stores, preferences, voiceConnect, handlers = {}) {
         {module: {}, BdApi: {React}, window, queueMicrotask},
         {filename}
     );
-    const api = {Webpack: {getStore: name => stores[name], getByKeys: () => voiceConnect}};
+    const api = {Webpack: {getStore: name => stores[name], getByKeys: () => voiceConnect, getByStrings}};
     const adapter = createDiscordAdapter(api);
     const Panel = createPanel(api, adapter);
     function renderChildren(node) {
@@ -203,24 +203,25 @@ test("voice channel rows show total occupancy, capacity, and store updates", asy
     const occupancy = id => text(find(row(id), node => hasClass(node, "bomzhikhi-channel-occupancy")));
 
     const result = adapter.getChannels("guild", "1005", new Set(["excluded"]), new Set()).find(channel => channel.id === "limited");
-    assert.deepEqual([result.occupantCount, result.userLimit, result.members.length], [4, 4, 1]);
-    assert.equal(occupancy("limited"), "4 из 4");
+    assert.deepEqual([result.occupantCount, result.userLimit, result.members.length], [4, 4, 3]);
+    assert.equal(occupancy("limited"), "4/4");
     assert.match(text(row("limited")), /Нет мест/);
+    openRoster(render, "Limited");
     assert.equal(text(find(row("limited"), node => hasClass(node, "bomzhikhi-member-name"))), "matching");
-    assert.equal(occupancy("unlimited"), "2 · без лимита");
-    assert.equal(occupancy("snake-limit"), "1 из 8");
-    assert.equal(occupancy("blocked"), "1 из 4");
+    assert.equal(occupancy("unlimited"), "2/∞");
+    assert.equal(occupancy("snake-limit"), "1/8");
+    assert.equal(occupancy("blocked"), "1/4");
     assert.match(text(row("blocked")), /Вход недоступен/);
-    assert.equal(occupancy("moderator"), "1 из 1");
+    assert.equal(occupancy("moderator"), "1/1");
     assert.ok(action(row("moderator"), "Подключиться к каналу «Moderator»"));
 
     activeUsers.limited = activeUsers.limited.filter(id => id !== "another-role");
     for (const notify of listeners) notify();
     await Promise.resolve();
-    assert.equal(occupancy("limited"), "4 из 4");
+    assert.equal(occupancy("limited"), "4/4");
     assert.equal(flushFrames(), 1);
-    assert.equal(occupancy("limited"), "3 из 4");
-    assert.match(text(row("limited")), /Подключиться/);
+    assert.equal(occupancy("limited"), "3/4");
+    assert.ok(action(row("limited"), "Подключиться к каналу «Limited»"));
 });
 
 function mountVoiceSearch(t, {
@@ -230,6 +231,11 @@ function mountVoiceSearch(t, {
     otherOccupants = ["other-match"],
     membersWithOtherRole = ["another-role"],
     uncachedMembers = [],
+    cameraUsers = [],
+    streamUsers = [],
+    additionalChannels = [],
+    blockedChannels = [],
+    moveAllowedChannels = [],
     excluded = {},
     expandRoleMembersByDefault = false
 } = {}) {
@@ -237,11 +243,13 @@ function mountVoiceSearch(t, {
     const other = {id: "other", type: 2, guild_id: "guild", name: "Alpha"};
     const category = {id: "category", type: 4, guild_id: "guild", name: "Category"};
     const foreign = {...other, id: "foreign", guild_id: "another-guild", name: "Foreign"};
-    const connection = {id: current.id, listed: includeCurrent ? [current, other] : [other]};
-    const occupants = {current: currentOccupants, other: otherOccupants, foreign: ["matching"]};
+    const extra = additionalChannels.map(({id, name, userLimit}) => ({id, name, type: 2, guild_id: "guild", userLimit}));
+    const connection = {id: current.id, listed: [...(includeCurrent ? [current, other] : [other]), ...extra]};
+    const occupants = {current: currentOccupants, other: otherOccupants, foreign: ["matching"],
+        ...Object.fromEntries(additionalChannels.map(({id, occupants}) => [id, occupants]))};
     const listeners = new Set();
     const voiceCalls = [];
-    const channels = new Map([current, other, category, foreign].map(channel => [channel.id, channel]));
+    const channels = new Map([current, other, category, foreign, ...extra].map(channel => [channel.id, channel]));
     const stores = {
         SelectedGuildStore: {getGuildId: () => "guild"},
         SelectedChannelStore: {
@@ -252,10 +260,20 @@ function mountVoiceSearch(t, {
         GuildRoleStore: {getSortedRoles: () => [{id: "guild", name: "@everyone"}, ...roles]},
         GuildChannelStore: {getChannels: () => ({VOCAL: connection.listed.map(channel => ({channel}))})},
         ChannelStore: {getChannel: id => channels.get(id)},
-        VoiceStateStore: {getVoiceStatesForChannel: id => (occupants[id] ?? []).map(userId => ({userId}))},
+        VoiceStateStore: {
+            getVoiceStatesForChannel: id => (occupants[id] ?? []).map(userId => ({
+                userId, selfVideo: cameraUsers.includes(userId), selfStream: streamUsers.includes(userId)
+            })),
+            addChangeListener: callback => listeners.add(callback),
+            removeChangeListener: callback => listeners.delete(callback)
+        },
         GuildMemberStore: {getMember: (_, id) => uncachedMembers.includes(id) ? undefined :
             {roles: [membersWithOtherRole.includes(id) ? "1003" : "1005"]}},
-        PermissionStore: {can: () => true},
+        PermissionStore: {can: (permission, channel) => {
+            if (permission === (1n << 20n)) return !blockedChannels.includes(channel.id);
+            if (permission === (1n << 24n)) return moveAllowedChannels.includes(channel.id);
+            return true;
+        }},
         UserStore: {getCurrentUser: () => ({id: "self"}), getUser: id => ({username: id})}
     };
     const preferences = {roleId: "1005", channelSort: "name", favoriteRoleIds: [], excluded, excludedCategories: {}};
@@ -263,6 +281,19 @@ function mountVoiceSearch(t, {
         handleVoiceConnect: ({channel}) => voiceCalls.push(channel.id)
     }, {
         expandRoleMembersByDefault,
+        onCameraOnly: cameraOnly => { preferences.cameraOnly = cameraOnly; },
+        onStreamOnly: streamOnly => { preferences.streamOnly = streamOnly; },
+        onJoinableOnly: joinableOnly => { preferences.joinableOnly = joinableOnly; },
+        onChannelSort: channelSort => { preferences.channelSort = channelSort; },
+        onToggleFavorite: roleId => {
+            preferences.favoriteRoleIds = preferences.favoriteRoleIds.includes(roleId)
+                ? preferences.favoriteRoleIds.filter(id => id !== roleId) : [...preferences.favoriteRoleIds, roleId];
+        },
+        onRole: roleId => {
+            preferences.roleId = roleId;
+            preferences.roleFilterEnabled = true;
+        },
+        onRoleFilter: roleFilterEnabled => { preferences.roleFilterEnabled = roleFilterEnabled; },
         onExclude: ({id, name}) => { preferences.excluded = {...preferences.excluded, [id]: name}; },
         onRestore: id => {
             const excluded = {...preferences.excluded};
@@ -295,6 +326,15 @@ function action(panel, label) {
     return find(panel, node => node.type === "button" && node.props?.["aria-label"] === label);
 }
 
+function summaryLabel(row) {
+    return find(row, node => hasClass(node, "bomzhikhi-channel-toggle"))?.props?.["aria-description"];
+}
+
+function openRoster(render, name) {
+    const button = action(render(), `Состав канала «${name}»`);
+    if (!button.props["aria-expanded"]) button.props.onClick();
+}
+
 test("the role-member default is global, persists, and rerenders an open panel", () => {
     const {exports: Plugin} = vm.runInNewContext(
         fs.readFileSync(filename, "utf8") + "\nmodule",
@@ -325,24 +365,38 @@ test("the role-member default is global, persists, and rerenders an open panel",
     assert.equal(renders, 2);
 });
 
-test("voice rows collapse matching members separately from total channel occupancy", t => {
-    const {render} = mountVoiceSearch(t);
-    const currentRow = find(render(), node => hasClass(node, "bomzhikhi-channel") && node.props.key === "current");
-    const memberDetails = find(currentRow, node => node.type === "details");
-    assert.equal(text(find(currentRow, node => hasClass(node, "bomzhikhi-channel-occupancy"))), "3 из 4");
-    assert.ok(memberDetails, "expected a member disclosure");
-    assert.ok(!memberDetails.props?.open, "the member disclosure starts collapsed");
-    assert.equal(text(find(memberDetails, node => node.type === "summary")).trim(), "Участники с ролью (2)");
-    assert.match(text(memberDetails), /У вас есть эта роль\./);
-    assert.ok(action(memberDetails, "Исключить из результатов: matching"));
-    assert.equal(action(memberDetails, "Исключить из результатов: another-role"), undefined);
-    assert.equal(action(memberDetails, "Исключить из результатов: self"), undefined);
+test("the card expands the full roster, with role matches first and self shown without actions", t => {
+    const {render} = mountVoiceSearch(t, {currentOccupants: ["another-role", "self", "matching"]});
+    const row = () => find(render(), node => hasClass(node, "bomzhikhi-channel") && node.props.key === "current");
+    const button = () => action(row(), "Состав канала «Zulu»");
+    const roster = () => find(row(), node => node.props?.id === button().props["aria-controls"]);
+    assert.equal(text(find(row(), node => hasClass(node, "bomzhikhi-channel-occupancy"))), "3/4");
+    assert.equal(button().props["aria-expanded"], false);
+    assert.equal(roster().props.hidden, true);
+    assert.equal(action(row(), "Исключить из результатов: matching"), undefined, "closed rosters are not mounted");
+    assert.match(summaryLabel(row()), /^Участники с ролью \(2\)/);
+
+    row().props.onClick({target: {closest: () => null}});
+    assert.equal(button().props["aria-expanded"], true);
+    const entries = findAll(roster(), node => hasClass(node, "bomzhikhi-member"));
+    assert.deepEqual(Array.from(entries, entry => entry.props.key), ["self", "matching", "another-role"]);
+    assert.deepEqual(Array.from(entries, entry => entry.props["data-has-role"]), [true, true, false]);
+    assert.equal(text(entries[0]), "Вы");
+    assert.equal(find(entries[0], node => node.type === "button"), undefined);
+    assert.ok(find(entries[1], node => node.props?.["aria-label"] === "Есть выбранная роль"));
+    assert.ok(action(entries[2], "Исключить из результатов: another-role"));
+    assert.equal(action(entries[2], "Отслеживать: another-role").props.title, "Отслеживать");
+    assert.equal(action(entries[2], "Исключить из результатов: another-role").props.title, "Исключить");
+    row().props.onClick({target: {closest: () => ({})}});
+    assert.equal(button().props["aria-expanded"], true);
+    button().props.onClick();
+    assert.equal(button().props["aria-expanded"], false);
 });
 
 test("the enabled member default opens current and other voice channel disclosures", t => {
     const {render} = mountVoiceSearch(t, {expandRoleMembersByDefault: true});
     const memberLists = findAll(render(), node => hasClass(node, "bomzhikhi-channel-members"));
-    assert.deepEqual(memberLists.map(node => node.props.open), [true, true]);
+    assert.deepEqual(memberLists.map(node => node.props.hidden), [false, false]);
 });
 
 test("a four-of-eight channel reports both role matches when one is excluded", t => {
@@ -353,10 +407,11 @@ test("a four-of-eight channel reports both role matches when one is excluded", t
         excluded: {"excluded-match": "excluded-match", "another-role": "another-role", "other-match": "other-match"}
     });
     const currentRow = () => find(render(), node => hasClass(node, "bomzhikhi-channel") && node.props.key === "current");
-    const memberDetails = () => find(currentRow(), node => node.type === "details");
-    const summary = () => text(find(memberDetails(), node => node.type === "summary")).trim();
+    openRoster(render, "Zulu");
+    const memberDetails = () => find(currentRow(), node => hasClass(node, "bomzhikhi-channel-members"));
+    const summary = () => summaryLabel(currentRow());
 
-    assert.equal(text(find(currentRow(), node => hasClass(node, "bomzhikhi-channel-occupancy"))), "4 из 8");
+    assert.equal(text(find(currentRow(), node => hasClass(node, "bomzhikhi-channel-occupancy"))), "4/8");
     assert.match(summary(), /Участники с ролью \(2\).*Исключено:\s*1/);
     assert.ok(action(memberDetails(), "Исключить из результатов: matching"));
     for (const id of ["excluded-match", "another-role", "other-match", "self"]) {
@@ -367,7 +422,7 @@ test("a four-of-eight channel reports both role matches when one is excluded", t
 
     action(memberDetails(), "Исключить из результатов: matching").props.onClick();
     assert.match(summary(), /Участники с ролью \(2\).*Исключено:\s*2/);
-    assert.match(text(memberDetails()), /Вернуть участников можно в разделе «Исключения»\./);
+    assert.match(text(memberDetails()), /Вы/);
     assert.equal(action(memberDetails(), "Исключить из результатов: matching"), undefined);
     assert.deepEqual(channelNames(render()), ["Zulu"]);
 
@@ -382,23 +437,22 @@ test("@everyone includes the current user and uncached voice participants withou
         currentOccupants: ["uncached", "self"],
         uncachedMembers: ["uncached", "self"]
     });
-    const currentMembers = () => {
-        const currentRow = find(render(), node => hasClass(node, "bomzhikhi-channel") && node.props.key === "current");
-        return find(currentRow, node => node.type === "details");
-    };
-    const memberSummary = () => text(find(currentMembers(), node => node.type === "summary")).trim();
+    openRoster(render, "Zulu");
+    const currentRow = () => find(render(), node => hasClass(node, "bomzhikhi-channel") && node.props.key === "current");
+    const memberSummary = () => summaryLabel(currentRow());
 
-    assert.equal(memberSummary(), "Участники с ролью (0)");
-    assert.match(text(currentMembers()), /В канале нет участников с этой ролью\./);
+    assert.match(memberSummary(), /^Участники с ролью \(0\)/);
+    assert.equal(findAll(currentRow(), node => node.props?.["data-has-role"] === true).length, 0);
     preferences.roleId = "guild";
-    assert.equal(memberSummary(), "Участники с ролью (2)");
-    assert.match(text(currentMembers()), /У вас есть эта роль\./);
-    assert.ok(action(currentMembers(), "Исключить из результатов: uncached"));
-    assert.equal(action(currentMembers(), "Исключить из результатов: self"), undefined);
+    assert.match(memberSummary(), /^Участники с ролью \(2\)/);
+    assert.equal(findAll(currentRow(), node => node.props?.["data-has-role"] === true).length, 2);
+    assert.ok(action(currentRow(), "Исключить из результатов: uncached"));
+    assert.equal(action(currentRow(), "Исключить из результатов: self"), undefined);
 });
 
 test("the current voice channel appears above results even when absent from the guild voice list", t => {
     const {render} = mountVoiceSearch(t);
+    openRoster(render, "Zulu");
     const panel = render();
 
     assert.ok(currentHeading(panel), "expected the current voice channel section");
@@ -411,8 +465,10 @@ test("the current voice channel remains available when excluding and restoring i
     const {render, voiceCalls} = mountVoiceSearch(t, {includeCurrent: true});
     const excludeMatching = "Исключить из результатов: matching";
 
+    openRoster(render, "Zulu");
+    openRoster(render, "Alpha");
     let panel = render();
-    assert.equal(action(panel, "Исключить из результатов: another-role"), undefined);
+    assert.ok(action(panel, "Исключить из результатов: another-role"));
     assert.equal(action(panel, "Исключить из результатов: self"), undefined);
     action(panel, excludeMatching).props.onClick();
     panel = render();
@@ -423,7 +479,7 @@ test("the current voice channel remains available when excluding and restoring i
     panel = render();
     assert.deepEqual(channelNames(panel), ["Zulu"]);
     assert.ok(currentHeading(panel));
-    assert.equal(text(find(panel, node => hasClass(node, "bomzhikhi-channel-occupancy"))), "3 из 4");
+    assert.equal(text(find(panel, node => hasClass(node, "bomzhikhi-channel-occupancy"))), "3/4");
     action(panel, "Вернуть в результаты: matching").props.onClick();
     panel = render();
     assert.ok(action(panel, excludeMatching));
@@ -471,4 +527,359 @@ test("the current voice channel respects the selected server, excluded categorie
     preferences.roleId = null;
     assert.equal(currentHeading(render()), undefined);
     assert.deepEqual(channelNames(render()), []);
+});
+
+test("camera search matches role and webcam on the same person and rechecks the filter when joining", async t => {
+    const cameraUsers = ["another-role", "other-match"];
+    const {preferences, render, refresh, voiceCalls} = mountVoiceSearch(t, {
+        cameraUsers, streamUsers: ["matching"]
+    });
+    const checkbox = () => find(render(), node => node.type === "input" && node.props.type === "checkbox");
+    assert.equal(checkbox().props.checked, false);
+    checkbox().props.onChange({target: {checked: true}});
+    assert.equal(checkbox().props.checked, true);
+    let panel = render();
+    assert.deepEqual(channelNames(panel), ["Alpha"]);
+    assert.match(summaryLabel(panel), /Участники с ролью и камерой \(1\)/);
+    const join = action(panel, "Подключиться к каналу «Alpha»");
+    cameraUsers.pop();
+    await join.props.onClick();
+    assert.deepEqual(voiceCalls, []);
+    await refresh();
+    assert.deepEqual(channelNames(render()), []);
+
+    action(render(), "Сбросить роль").props.onClick();
+    assert.equal(preferences.roleId, null);
+    openRoster(render, "Zulu");
+    panel = render();
+    assert.deepEqual(channelNames(panel), ["Zulu"]);
+    assert.match(summaryLabel(panel), /Участники с камерой \(1\)/);
+    assert.ok(action(panel, "Исключить из результатов: another-role"));
+    assert.ok(action(panel, "Исключить из результатов: matching"));
+});
+
+test("role sorts put joinable channels ahead, then compare count or share of all occupants", t => {
+    const {preferences, render} = mountVoiceSearch(t, {
+        additionalChannels: [
+            {id: "count", name: "Count", occupants: ["m1", "m2", "m3", "other1", "other2"]},
+            {id: "share", name: "Share", occupants: ["m4", "m5"]},
+            {id: "blocked", name: "Blocked", occupants: ["m6", "m7", "m8", "m9"]}
+        ],
+        membersWithOtherRole: ["other1", "other2"],
+        blockedChannels: ["blocked"]
+    });
+    preferences.channelSort = "roleCount";
+    assert.deepEqual(channelNames(render()), ["Zulu", "Count", "Share", "Alpha", "Blocked"]);
+    preferences.channelSort = "perspective";
+    assert.deepEqual(channelNames(render()), ["Zulu", "Share", "Alpha", "Count", "Blocked"]);
+});
+
+test("perspective uses every real occupant and preserves joinability, exact ratios and role-count ties", t => {
+    const {preferences, render} = mountVoiceSearch(t, {
+        currentOccupants: ["self"],
+        otherOccupants: ["alpha"],
+        additionalChannels: [
+            {id: "share", name: "Share", occupants: ["share-a", "share-b"]},
+            {id: "equal", name: "Tie", occupants: ["tie-a", "tie-b"]},
+            {id: "middle", name: "Middle", userLimit: 20, occupants: ["middle-a", "middle-b", "other-a"]},
+            {id: "count", name: "Count", userLimit: 12, occupants: ["count-a", "count-b", "count-c", "other-b", "other-c"]},
+            {id: "full", name: "Full", userLimit: 1, occupants: ["full-a"]},
+            {id: "blocked", name: "Blocked", occupants: ["blocked-a", "blocked-b"]},
+            {id: "move", name: "Move", userLimit: 1, occupants: ["move-a"]},
+            {id: "empty", name: "Empty", occupants: []}
+        ],
+        membersWithOtherRole: ["other-a", "other-b", "other-c"],
+        cameraUsers: ["self", "alpha", "share-a", "tie-a", "middle-a", "count-a", "full-a", "blocked-a", "move-a"],
+        streamUsers: ["self", "alpha", "share-a", "tie-a", "middle-a", "count-a", "full-a", "blocked-a", "move-a"],
+        excluded: {"middle-b": "Excluded role holder", "other-b": "Excluded other occupant"},
+        blockedChannels: ["blocked"],
+        moveAllowedChannels: ["move"]
+    });
+    const sort = () => find(render(), node => node.type === "select" && node.props["aria-label"] === "Порядок каналов");
+    const roleBadge = (id) => {
+        const row = find(render(), node => node.props?.["data-channel-id"] === id);
+        return find(row, node => node.props?.["data-kind"] === "role");
+    };
+    sort().props.onChange({target: {value: "roleCount"}});
+    assert.deepEqual(channelNames(render()), ["Zulu", "Count", "Middle", "Share", "Tie", "Alpha", "Move", "Blocked", "Full"]);
+    assert.equal(text(roleBadge("middle")), "2");
+    sort().props.onChange({target: {value: "perspective"}});
+    assert.deepEqual(channelNames(render()), ["Zulu", "Share", "Tie", "Alpha", "Move", "Middle", "Count", "Blocked", "Full"]);
+    assert.equal(text(roleBadge("middle")), "2/3 · 67%");
+    assert.match(roleBadge("count").props.title, /3 из 5/);
+
+    preferences.cameraOnly = true;
+    preferences.streamOnly = true;
+    assert.deepEqual(channelNames(render()), ["Zulu", "Share", "Tie", "Alpha", "Move", "Middle", "Count", "Blocked", "Full"]);
+    assert.equal(text(roleBadge("middle")), "2/3 · 67%");
+    assert.match(summaryLabel(find(render(), node => node.props?.["data-channel-id"] === "middle")), /2 из 3/);
+    find(render(), node => node.props?.id === "bomzhikhi-role-heading").props.onClick();
+    assert.equal(sort().props.value, "perspective");
+    assert.deepEqual(channelNames(render()), ["Zulu", "Alpha", "Count", "Middle", "Move", "Share", "Tie", "Blocked", "Full"]);
+    assert.equal(roleBadge("middle"), undefined);
+    assert.match(text(render()), /Фильтр роли выключен.*доступности и названию/);
+});
+
+test("the favorite button keeps one SVG shape while changing pressed state and its tooltip", t => {
+    const {render} = mountVoiceSearch(t);
+    const star = () => action(render(), "Избранная роль");
+    const shape = () => find(star(), node => node.type === "path").props.d;
+    const geometry = shape();
+    assert.equal(star().props["aria-pressed"], false);
+    assert.equal(star().props.title, "Добавить роль в избранное");
+    star().props.onClick();
+    assert.equal(star().props["aria-pressed"], true);
+    assert.equal(star().props.title, "Убрать роль из избранного");
+    assert.equal(shape(), geometry);
+    star().props.onClick();
+    assert.equal(star().props["aria-pressed"], false);
+});
+
+test("an empty pinned channel displays no percentage in perspective mode", t => {
+    const {preferences, render} = mountVoiceSearch(t, {
+        currentOccupants: [], otherOccupants: [],
+        additionalChannels: [{id: "occupied", name: "Occupied", occupants: ["other-match"]}]
+    });
+    preferences.channelSort = "perspective";
+    const panel = render();
+    assert.deepEqual(channelNames(panel), ["Zulu", "Occupied"]);
+    const current = find(panel, node => node.props?.["data-channel-id"] === "current");
+    const badge = find(current, node => node.props?.["data-kind"] === "role");
+    assert.equal(text(badge), "0/0");
+    assert.equal(badge.props.title, "0 из 0 в канале с выбранной ролью");
+});
+
+test("the role picker keeps Discord order while counts load and sorts using one guild request", async t => {
+    const listeners = new Set();
+    const counts = {};
+    let resolveRequest;
+    let requests = 0;
+    const request = new Promise(resolve => { resolveRequest = resolve; });
+    const guildRoles = [...roles, {id: "guild", name: "@everyone"}];
+    const stores = {
+        SelectedGuildStore: {getGuildId: () => "guild"},
+        GuildRoleStore: {getSortedRoles: () => guildRoles},
+        GuildRoleMemberCountStore: {
+            getRoleMemberCount: () => counts,
+            shouldFetch: () => !Object.hasOwn(counts, "1001"),
+            addChangeListener: callback => listeners.add(callback),
+            removeChangeListener: callback => listeners.delete(callback)
+        }
+    };
+    const preferences = {roleId: null, favoriteRoleIds: ["1004", "1006"], excluded: {}, excludedCategories: {}};
+    const {adapter, render, runEffects, flushFrames} = mountPanel(stores, preferences, null, {}, () => async guildId => {
+        assert.equal(guildId, "guild");
+        requests++;
+        await request;
+        Object.assign(counts, {"1001": 4, "1003": 50, "1006": 0});
+        for (const notify of listeners) notify();
+    });
+    find(render(), node => hasClass(node, "bomzhikhi-role-button")).props.onClick();
+    render();
+    const cleanup = runEffects();
+    t.after(() => cleanup.forEach(callback => callback?.()));
+    flushFrames();
+    const order = () => findAll(render(), node => hasClass(node, "bomzhikhi-role-option"))
+        .map(node => node.props.title.replace("ID: ", ""));
+    assert.deepEqual(order(), ["1004", "1006", "1001", "1002", "1003", "1005", "guild"]);
+    await adapter.requestRoleMemberCounts("guild");
+    assert.equal(requests, 1);
+
+    resolveRequest();
+    await request;
+    await Promise.resolve();
+    assert.equal(flushFrames(), 1);
+    assert.deepEqual(order(), ["1006", "1004", "guild", "1003", "1001", "1002", "1005"]);
+    await adapter.requestRoleMemberCounts("guild");
+    assert.equal(requests, 1);
+});
+
+test("role toggle keeps the selected role and combines independently with other filters", t => {
+    const {preferences, render} = mountVoiceSearch(t, {
+        currentOccupants: ["self"],
+        otherOccupants: ["matching"],
+        additionalChannels: [
+            {id: "other-role", name: "Other role", occupants: ["another-role"]},
+            {id: "empty", name: "Empty", occupants: []}
+        ],
+        cameraUsers: ["another-role"]
+    });
+    const toggle = () => find(render(), node => node.props?.id === "bomzhikhi-role-heading");
+    const picker = () => find(render(), node => node.props?.id === "bomzhikhi-role-picker");
+    assert.equal(toggle().props["aria-pressed"], true, "a saved role is active by default");
+    assert.deepEqual(channelNames(render()), ["Zulu", "Alpha"]);
+    toggle().props.onClick();
+    assert.equal(preferences.roleId, "1005");
+    assert.equal(toggle().props["aria-pressed"], false);
+    assert.equal(picker(), undefined);
+    assert.deepEqual(channelNames(render()), ["Zulu", "Alpha", "Other role"]);
+
+    preferences.cameraOnly = true;
+    assert.deepEqual(channelNames(render()), ["Other role"]);
+    toggle().props.onClick();
+    assert.equal(toggle().props["aria-pressed"], true);
+    assert.deepEqual(channelNames(render()), []);
+
+    toggle().props.onClick();
+    find(render(), node => hasClass(node, "bomzhikhi-role-button")).props.onClick();
+    const role = find(picker(), node => hasClass(node, "bomzhikhi-role-option") && node.props.title === "ID: 1003");
+    role.props.onClick();
+    assert.equal(preferences.roleId, "1003");
+    assert.equal(toggle().props["aria-pressed"], true);
+    assert.deepEqual(channelNames(render()), ["Other role"]);
+    action(render(), "Сбросить роль").props.onClick();
+    assert.equal(preferences.roleId, null);
+    assert.equal(toggle().props["aria-pressed"], undefined);
+    toggle().props.onClick();
+    assert.ok(picker(), "with no selection, the role control opens the picker");
+});
+
+test("participant profile links use the corresponding service and keep clicks inside the link", t => {
+    const id = "1152889909363875900";
+    const {render} = mountVoiceSearch(t, {otherOccupants: [id]});
+    openRoster(render, "Alpha");
+    const panel = render();
+    const links = findAll(panel, node => node.type === "a");
+    assert.deepEqual(Array.from(links, link => link.props.href), [
+        `https://discord-sensor.com/members/${id}`,
+        `https://discord-tracker.com/profile/${id}`
+    ]);
+    let stopped = 0;
+    for (const link of links) {
+        assert.equal(link.props.target, "_blank");
+        assert.match(link.props.rel, /noopener/);
+        assert.match(link.children[0].props.src, /^data:image\//);
+        link.props.onClick({stopPropagation() { stopped++; }});
+    }
+    assert.equal(stopped, links.length);
+});
+
+test("camera and stream filters combine on one participant while badges count everyone in the room", t => {
+    const both = ["same-person"];
+    const {preferences, render} = mountVoiceSearch(t, {
+        currentOccupants: [],
+        otherOccupants: ["camera-only", "stream-only"],
+        additionalChannels: [{id: "mixed", name: "Beta", occupants: [...both, "another-role"]}],
+        cameraUsers: [...both, "camera-only", "another-role"],
+        streamUsers: [...both, "stream-only", "another-role"]
+    });
+    preferences.streamOnly = true;
+    assert.deepEqual(channelNames(render()), ["Alpha", "Beta"]);
+    preferences.cameraOnly = true;
+    openRoster(render, "Beta");
+    const panel = render();
+    assert.deepEqual(channelNames(panel), ["Beta"]);
+    assert.match(summaryLabel(panel), /Участники с ролью, камерой и стримом \(1\)/);
+    assert.match(summaryLabel(panel), /Включённые камеры: 2\. Активные стримы: 2/);
+    assert.ok(action(panel, "Исключить из результатов: another-role"));
+    preferences.roleId = null;
+    assert.doesNotMatch(summaryLabel(render()), /выбранной ролью/);
+});
+
+test("camera and free-slot sorting put joinable rooms first and filter out unavailable rooms on request", t => {
+    const {preferences, render} = mountVoiceSearch(t, {
+        otherOccupants: ["m1"],
+        additionalChannels: [
+            {id: "camera", name: "Many cameras", occupants: ["m2", "m3"], userLimit: 3},
+            {id: "blocked", name: "Blocked", occupants: ["m4", "m5", "m6"]},
+            {id: "empty", name: "Empty", occupants: [], userLimit: 8}
+        ],
+        cameraUsers: ["m2", "m3", "m4", "m5", "m6"],
+        blockedChannels: ["blocked"]
+    });
+    preferences.channelSort = "cameras";
+    assert.deepEqual(channelNames(render()), ["Zulu", "Many cameras", "Alpha", "Blocked"]);
+    preferences.roleId = null;
+    preferences.joinableOnly = true;
+    preferences.channelSort = "freeSlots";
+    assert.deepEqual(channelNames(render()), ["Zulu", "Alpha", "Empty", "Many cameras"]);
+});
+
+test("tracked names survive leaving voice or losing server/channel visibility", async t => {
+    const id = "1152889909363875900";
+    const listeners = new Set();
+    let underTest = {channelId: "voice"};
+    let allowed = true;
+    let guildPresent = true;
+    let queries = 0;
+    const subscriptions = {
+        addChangeListener: listener => listeners.add(listener),
+        removeChangeListener: listener => listeners.delete(listener)
+    };
+    const channels = {
+        voice: {name: "Green room", type: 2, guild_id: "second"},
+        stage: {name: "Stage", type: 13, guild_id: "second"},
+        dm: {name: "Private", type: 3}
+    };
+    const stores = {
+        SelectedGuildStore: {getGuildId: () => "guild"},
+        ChannelStore: {getChannel: key => channels[key]},
+        GuildStore: {...subscriptions, getGuild: key => key === "second" && guildPresent ? {name: "Second server"} : undefined},
+        VoiceStateStore: {...subscriptions, getDiscoverableVoiceStateForUser() { queries++; return underTest; },
+            getVoiceStateForUser() { throw Error("must only use the discoverable API when supplied"); }},
+        PermissionStore: {...subscriptions, can: () => allowed},
+        UserStore: {getUser: () => ({username: "Current name"})}
+    };
+    const removed = [];
+    const handlers = {activeView: "channels", trackedUsers: {[id]: "Saved name"},
+        onViewChange: view => { handlers.activeView = view; },
+        onUntrack: removedId => { removed.push(removedId); delete handlers.trackedUsers[removedId]; }
+    };
+    const preferences = {roleId: "absent", favoriteRoleIds: [], excluded: {[id]: "Excluded"}, excludedCategories: {}, streamOnly: true};
+    const {render, runEffects, flushFrames} = mountPanel(stores, preferences, null, handlers);
+    render();
+    const cleanups = runEffects();
+    t.after(() => cleanups.forEach(cleanup => cleanup?.()));
+    assert.equal(queries, 0);
+    find(render(), node => node.type === "button" && text(node) === "Отслеживаемые").props.onClick();
+    const watched = () => find(render(), node => node.props?.id === "bomzhikhi-tracked-view");
+    assert.match(text(watched()), /Current nameSecond server \/ Green room/);
+    assert.equal(findAll(watched(), node => node.type === "a").length, 2);
+
+    const refresh = async () => {
+        for (const notify of listeners) notify();
+        await Promise.resolve();
+        assert.equal(flushFrames(), 1);
+    };
+    for (const state of [{channelId: "dm"}, {channelId: "voice", discoverable: false}, undefined]) {
+        underTest = state;
+        await refresh();
+        assert.match(text(watched()), /Current nameНе виден в голосовых каналах/);
+    }
+    underTest = {channelId: "stage"};
+    await refresh();
+    assert.match(text(watched()), /Second server \/ Stage/);
+    allowed = false;
+    await refresh();
+    assert.match(text(watched()), /Current nameНе виден в голосовых каналах/);
+    allowed = true;
+    guildPresent = false;
+    await refresh();
+    assert.match(text(watched()), /Current nameНе виден в голосовых каналах/);
+    action(watched(), "Перестать отслеживать: Current name").props.onClick();
+    assert.deepEqual(removed, [id]);
+});
+
+test("the watchlist saves only unique IDs and fallback names, and compact mode is a global setting", () => {
+    const {exports: Plugin} = vm.runInNewContext(
+        fs.readFileSync(filename, "utf8") + "\nmodule", {module: {}}, {filename}
+    );
+    const saved = new Map();
+    const api = {
+        Data: {load: key => saved.get(key), save: (key, value) => saved.set(key, value)},
+        UI: {buildSettingsPanel: configuration => configuration},
+        React: {createElement: (_, props) => props}
+    };
+    const id = "1152889909363875900";
+    const plugin = Object.assign(new Plugin(), {api, guildId: "guild", preferences: {}, trackedUsers: {},
+        panelMount: {render() {}}, Panel() {}});
+    const settings = plugin.getSettingsPanel();
+    assert.equal(settings.settings.find(setting => setting.id === "compactRows").value, false);
+    settings.onChange(null, "compactRows", true);
+    assert.equal(plugin.getSettingsPanel().settings.find(setting => setting.id === "compactRows").value, true);
+    plugin.updateTrackedUsers(id, "Fallback");
+    plugin.updateTrackedUsers(id, "Duplicate");
+    assert.deepEqual(Object.entries(saved.get("trackedUsers")), [[id, "Fallback"]]);
+    plugin.updateTrackedUsers(id);
+    assert.deepEqual(Object.entries(saved.get("trackedUsers")), []);
 });
