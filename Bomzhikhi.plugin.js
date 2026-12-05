@@ -2,7 +2,7 @@
  * @name Бомжихи
  * @author Codex
  * @description Поиск голосовых каналов по ролям, камерам и стримам. Быстрое подключение и список отслеживаемых участников.
- * @version 1.7.0
+ * @version 1.8.0
  * @source https://github.com/Le-Who/Bomzhikhi
  */
 
@@ -30,6 +30,11 @@ const CHANNEL_SORTS = {
     cameras: "По активным камерам",
     freeSlots: "По свободным местам"
 };
+const CHANNEL_REFRESH_PRESETS = new Map([[0, "Сразу"], [5, "5 с"], [15, "15 с"], [30, "30 с"], [60, "60 с"]]);
+const MAX_CHANNEL_REFRESH_SECONDS = Math.floor(2147483647 / 1000);
+function isChannelRefreshInterval(value) {
+    return Number.isInteger(value) && value >= 0 && value <= MAX_CHANNEL_REFRESH_SECONDS;
+}
 const normalizeChannelSort = value =>
     typeof value === "string" && Object.hasOwn(CHANNEL_SORTS, value) ? value : "availability";
 const UPDATE_INTERVAL = 4 * 60 * 60 * 1000;
@@ -235,6 +240,7 @@ function createDiscordAdapter(api) {
     let permissions;
     let users;
     let voiceConnect;
+    let browsedGuildId = null;
     const pendingRoleCounts = new Set();
 
     function refresh() {
@@ -263,7 +269,27 @@ function createDiscordAdapter(api) {
     const GUILD_STAGE_VOICE = 13;
     const isFunction = (value) => typeof value === "function";
     const hasVoiceAction = () => isFunction(voiceConnect?.handleVoiceConnect);
-    const getGuildId = () => selectedGuild?.getGuildId?.() || null;
+    function getGuildChoices() {
+        return Object.values(guilds?.getGuilds?.() ?? {}).filter(guild =>
+            typeof guild?.id === "string" && typeof guild.name === "string" && !guild.unavailable
+        ).map(({id, name, icon, acronym}) => ({id, name, icon, acronym}));
+    }
+
+    function getGuildId() {
+        const nativeGuildId = selectedGuild?.getGuildId?.() || null;
+        const available = guilds?.getGuilds?.();
+        if (!available) return nativeGuildId;
+        if (browsedGuildId && available[browsedGuildId] && !available[browsedGuildId].unavailable) return browsedGuildId;
+        browsedGuildId = null;
+        if (nativeGuildId && available[nativeGuildId] && !available[nativeGuildId].unavailable) return nativeGuildId;
+        return Object.values(available).find(guild => guild?.id && !guild.unavailable)?.id ?? null;
+    }
+
+    function browseGuild(id) {
+        if (!getGuildChoices().some(guild => guild.id === id)) return false;
+        browsedGuildId = id;
+        return true;
+    }
 
     refresh();
 
@@ -334,6 +360,11 @@ function createDiscordAdapter(api) {
 
     function isVisibleVoice(channel, guildId) {
         return channel?.type === GUILD_VOICE && channel.guild_id === guildId && can(VIEW_CHANNEL, channel);
+    }
+
+    function keepVisibleChannels(guildId, results) {
+        if (guildId !== getGuildId()) return [];
+        return results.filter(({id}) => isVisibleVoice(channels?.getChannel?.(id), guildId));
     }
 
     function getTrackedUsers(trackedUsers) {
@@ -426,7 +457,7 @@ function createDiscordAdapter(api) {
             const hasRole = Boolean(roleId && (roleId === guildId || member?.roles?.includes(roleId)));
             const self = id === selfId;
             const excluded = !self && excludedIds?.has(id);
-            if (!excluded) roster.push({id, member, hasRole, self});
+            if (!excluded) roster.push({id, member, hasRole, self, camera, stream});
             if (hasRole) roleMatchCount++;
             if ((roleId && !hasRole) || (cameraOnly && !camera) || (streamOnly && !stream)) continue;
             matchCount++;
@@ -471,9 +502,9 @@ function createDiscordAdapter(api) {
             if (!connected && filters.joinableOnly && !joinable) continue;
             const {roster, visibleMatchCount, ...matches} = getMatchingOccupants(guildId, roleId, occupants, selfId, excludedIds, filters);
             if (connected ? mediaFiltered && !matches.matchCount : matchingRequired && !visibleMatchCount) continue;
-            const members = roster.sort((a, b) => Number(b.hasRole) - Number(a.hasRole)).map(({id, member, hasRole, self}) => {
+            const members = roster.sort((a, b) => Number(b.hasRole) - Number(a.hasRole)).map(({id, member, ...status}) => {
                 const user = users?.getUser?.(id);
-                return {id, name: self ? "Вы" : member?.nick || user?.globalName || user?.username || id, hasRole, self};
+                return {id, name: status.self ? "Вы" : member?.nick || user?.globalName || user?.username || id, ...status};
             });
             const category = getVisibleCategory(guildId, channel.parent_id);
             results.push({
@@ -516,6 +547,9 @@ function createDiscordAdapter(api) {
     return {
         refresh,
         getGuildId,
+        getGuildChoices,
+        browseGuild,
+        resetBrowsedGuild() { browsedGuildId = null; },
         getProblem,
         getRoles,
         sortRolesByMembership,
@@ -523,20 +557,24 @@ function createDiscordAdapter(api) {
         getCategories,
         getTrackedUsers,
         getChannels,
+        keepVisibleChannels,
         subscribeGuild(listener) {
-            let previousGuildId = getGuildId();
-            return subscribe([selectedGuild], () => {
-                const guildId = getGuildId();
-                if (guildId === previousGuildId) return;
-                previousGuildId = guildId;
-                listener();
-            });
+            return subscribe([selectedGuild, guilds], listener);
         },
         subscribeContent(listener) {
             return subscribe([
                 voiceStates, selectedChannel, permissions, channels, guilds, guildChannels, guildRoles, guildRoleMemberCounts,
                 guildMembers, users
             ], listener);
+        },
+        subscribeTimedChannels(listener) {
+            return subscribe([voiceStates, selectedChannel, permissions, channels, guildChannels, guildRoles, guildMembers, users],
+                listener);
+        },
+        subscribePausedChannels(listener, pickerOpen) {
+            const stores = [permissions, channels, guildChannels];
+            if (pickerOpen) stores.push(guildRoles, guildRoleMemberCounts);
+            return subscribe(stores, listener);
         },
         join(guildId, channelId, roleId, excludedIds, excludedCategoryIds, filters = {}) {
             if (!guildId || guildId !== getGuildId()) return false;
@@ -657,34 +695,62 @@ body:has(:is([aria-modal="true"], .bd-modal-wrapper):not(#bomzhikhi-root *, [hid
     display: flex;
     align-items: center;
     gap: 11px;
-    padding: 12px 15px;
+    padding: 12px 10px;
     cursor: grab;
     touch-action: none;
     user-select: none;
 }
 #bomzhikhi-root .bomzhikhi-header-main:active { cursor: grabbing; }
-#bomzhikhi-root .bomzhikhi-brand-icon {
+#bomzhikhi-root .bomzhikhi-guild-avatar {
     display: inline-flex;
     flex: none;
     align-items: center;
     justify-content: center;
-    gap: 3px;
-    width: 38px;
-    height: 38px;
+    width: 30px;
+    height: 30px;
     color: var(--bomzhikhi-accent);
     background: var(--bomzhikhi-selected);
-    border-radius: 10px;
+    border-radius: 8px;
+    overflow: hidden;
+    font-size: 12px;
+    font-weight: 750;
 }
-#bomzhikhi-root .bomzhikhi-brand-icon span {
-    width: 3px;
-    height: 12px;
-    border-radius: 2px;
-    background: currentColor;
+#bomzhikhi-root .bomzhikhi-guild-avatar img { width: 100%; height: 100%; object-fit: cover; }
+#bomzhikhi-root .bomzhikhi-header .bomzhikhi-guild-button {
+    flex: none;
+    margin-inline-start: 14px;
+    padding: 2px;
+    width: 36px;
+    height: 36px;
 }
-#bomzhikhi-root .bomzhikhi-brand-icon span:nth-child(2) { height: 21px; }
+#bomzhikhi-root .bomzhikhi-guild-button[aria-expanded="true"] { border-color: var(--bomzhikhi-accent); }
+#bomzhikhi-root .bomzhikhi-guild-picker {
+    padding: 9px 14px;
+    border-bottom: 1px solid var(--bomzhikhi-divider);
+}
+#bomzhikhi-root .bomzhikhi-guild-options {
+    display: grid;
+    gap: 3px;
+    list-style: none;
+    margin: 5px 0 0;
+    padding: 0;
+    max-height: min(200px, 32vh);
+    overflow: auto;
+}
+#bomzhikhi-root .bomzhikhi-guild-picker .bomzhikhi-guild-option {
+    width: 100%;
+    justify-content: flex-start;
+    border-color: transparent;
+    overflow-wrap: anywhere;
+}
+#bomzhikhi-root .bomzhikhi-guild-option[aria-pressed="true"] {
+    background: var(--bomzhikhi-selected);
+    border-color: var(--bomzhikhi-accent);
+}
 #bomzhikhi-root :is(.bomzhikhi-title, .bomzhikhi-subtitle) { margin: 0; }
 #bomzhikhi-root .bomzhikhi-title { font-size: 18px; font-weight: 750; line-height: 1.2; }
-#bomzhikhi-root .bomzhikhi-subtitle { color: var(--bomzhikhi-muted); font-size: 12px; }
+#bomzhikhi-root .bomzhikhi-subtitle { color: var(--bomzhikhi-muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#bomzhikhi-root .bomzhikhi-header-main > div { min-width: 0; }
 #bomzhikhi-root .bomzhikhi-content {
     overflow-anchor: none;
     min-height: 0;
@@ -761,7 +827,7 @@ body:has(:is([aria-modal="true"], .bd-modal-wrapper):not(#bomzhikhi-root *, [hid
     outline: 2px solid var(--bomzhikhi-focus);
     outline-offset: -2px;
 }
-#bomzhikhi-root .bomzhikhi-availability-filter {
+#bomzhikhi-root :is(.bomzhikhi-availability-filter, .bomzhikhi-list-auto-refresh) {
     display: flex;
     align-items: center;
     justify-self: start;
@@ -770,7 +836,28 @@ body:has(:is([aria-modal="true"], .bd-modal-wrapper):not(#bomzhikhi-root *, [hid
     font-size: 12px;
     cursor: pointer;
 }
-#bomzhikhi-root .bomzhikhi-availability-filter input { margin: 0; accent-color: var(--bomzhikhi-primary); }
+#bomzhikhi-root :is(.bomzhikhi-availability-filter, .bomzhikhi-list-auto-refresh) input {
+    margin: 0;
+    accent-color: var(--bomzhikhi-primary);
+}
+#bomzhikhi-root .bomzhikhi-refresh-options {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 5px 9px;
+    margin-bottom: 8px;
+}
+#bomzhikhi-root .bomzhikhi-refresh-options :is(select, input[type="number"]) {
+    font: inherit;
+    font-size: 12px;
+    min-height: 28px;
+    padding: 2px 5px;
+    border: 1px solid var(--bomzhikhi-control-border);
+    border-radius: 5px;
+    background: var(--bomzhikhi-surface);
+    color: var(--bomzhikhi-text);
+}
+#bomzhikhi-root .bomzhikhi-refresh-options input[type="number"] { width: 76px; }
 #bomzhikhi-root .bomzhikhi-section-title { margin: 0 0 6px; font-size: 13px; font-weight: 700; }
 #bomzhikhi-root .bomzhikhi-button {
     display: inline-flex;
@@ -846,7 +933,7 @@ body:has(:is([aria-modal="true"], .bd-modal-wrapper):not(#bomzhikhi-root *, [hid
     font: inherit;
 }
 #bomzhikhi-root .bomzhikhi-search::placeholder { color: var(--bomzhikhi-muted); opacity: 1; }
-#bomzhikhi-root .bomzhikhi-role-scroll { max-height: 164px; margin-top: 5px; overflow: auto; }
+#bomzhikhi-root .bomzhikhi-role-scroll { max-height: 164px; margin-top: 5px; overflow: auto; overflow-anchor: none; }
 #bomzhikhi-root .bomzhikhi-role-group-title { margin: 5px 6px 2px; color: var(--bomzhikhi-muted); font-size: 12px; }
 #bomzhikhi-root :is(.bomzhikhi-role-list, .bomzhikhi-channels, .bomzhikhi-members) { padding: 0; margin: 0; list-style: none; }
 #bomzhikhi-root .bomzhikhi-role-option {
@@ -1054,6 +1141,15 @@ body:has(:is([aria-modal="true"], .bd-modal-wrapper):not(#bomzhikhi-root *, [hid
     border-radius: 5px;
     background: var(--bomzhikhi-selected);
 }
+#bomzhikhi-root .bomzhikhi-member-media {
+    display: inline-flex;
+    align-items: center;
+    flex: none;
+    gap: 4px;
+}
+#bomzhikhi-root .bomzhikhi-member-media [data-kind="camera"] { color: var(--bomzhikhi-camera); }
+#bomzhikhi-root .bomzhikhi-member-media [data-kind="stream"] { color: var(--bomzhikhi-stream); }
+#bomzhikhi-root .bomzhikhi-member-media svg { display: block; }
 #bomzhikhi-root .bomzhikhi-channel-members .bomzhikhi-member-actions .bomzhikhi-button {
     width: 29px;
     min-height: 29px;
@@ -1197,16 +1293,35 @@ function createPanel(api, adapter) {
             label && h("span", { className: "bomzhikhi-role-name" }, label));
     }
 
+    function GuildAvatar({guild, lazy = false}) {
+        const [failedIcon, setFailedIcon] = useState(null);
+        const iconUrl = /^\d+$/.test(guild?.id) && typeof guild.icon === "string" && /^[\da-z_-]+$/i.test(guild.icon)
+            ? `https://cdn.discordapp.com/icons/${guild.id}/${guild.icon}.webp?size=64`
+            : null;
+        const initials = guild?.acronym || guild?.name.trim().split(/\s+/).map(word => Array.from(word)[0]).join("") || "?";
+        return h("span", {className: "bomzhikhi-guild-avatar", "aria-hidden": true},
+            iconUrl && iconUrl !== failedIcon
+                ? h("img", {src: iconUrl, alt: "", draggable: false, loading: lazy ? "lazy" : "eager",
+                    onError: () => setFailedIcon(iconUrl)})
+                : Array.from(initials).slice(0, 3).join("").toLocaleUpperCase("ru"));
+    }
+
     return function Panel({
-        guildId, preferences, expandRoleMembersByDefault = false, compactRows = false, onOpenSettings,
+        guildId, guildChoices = [], focusGuildButton, onBrowseGuild,
+        preferences, expandRoleMembersByDefault = false, compactRows = false, autoRefreshChannels = true,
+        onAutoRefreshChannels, channelRefreshSeconds = 0, onChannelRefreshSeconds, onOpenSettings,
         activeView = "channels", trackedUsers = {}, onViewChange, onTrack, onUntrack,
         onRole, onExclude, onRestore, onClose, onToggleFavorite, onSetCategoryExcluded, onChannelSort,
         onCameraOnly, onStreamOnly, onJoinableOnly, onRoleFilter
     }) {
         const [revision, setRevision] = useState(0);
+        const [channelRevision, setChannelRevision] = useState(0);
         const [manualRefresh, setManualRefresh] = useState(0);
+        const [refreshIntervalDraft, setRefreshIntervalDraft] = useState(null);
+        const channelRefreshPending = useRef(false);
         const [categoriesOpen, setCategoriesOpen] = useState(false);
         const [roleQuery, setRoleQuery] = useState(null);
+        const [guildQuery, setGuildQuery] = useState(null);
         const [joinStatus, setJoinStatus] = useState(null);
         const panelRef = useRef(null);
         const contentRef = useRef(null);
@@ -1216,18 +1331,31 @@ function createPanel(api, adapter) {
         const titleRef = useRef(null);
         const searchRef = useRef(null);
         const rolePickerRef = useRef(null);
+        const roleScrollRef = useRef(null);
+        const revealSelectedRole = useRef(null);
+        const guildButtonRef = useRef(null);
+        const guildSearchRef = useRef(null);
+        const guildPickerRef = useRef(null);
         const roleButtonRef = useRef(null);
         const resultsRef = useRef(null);
         const exclusionsRef = useRef(null);
         const categorySummaryRef = useRef(null);
         const pendingJoin = useRef(null);
         const roleId = preferences.roleId;
+        const displayedGuild = guildChoices.find(guild => guild.id === guildId);
+        const guildPickerOpen = guildQuery !== null;
+        const matchingGuilds = useMemo(() => {
+            if (!guildPickerOpen) return [];
+            const query = normalizeRoleName(guildQuery);
+            return guildChoices.filter(guild => normalizeRoleName(guild.name).includes(query)).sort(compareByName);
+        }, [guildChoices, guildPickerOpen, guildQuery]);
         const channelSort = normalizeChannelSort(preferences.channelSort);
         const cameraOnly = preferences.cameraOnly === true;
         const streamOnly = preferences.streamOnly === true;
         const joinableOnly = preferences.joinableOnly === true;
         const watching = activeView === "tracked";
-        const channelRevision = watching ? -1 : revision;
+        const timedRefresh = autoRefreshChannels && channelRefreshSeconds > 0;
+        const customRefreshInterval = refreshIntervalDraft !== null || !CHANNEL_REFRESH_PRESETS.has(channelRefreshSeconds);
         const watchResults = useMemo(() => watching
             ? adapter.getTrackedUsers(trackedUsers).sort(compareByName) : [],
         [watching, trackedUsers, revision, manualRefresh]);
@@ -1237,7 +1365,13 @@ function createPanel(api, adapter) {
         const excluded = preferences.excluded;
         const favoriteIds = new Set(preferences.favoriteRoleIds);
         const excludedCategories = preferences.excludedCategories;
-        const excludedCategoryIds = useMemo(() => new Set(Object.keys(excludedCategories)), [excludedCategories]);
+        const excludedKey = JSON.stringify(Object.keys(excluded).sort());
+        const excludedCategoryKey = JSON.stringify(Object.keys(excludedCategories).sort());
+        const excludedIds = useMemo(() => new Set(JSON.parse(excludedKey)), [excludedKey]);
+        const excludedCategoryIds = useMemo(() => new Set(JSON.parse(excludedCategoryKey)), [excludedCategoryKey]);
+        const pickerOpen = roleQuery !== null;
+        const observePausedRoles = (!autoRefreshChannels || timedRefresh) && !watching && pickerOpen;
+        const roleRevision = pickerOpen && !watching ? revision : channelRevision;
         const roles = useMemo(() => {
             const names = new Map();
             const items = adapter.getRoles(guildId).map(role => {
@@ -1257,12 +1391,11 @@ function createPanel(api, adapter) {
                 ...role,
                 showId: !role.nameKey || names.get(role.nameKey) > 1
             }));
-        }, [guildId, channelRevision, manualRefresh]);
+        }, [guildId, roleRevision, manualRefresh]);
         const selectedRole = roles.find(role => role.id === roleId);
         const searchRoleId = browseOccupied ? null : selectedRole?.id ?? null;
         const favorite = favoriteIds.has(roleId);
         const hasFilters = Boolean(searchRoleId || browseOccupied || cameraOnly || streamOnly || joinableOnly);
-        const pickerOpen = roleQuery !== null;
         const matchingRoles = useMemo(() => {
             if (roleQuery === null) return [];
             const input = roleQuery.trim();
@@ -1279,9 +1412,14 @@ function createPanel(api, adapter) {
         const groupedFavorites = pickerOpen && !roleQuery.trim();
         const favoriteRoles = groupedFavorites ? matchingRoles.filter(role => favoriteIds.has(role.id)) : [];
         const otherRoles = groupedFavorites ? matchingRoles.filter(role => !favoriteIds.has(role.id)) : matchingRoles;
-        const matchingChannels = useMemo(() =>
-            adapter.getChannels(guildId, searchRoleId, new Set(Object.keys(excluded)), excludedCategoryIds, filters),
-        [guildId, searchRoleId, excluded, excludedCategoryIds, filters, channelRevision, manualRefresh]);
+        const roleOrder = pickerOpen && roleQuery === "" && roleId
+            ? `${favoriteRoles.map(role => role.id).join(",")}|${otherRoles.map(role => role.id).join(",")}`
+            : null;
+        const channelResults = useMemo(() =>
+            adapter.getChannels(guildId, searchRoleId, excludedIds, excludedCategoryIds, filters),
+        [guildId, searchRoleId, excludedIds, excludedCategoryIds, filters, channelRevision, manualRefresh]);
+        const matchingChannels = useMemo(() => autoRefreshChannels && !timedRefresh ? channelResults :
+            adapter.keepVisibleChannels(guildId, channelResults), [guildId, autoRefreshChannels, timedRefresh, channelResults, revision]);
         const currentChannel = matchingChannels.find(channel => channel.connected);
         const otherChannels = useMemo(() => matchingChannels.filter(channel => !channel.connected).sort(channelSort === "name"
             ? compareByName
@@ -1352,25 +1490,51 @@ function createPanel(api, adapter) {
 
         useEffect(() => {
             let frame = null;
-            const refresh = () => {
+            let timer = null;
+            let refreshChannels = false;
+            const refresh = (updateChannels = false) => {
+                refreshChannels ||= updateChannels;
                 if (frame !== null) return;
                 frame = window.requestAnimationFrame(() => {
                     frame = null;
-                    captureScroll();
+                    if (!watching) captureScroll();
                     setRevision(current => current + 1);
+                    if (refreshChannels) {
+                        refreshChannels = false;
+                        channelRefreshPending.current = false;
+                        setChannelRevision(current => current + 1);
+                    }
                 });
             };
-            const unsubscribe = adapter.subscribeContent(refresh);
-            refresh();
-            return () => {
-                unsubscribe();
-                if (frame !== null) window.cancelAnimationFrame(frame);
+            const scheduleChannels = () => {
+                channelRefreshPending.current = true;
+                if (timer !== null || refreshChannels) return;
+                timer = window.setTimeout(() => {
+                    timer = null;
+                    if (channelRefreshPending.current) refresh(true);
+                }, channelRefreshSeconds * 1000);
             };
-        }, [guildId, manualRefresh]);
+            const unsubscribe = watching ? adapter.subscribeContent(() => {
+                if (timedRefresh) channelRefreshPending.current = true;
+                refresh();
+            }) : timedRefresh ? adapter.subscribeTimedChannels(scheduleChannels)
+                : autoRefreshChannels ? adapter.subscribeContent(() => refresh(true)) : null;
+            const unsubscribeVisibility = !watching && (!autoRefreshChannels || timedRefresh)
+                ? adapter.subscribePausedChannels(refresh, observePausedRoles) : null;
+            if (!watching && timedRefresh && channelRefreshPending.current) scheduleChannels();
+            refresh(autoRefreshChannels && !timedRefresh && !watching);
+            return () => {
+                unsubscribe?.();
+                unsubscribeVisibility?.();
+                if (frame !== null) window.cancelAnimationFrame(frame);
+                if (timer !== null) window.clearTimeout(timer);
+            };
+        }, [guildId, manualRefresh, autoRefreshChannels, channelRefreshSeconds, timedRefresh, watching, observePausedRoles]);
 
         useLayoutEffect(() => {
             const panel = panelRef.current;
             const title = titleRef.current;
+            if (!panel || !title) return;
             const saved = api.Data.load("panelPosition");
             let position = Number.isFinite(saved?.x) && Number.isFinite(saved?.y) ? saved : null;
             let drag = null;
@@ -1446,16 +1610,45 @@ function createPanel(api, adapter) {
         }, [guildId, pickerOpen, manualRefresh, watching]);
 
         useEffect(() => {
-            if (pickerOpen) searchRef.current?.focus();
+            if (pickerOpen) searchRef.current?.focus({preventScroll: true});
         }, [pickerOpen]);
+
+        useLayoutEffect(() => {
+            const reveal = revealSelectedRole.current;
+            if (!roleOrder || !reveal || reveal.order === roleOrder) return;
+            const scroll = roleScrollRef.current;
+            const selected = scroll?.querySelector(".bomzhikhi-role-option[aria-pressed='true']");
+            if (!selected) return;
+            const viewport = scroll.getBoundingClientRect();
+            const option = selected.getBoundingClientRect();
+            if (option.top < viewport.top) scroll.scrollTop += option.top - viewport.top;
+            else if (option.bottom > viewport.bottom) scroll.scrollTop += option.bottom - viewport.bottom;
+            reveal.order = roleOrder;
+            reveal.top = scroll.scrollTop;
+        }, [roleOrder]);
+
+        useEffect(() => {
+            if (guildPickerOpen) guildSearchRef.current?.focus({preventScroll: true});
+        }, [guildPickerOpen]);
+
+        useEffect(() => {
+            if (focusGuildButton) guildButtonRef.current?.focus({preventScroll: true});
+        }, [focusGuildButton]);
 
         useEffect(() => () => {
             pendingJoin.current = null;
         }, [guildId]);
 
+        const openPicker = () => {
+            revealSelectedRole.current = roleId ? {order: null, top: null} : null;
+            setGuildQuery(null);
+            setRoleQuery("");
+        };
+
         const closePicker = () => {
+            revealSelectedRole.current = null;
             setRoleQuery(null);
-            roleButtonRef.current?.focus();
+            roleButtonRef.current?.focus({preventScroll: true});
         };
 
         const selectRole = (id) => {
@@ -1466,7 +1659,7 @@ function createPanel(api, adapter) {
         const toggleRole = () => {
             if (!selectedRole) {
                 if (pickerOpen) closePicker();
-                else setRoleQuery("");
+                else openPicker();
                 return;
             }
             setRoleQuery(null);
@@ -1476,7 +1669,14 @@ function createPanel(api, adapter) {
         const refreshResults = () => {
             captureScroll();
             adapter.refresh();
+            channelRefreshPending.current = false;
             setManualRefresh(current => current + 1);
+        };
+
+        const saveCustomRefreshInterval = value => {
+            const seconds = Number(value);
+            setRefreshIntervalDraft(null);
+            if (seconds > 0 && isChannelRefreshInterval(seconds)) onChannelRefreshSeconds(seconds);
         };
 
         const handlePickerKeys = event => {
@@ -1513,11 +1713,40 @@ function createPanel(api, adapter) {
                 h(RoleLabel, {role}),
                 role.showId && h("small", { className: "bomzhikhi-role-id bomzhikhi-muted" }, role.id)))));
 
+        const closeGuildPicker = () => {
+            setGuildQuery(null);
+            guildButtonRef.current?.focus({preventScroll: true});
+        };
+
+        const selectGuild = id => {
+            if (onBrowseGuild?.(id)) closeGuildPicker();
+        };
+
+        const handleGuildPickerKeys = event => {
+            if (event.nativeEvent.isComposing || event.defaultPrevented) return;
+            const inSearch = event.target === guildSearchRef.current;
+            if (inSearch && event.key === "Enter" && matchingGuilds.length) {
+                event.preventDefault();
+                selectGuild(matchingGuilds[0].id);
+                return;
+            }
+            if (!["ArrowDown", "ArrowUp"].includes(event.key)) return;
+            const options = [...guildPickerRef.current.querySelectorAll(".bomzhikhi-guild-option")];
+            if (!options.length) return;
+            const index = options.indexOf(event.target);
+            if (!inSearch && index < 0) return;
+            event.preventDefault();
+            if (event.key === "ArrowDown") options[Math.min(index + 1, options.length - 1)].focus();
+            else if (inSearch) options.at(-1).focus();
+            else (options[index - 1] ?? guildSearchRef.current).focus();
+        };
+
         const handleEscape = (event) => {
             if (event.key !== "Escape" || event.defaultPrevented || event.nativeEvent.isComposing) return;
             event.preventDefault();
             event.stopPropagation();
-            if (pickerOpen) closePicker();
+            if (guildPickerOpen) closeGuildPicker();
+            else if (pickerOpen) closePicker();
             else onClose();
         };
 
@@ -1528,7 +1757,7 @@ function createPanel(api, adapter) {
             setJoinStatus({ ...request, text: "Подключение…", pending: true });
             let joined = false;
             try {
-                joined = await adapter.join(guildId, channel.id, searchRoleId, new Set(Object.keys(excluded)),
+                joined = await adapter.join(guildId, channel.id, searchRoleId, excludedIds,
                     excludedCategoryIds, filters);
             } catch (error) {
                 console.error("[Bomzhikhi] Voice connection failed", error);
@@ -1545,9 +1774,15 @@ function createPanel(api, adapter) {
         const memberLabel = memberTraits.length ? `Участники с ${traitList.format(memberTraits)}` : "Участники";
         const counter = (type, count, label, value = String(count)) => h("span", {className: "bomzhikhi-channel-counter",
             "data-kind": type, "data-empty": count === 0, title: label, "aria-hidden": true}, icon(type), value);
-        const renderMemberIdentity = ({id, name}) => h("span", {className: "bomzhikhi-member-identity"},
+        const memberMedia = (type, label) => h("span", {
+            "data-kind": type, role: "img", "aria-label": label, title: label
+        }, icon(type));
+        const renderMemberIdentity = ({id, name, self, camera, stream}) => h("span", {className: "bomzhikhi-member-identity"},
             h("span", {className: "bomzhikhi-member-name"}, name),
-            /^\d{17,20}$/.test(id) && h("span", {className: "bomzhikhi-member-profiles"},
+            (camera || stream) && h("span", {className: "bomzhikhi-member-media"},
+                camera && memberMedia("camera", "Камера включена"),
+                stream && memberMedia("stream", "Стримит")),
+            !self && /^\d{17,20}$/.test(id) && h("span", {className: "bomzhikhi-member-profiles"},
                 MEMBER_PROFILES.map(({label, url, icon}) => h("a", {
                     key: label, className: "bomzhikhi-button",
                     href: url + id, target: "_blank", rel: "noopener noreferrer",
@@ -1635,8 +1870,7 @@ function createPanel(api, adapter) {
                             h("span", {className: "bomzhikhi-member-identity"},
                                 member.hasRole && h("span", {className: "bomzhikhi-member-role",
                                     title: "Есть выбранная роль", role: "img", "aria-label": "Есть выбранная роль"}, icon("role")),
-                                member.self ? h("span", {className: "bomzhikhi-member-name"}, member.name)
-                                    : renderMemberIdentity(member)),
+                                renderMemberIdentity(member)),
                             !member.self && h("div", {className: "bomzhikhi-member-actions"},
                                 !Object.hasOwn(trackedUsers, member.id) && h("button", {
                                     type: "button", className: "bomzhikhi-button",
@@ -1667,11 +1901,25 @@ function createPanel(api, adapter) {
             tabIndex: -1, ref: panelRef, onKeyDown: handleEscape
         },
         h("header", { className: "bomzhikhi-header" },
+            h("button", {
+                type: "button", className: "bomzhikhi-button bomzhikhi-guild-button", ref: guildButtonRef,
+                "aria-label": displayedGuild ? `Выбрать сервер. Сейчас: ${displayedGuild.name}` : "Выбрать сервер",
+                title: displayedGuild?.name ?? "Выбрать сервер",
+                "aria-expanded": guildPickerOpen, "aria-controls": guildPickerOpen ? "bomzhikhi-guild-picker" : undefined,
+                disabled: !guildChoices.length,
+                onClick: () => {
+                    if (guildPickerOpen) closeGuildPicker();
+                    else {
+                        revealSelectedRole.current = null;
+                        setRoleQuery(null);
+                        setGuildQuery("");
+                    }
+                }
+            }, h(GuildAvatar, {guild: displayedGuild})),
             h("div", { className: "bomzhikhi-header-main", ref: titleRef },
-                h("span", { className: "bomzhikhi-brand-icon", "aria-hidden": true }, h("span"), h("span"), h("span")),
                 h("div", null,
                     h("h2", { id: "bomzhikhi-title", className: "bomzhikhi-title" }, "Бомжихи"),
-                    h("p", { className: "bomzhikhi-subtitle" }, "Голосовые каналы"))),
+                    h("p", { className: "bomzhikhi-subtitle", title: displayedGuild?.name }, displayedGuild?.name ?? "Голосовые каналы"))),
             h("button", {
                 type: "button", className: "bomzhikhi-button bomzhikhi-settings",
                 "aria-label": "Настройки", "aria-haspopup": "dialog", title: "Настройки", onClick: onOpenSettings
@@ -1679,6 +1927,21 @@ function createPanel(api, adapter) {
             h("button", {
                 type: "button", className: "bomzhikhi-button bomzhikhi-close", "aria-label": "Закрыть", onClick: onClose
             }, h("span", { "aria-hidden": true }, "×"))),
+        guildPickerOpen && h("section", {
+            id: "bomzhikhi-guild-picker", className: "bomzhikhi-guild-picker", "aria-label": "Серверы",
+            ref: guildPickerRef, onKeyDown: handleGuildPickerKeys
+        },
+            h("input", {
+                type: "search", className: "bomzhikhi-search", ref: guildSearchRef, "aria-label": "Поиск сервера",
+                placeholder: "Название сервера", value: guildQuery, onChange: event => setGuildQuery(event.target.value)
+            }),
+            matchingGuilds.length > 0
+                ? h("ul", {className: "bomzhikhi-guild-options"}, matchingGuilds.map(guild =>
+                    h("li", {key: guild.id}, h("button", {
+                        type: "button", className: "bomzhikhi-button bomzhikhi-guild-option",
+                        "aria-pressed": guild.id === guildId, onClick: () => selectGuild(guild.id)
+                    }, h(GuildAvatar, {guild, lazy: true}), guild.name))))
+                : h("p", {className: "bomzhikhi-muted", role: "status"}, "Серверы не найдены.")),
         h("nav", {className: "bomzhikhi-view-switches", "aria-label": "Разделы"},
             h("button", {type: "button", className: "bomzhikhi-button", "aria-pressed": !watching,
                 "aria-controls": "bomzhikhi-channel-view", onClick: () => onViewChange?.("channels")}, "Каналы"),
@@ -1727,7 +1990,7 @@ function createPanel(api, adapter) {
                     "aria-labelledby": "bomzhikhi-role-heading bomzhikhi-role-selection",
                     "aria-controls": pickerOpen ? "bomzhikhi-role-picker" : undefined,
                     disabled: roles.length === 0,
-                    onClick: () => pickerOpen ? closePicker() : setRoleQuery("")
+                    onClick: () => pickerOpen ? closePicker() : openPicker()
                 },
                 h("span", {
                     id: "bomzhikhi-role-selection", className: "bomzhikhi-role-selection",
@@ -1753,10 +2016,19 @@ function createPanel(api, adapter) {
                     h("input", {
                         type: "search", className: "bomzhikhi-search", ref: searchRef,
                         placeholder: "Название, эмодзи или ID роли", "aria-label": "Поиск по названию, эмодзи или ID роли",
-                        value: roleQuery, onChange: event => setRoleQuery(event.target.value)
+                        value: roleQuery, onChange: event => {
+                            revealSelectedRole.current = null;
+                            setRoleQuery(event.target.value);
+                        }
                     }),
                     matchingRoles.length
-                        ? h("div", { className: "bomzhikhi-role-scroll" },
+                        ? h("div", {
+                            className: "bomzhikhi-role-scroll", ref: roleScrollRef,
+                            onScroll: event => {
+                                const reveal = revealSelectedRole.current;
+                                if (reveal && event.currentTarget.scrollTop !== reveal.top) revealSelectedRole.current = null;
+                            }
+                        },
                             favoriteRoles.length > 0 && h("section", { "aria-labelledby": "bomzhikhi-favorites-heading" },
                                 h("h4", { className: "bomzhikhi-role-group-title", id: "bomzhikhi-favorites-heading" }, "Избранные роли"),
                                 renderRoleList(favoriteRoles)),
@@ -1789,6 +2061,47 @@ function createPanel(api, adapter) {
                             type: "button", className: "bomzhikhi-button bomzhikhi-refresh", onClick: refreshResults,
                             "aria-label": "Обновить список каналов", title: "Обновить список каналов"
                         }, h("span", { "aria-hidden": true }, "↻")))),
+                h("div", {className: "bomzhikhi-refresh-options"},
+                    h("label", {className: "bomzhikhi-list-auto-refresh"},
+                        h("input", {
+                            type: "checkbox", checked: autoRefreshChannels,
+                            onChange: event => {
+                                const enabled = event.target.checked;
+                                channelRefreshPending.current = false;
+                                if (enabled) {
+                                    captureScroll();
+                                    if (channelRefreshSeconds > 0) setChannelRevision(current => current + 1);
+                                }
+                                onAutoRefreshChannels(enabled);
+                            }
+                        }),
+                        "Автообновление списка"),
+                    h("select", {
+                        "aria-label": "Интервал автообновления списка",
+                        value: customRefreshInterval ? "custom" : String(channelRefreshSeconds),
+                        onChange: event => {
+                            const choice = event.target.value;
+                            setRefreshIntervalDraft(choice === "custom" ? "" : null);
+                            if (choice !== "custom") onChannelRefreshSeconds(Number(choice));
+                        }
+                    },
+                    Array.from(CHANNEL_REFRESH_PRESETS, ([value, label]) => h("option", {key: value, value: String(value)}, label)),
+                    h("option", {value: "custom"}, "Свой…")),
+                    customRefreshInterval && h("input", {
+                        type: "number", min: 1, max: MAX_CHANNEL_REFRESH_SECONDS, step: 1,
+                        "aria-label": "Интервал в секундах", placeholder: "Секунды",
+                        title: "Введите целые секунды и нажмите Enter или перейдите к другому полю",
+                        autoFocus: refreshIntervalDraft !== null,
+                        value: refreshIntervalDraft ?? String(channelRefreshSeconds),
+                        onChange: event => setRefreshIntervalDraft(event.target.value),
+                        onBlur: event => saveCustomRefreshInterval(event.target.value),
+                        onKeyDown: event => {
+                            if (event.key === "Enter") {
+                                event.preventDefault();
+                                event.currentTarget.blur();
+                            }
+                        }
+                    })),
                 channelSort === "perspective" && !searchRoleId && h("p", {className: "bomzhikhi-muted"},
                     "Фильтр роли выключен. Каналы отсортированы по доступности и названию."),
                 h("p", { className: "bomzhikhi-muted bomzhikhi-refresh-feedback", role: "status" },
@@ -1958,13 +2271,16 @@ module.exports = class Bomzhikhi {
             this.launcher.id = "bomzhikhi-launcher";
             this.launcher.type = "button";
             this.launcher.textContent = "Бомжихи";
-            this.launcher.title = "Голосовые каналы по роли";
+            this.launcher.title = "Поиск голосовых каналов";
             this.launcher.setAttribute("aria-controls", "bomzhikhi-root");
             this.launcher.setAttribute("aria-haspopup", "dialog");
             this.launcher.setAttribute("aria-expanded", "false");
             this.launcher.onclick = () => {
                 if (this.panelMount) this.closePanel(true);
-                else if (this.guildId) this.renderPanel();
+                else {
+                    this.updateGuild();
+                    if (this.guildId) this.renderPanel();
+                }
             };
 
             this.panelHost = document.createElement("div");
@@ -2110,7 +2426,10 @@ module.exports = class Bomzhikhi {
     updateGuild() {
         if (!this.api) return;
         const guildId = this.adapter.getGuildId() || null;
-        if (this.guildId === guildId) return;
+        if (this.guildId === guildId) {
+            if (this.panelMount) this.renderPanel();
+            return;
+        }
 
         this.guildId = guildId;
         if (!guildId) {
@@ -2225,6 +2544,11 @@ module.exports = class Bomzhikhi {
         this.renderPanel();
     }
 
+    getChannelRefreshSeconds() {
+        const seconds = this.api.Data.load("channelRefreshSeconds");
+        return isChannelRefreshInterval(seconds) ? seconds : 0;
+    }
+
     renderPanel() {
         const guildId = this.guildId;
         if (!guildId) return;
@@ -2237,6 +2561,15 @@ module.exports = class Bomzhikhi {
         this.panelMount.render(this.api.React.createElement(this.Panel, {
             key: guildId,
             guildId,
+            guildChoices: this.adapter?.getGuildChoices(),
+            focusGuildButton: this.focusGuildButton,
+            onBrowseGuild: id => {
+                if (!this.adapter.browseGuild(id)) return false;
+                this.focusGuildButton = id !== guildId;
+                this.updateGuild();
+                this.focusGuildButton = false;
+                return true;
+            },
             preferences: this.getPreferences(guildId),
             trackedUsers: this.trackedUsers,
             activeView: this.activeView,
@@ -2249,6 +2582,17 @@ module.exports = class Bomzhikhi {
             onUntrack: id => this.updateTrackedUsers(id),
             expandRoleMembersByDefault: this.api.Data.load("expandRoleMembersByDefault") === true,
             compactRows: this.api.Data.load("compactRows") === true,
+            autoRefreshChannels: this.api.Data.load("autoRefreshChannels") !== false,
+            channelRefreshSeconds: this.getChannelRefreshSeconds(),
+            onChannelRefreshSeconds: seconds => {
+                if (!isChannelRefreshInterval(seconds) || this.getChannelRefreshSeconds() === seconds) return;
+                this.api.Data.save("channelRefreshSeconds", seconds);
+                this.renderPanel();
+            },
+            onAutoRefreshChannels: enabled => {
+                this.api.Data.save("autoRefreshChannels", enabled);
+                this.renderPanel();
+            },
             onOpenSettings: event => this.openSettings(event.currentTarget),
             onRole: roleId => this.updatePreferences(guildId, prefs => ({...prefs, roleId, roleFilterEnabled: true})),
             onRoleFilter: roleFilterEnabled => this.updatePreferences(guildId, prefs => ({...prefs, roleFilterEnabled})),
@@ -2296,6 +2640,7 @@ module.exports = class Bomzhikhi {
         if (!this.panelMount) return;
         this.panelMount.unmount();
         this.panelMount = null;
+        this.adapter?.resetBrowsedGuild();
         this.launcher.setAttribute("aria-expanded", "false");
         if (restoreFocus) {
             this.placeElements();

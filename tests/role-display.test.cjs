@@ -19,7 +19,11 @@ const roles = [
 function mountPanel(stores, preferences, voiceConnect, handlers = {}, getByStrings) {
     const state = [];
     const effects = [];
+    const layoutEffects = [];
     const frames = new Map();
+    const timers = new Map();
+    let time = 0;
+    let nextTimer = 0;
     let nextFrame = 0;
     let cursor = 0;
     const React = {
@@ -41,16 +45,25 @@ function mountPanel(stores, preferences, voiceConnect, handlers = {}, getByStrin
             state[index] = {dependencies, value};
             return value;
         },
-        useRef: current => ({current}),
+        useRef(current) {
+            const index = cursor++;
+            if (!(index in state)) state[index] = {current};
+            return state[index];
+        },
         useEffect: callback => effects.push(callback),
-        useLayoutEffect() {}
+        useLayoutEffect: callback => layoutEffects.push(callback)
     };
     const window = {
         requestAnimationFrame(callback) {
             frames.set(++nextFrame, callback);
             return nextFrame;
         },
-        cancelAnimationFrame: id => frames.delete(id)
+        cancelAnimationFrame: id => frames.delete(id),
+        setTimeout(callback, delay) {
+            timers.set(++nextTimer, {callback, due: time + delay});
+            return nextTimer;
+        },
+        clearTimeout: id => timers.delete(id)
     };
     const { createDiscordAdapter, createPanel } = vm.runInNewContext(
         fs.readFileSync(filename, "utf8") + "\n({ createDiscordAdapter, createPanel })",
@@ -69,6 +82,7 @@ function mountPanel(stores, preferences, voiceConnect, handlers = {}, getByStrin
     const render = () => {
         cursor = 0;
         effects.length = 0;
+        layoutEffects.length = 0;
         return renderChildren(Panel({guildId: "guild", preferences, ...handlers}));
     };
     render();
@@ -76,6 +90,20 @@ function mountPanel(stores, preferences, voiceConnect, handlers = {}, getByStrin
         adapter,
         render,
         runEffects: () => effects.map(effect => effect()),
+        runLayoutEffects: () => layoutEffects.forEach(effect => effect()),
+        advanceTime(ms) {
+            const target = time + ms;
+            for (;;) {
+                const next = [...timers.entries()].sort(([, a], [, b]) => a.due - b.due)[0];
+                if (!next || next[1].due > target) break;
+                const [id, timer] = next;
+                time = timer.due;
+                timers.delete(id);
+                timer.callback();
+            }
+            time = target;
+        },
+        timerCount: () => timers.size,
         flushFrames() {
             const queued = [...frames.values()];
             frames.clear();
@@ -882,4 +910,437 @@ test("the watchlist saves only unique IDs and fallback names, and compact mode i
     assert.deepEqual(Object.entries(saved.get("trackedUsers")), [[id, "Fallback"]]);
     plugin.updateTrackedUsers(id);
     assert.deepEqual(Object.entries(saved.get("trackedUsers")), []);
+});
+
+test("pausing channel refresh keeps rows and rosters in place while tracking stays live", async t => {
+    const makeChannel = name => ({id: name, name, guild_id: "guild", type: 2});
+    const channels = new Map(["Alpha", "Beta", "Gamma"].map(name => [name, makeChannel(name)]));
+    const occupants = {Alpha: ["tracked"], Beta: ["one", "two"], Gamma: []};
+    const hidden = new Set();
+    const voiceSubscriptions = new Set();
+    const accessSubscriptions = new Set();
+    const observable = subscriptions => ({
+        addChangeListener: listener => subscriptions.add(listener),
+        removeChangeListener: listener => subscriptions.delete(listener)
+    });
+    const voiceCalls = [];
+    let reads = 0;
+    const stores = {
+        SelectedGuildStore: {getGuildId: () => "guild"},
+        SelectedChannelStore: {getVoiceChannelId: () => null},
+        GuildStore: {getGuild: () => ({name: "Server"})},
+        GuildRoleStore: {getSortedRoles: () => roles},
+        GuildChannelStore: {...observable(accessSubscriptions), getChannels: () => ({VOCAL: [...channels.values()].map(channel => ({channel}))})},
+        ChannelStore: {...observable(accessSubscriptions), getChannel: id => channels.get(id)},
+        VoiceStateStore: {
+            ...observable(voiceSubscriptions),
+            getVoiceStatesForChannel: id => {
+                reads++;
+                return (occupants[id] ?? []).map(userId => ({userId}));
+            },
+            getDiscoverableVoiceStateForUser: userId => {
+                const channelId = Object.keys(occupants).find(key => occupants[key].includes(userId));
+                return channelId ? {channelId} : null;
+            }
+        },
+        PermissionStore: {...observable(accessSubscriptions), can: (permission, channel) =>
+            permission !== (1n << 10n) || !hidden.has(channel.id)},
+        GuildMemberStore: {getMember: () => ({roles: ["1005"]})},
+        UserStore: {getCurrentUser: () => ({id: "self"}), getUser: id => ({username: id})}
+    };
+    const preferences = {roleId: "1005", channelSort: "roleCount", favoriteRoleIds: [], excluded: {}, excludedCategories: {}};
+    const handlers = {
+        trackedUsers: {"tracked": "Tracked"},
+        onViewChange: view => { handlers.activeView = view; },
+        onAutoRefreshChannels: enabled => { handlers.autoRefreshChannels = enabled; },
+        onChannelSort: sort => { preferences.channelSort = sort; },
+        onCameraOnly: enabled => { preferences.cameraOnly = enabled; }
+    };
+    const {render, runEffects, flushFrames} = mountPanel(stores, preferences, {
+        handleVoiceConnect: ({channel}) => voiceCalls.push(channel.id)
+    }, handlers);
+    let cleanups = [];
+    t.after(() => cleanups.forEach(cleanup => cleanup?.()));
+    const restartEffects = () => {
+        cleanups.forEach(cleanup => cleanup?.());
+        render();
+        cleanups = runEffects();
+        assert.equal(flushFrames(), 1);
+    };
+    const change = async (subscriptions, frames) => {
+        for (const notify of subscriptions) notify();
+        await Promise.resolve();
+        assert.equal(flushFrames(), frames);
+    };
+    const toggle = () => find(render(), node => hasClass(node, "bomzhikhi-list-auto-refresh")).children[0];
+    const selectTab = label => find(render(), node => node.type === "button" &&
+        Object.hasOwn(node.props, "aria-pressed") && text(node) === label).props.onClick();
+    restartEffects();
+    assert.equal(toggle().props.checked, true);
+    assert.deepEqual(channelNames(render()), ["Beta", "Alpha"]);
+    openRoster(render, "Alpha");
+    toggle().props.onChange({target: {checked: false}});
+    restartEffects();
+    const readsBeforeVoiceChanges = reads;
+
+    occupants.Alpha = ["one", "two"];
+    occupants.Beta = [];
+    occupants.Gamma = ["tracked"];
+    await change(voiceSubscriptions, 0);
+    assert.deepEqual(channelNames(render()), ["Beta", "Alpha"]);
+    assert.ok(action(render(), "Исключить из результатов: tracked"));
+    const genuineCounts = () => findAll(render(), node => node.props?.["data-kind"] === "role").map(text);
+    assert.deepEqual(genuineCounts(), ["2", "1"]);
+
+    selectTab("Отслеживаемые");
+    restartEffects();
+    assert.match(text(find(render(), node => node.props?.id === "bomzhikhi-tracked-view")), /Server \/ Gamma/);
+    occupants.Alpha.push("tracked");
+    occupants.Gamma = [];
+    await change(voiceSubscriptions, 1);
+    assert.match(text(find(render(), node => node.props?.id === "bomzhikhi-tracked-view")), /Server \/ Alpha/);
+    occupants.Alpha.pop();
+    occupants.Gamma = ["tracked"];
+    selectTab("Каналы");
+    restartEffects();
+    const byName = find(render(), node => node.type === "select" && node.props["aria-label"] === "Порядок каналов");
+    byName.props.onChange({target: {value: "name"}});
+    assert.deepEqual(channelNames(render()), ["Alpha", "Beta"]);
+    assert.equal(reads, readsBeforeVoiceChanges, "paused list never reads voice states on ordinary events or sorting");
+
+    await action(render(), "Подключиться к каналу «Beta»").props.onClick();
+    assert.deepEqual(voiceCalls, [], "joining still rechecks the live voice state");
+
+    action(render(), "Обновить список каналов").props.onClick();
+    restartEffects();
+    assert.equal(toggle().props.checked, false);
+    assert.deepEqual(channelNames(render()), ["Alpha", "Gamma"]);
+    assert.deepEqual(genuineCounts(), ["2", "1"]);
+    assert.equal(action(render(), "Исключить из результатов: tracked"), undefined);
+
+    hidden.add("Gamma");
+    channels.delete("Alpha");
+    const readsBeforeAccessChanges = reads;
+    await change(accessSubscriptions, 1);
+    assert.deepEqual(channelNames(render()), []);
+    assert.equal(reads, readsBeforeAccessChanges, "dropping inaccessible cards does not refresh the roster");
+
+    occupants.Beta = ["one"];
+    await change(voiceSubscriptions, 0);
+    assert.deepEqual(channelNames(render()), []);
+    toggle().props.onChange({target: {checked: true}});
+    restartEffects();
+    assert.deepEqual(channelNames(render()), ["Beta"]);
+    assert.equal(toggle().props.checked, true);
+});
+
+test("the list refresh preference is global and separate from plugin updates", () => {
+    const {exports: Plugin} = vm.runInNewContext(
+        fs.readFileSync(filename, "utf8") + "\nmodule", {module: {}}, {filename}
+    );
+    const saved = new Map([["automaticUpdates", true]]);
+    let props;
+    const api = {
+        Data: {load: key => saved.get(key), save: (key, value) => saved.set(key, value)},
+        React: {createElement: (_, props) => props}
+    };
+    const makePlugin = guildId => Object.assign(new Plugin(), {api, guildId, preferences: {},
+        panelMount: {render(next) { props = next; }}, Panel() {}});
+    makePlugin("first").renderPanel();
+    assert.equal(props.autoRefreshChannels, true);
+    props.onAutoRefreshChannels(false);
+    assert.equal(saved.get("autoRefreshChannels"), false);
+    assert.equal(saved.get("automaticUpdates"), true);
+    makePlugin("second").renderPanel();
+    assert.equal(props.autoRefreshChannels, false);
+    assert.equal(props.channelRefreshSeconds, 0);
+    props.onChannelRefreshSeconds(12);
+    props.onChannelRefreshSeconds(-1);
+    props.onChannelRefreshSeconds(4.5);
+    makePlugin("third").renderPanel();
+    assert.equal(props.channelRefreshSeconds, 12);
+});
+
+test("timed channel refresh coalesces events, keeps access live and cancels scheduled reads", async t => {
+    const channel = {id: "voice", name: "Voice", guild_id: "guild", type: 2};
+    const voice = new Set();
+    const access = new Set();
+    const subscribe = listeners => ({
+        addChangeListener: listener => listeners.add(listener),
+        removeChangeListener: listener => listeners.delete(listener)
+    });
+    let occupants = ["one"];
+    let allowed = true;
+    let reads = 0;
+    const stores = {
+        SelectedGuildStore: {getGuildId: () => "guild"},
+        SelectedChannelStore: {getVoiceChannelId: () => null},
+        GuildRoleStore: {getSortedRoles: () => roles},
+        GuildChannelStore: {getChannels: () => ({VOCAL: [{channel}]})},
+        ChannelStore: {getChannel: () => channel},
+        PermissionStore: {...subscribe(access), can: () => allowed},
+        UserStore: {getCurrentUser: () => ({id: "self"}), getUser: id => ({username: id})},
+        GuildMemberStore: {getMember: () => ({roles: ["1005"]})},
+        VoiceStateStore: {...subscribe(voice), getVoiceStatesForChannel: () => {
+            reads++;
+            return occupants.map(userId => ({userId}));
+        }}
+    };
+    const preferences = {roleId: "1005", channelSort: "roleCount", favoriteRoleIds: [], excluded: {}, excludedCategories: {}};
+    const handlers = {
+        channelRefreshSeconds: 5,
+        onChannelRefreshSeconds: seconds => { handlers.channelRefreshSeconds = seconds; },
+        onAutoRefreshChannels: enabled => { handlers.autoRefreshChannels = enabled; },
+        onViewChange: view => { handlers.activeView = view; }
+    };
+    const {render, runEffects, flushFrames, advanceTime, timerCount} = mountPanel(stores, preferences, null, handlers);
+    let cleanup = [];
+    t.after(() => cleanup.forEach(callback => callback?.()));
+    const restart = () => {
+        cleanup.forEach(callback => callback?.());
+        render();
+        cleanup = runEffects();
+        flushFrames();
+    };
+    const emit = async (listeners = voice) => {
+        for (const notify of listeners) notify();
+        await Promise.resolve();
+    };
+    const counts = () => findAll(render(), node => node.props?.["data-kind"] === "role").map(text);
+    const toggle = enabled => find(render(), node => hasClass(node, "bomzhikhi-list-auto-refresh"))
+        .children[0].props.onChange({target: {checked: enabled}});
+    const pick = value => find(render(), node => node.props?.["aria-label"] === "Интервал автообновления списка")
+        .props.onChange({target: {value}});
+    const input = () => find(render(), node => node.props?.["aria-label"] === "Интервал в секундах");
+    restart();
+    const initialReads = reads;
+    advanceTime(20000);
+    assert.equal(flushFrames(), 0);
+    assert.equal(reads, initialReads);
+    occupants = ["one", "two"];
+    await emit();
+    advanceTime(3000);
+    occupants.push("three");
+    await emit();
+    assert.equal(timerCount(), 1);
+    advanceTime(1999);
+    assert.equal(flushFrames(), 0);
+    assert.deepEqual(counts(), ["1"]);
+    advanceTime(1);
+    assert.equal(flushFrames(), 1);
+    assert.deepEqual(counts(), ["3"]);
+    assert.equal(reads, initialReads + 1);
+
+    occupants.pop();
+    await emit();
+    action(render(), "Обновить список каналов").props.onClick();
+    restart();
+    assert.equal(timerCount(), 0);
+    assert.deepEqual(counts(), ["2"]);
+    assert.equal(handlers.channelRefreshSeconds, 5);
+
+    allowed = false;
+    await emit(access);
+    flushFrames();
+    assert.deepEqual(channelNames(render()), []);
+    const readsAfterManual = reads;
+    assert.equal(readsAfterManual, initialReads + 2);
+    toggle(false);
+    restart();
+    assert.equal(timerCount(), 0);
+    allowed = true;
+    occupants = ["one"];
+    await emit();
+    advanceTime(20000);
+    assert.equal(timerCount(), 0);
+    assert.equal(reads, readsAfterManual);
+    toggle(true);
+    restart();
+    assert.deepEqual(counts(), ["1"]);
+
+    pick("custom");
+    input().props.onBlur({target: {value: "0"}});
+    assert.equal(handlers.channelRefreshSeconds, 5);
+    pick("custom");
+    input().props.onBlur({target: {value: "12"}});
+    restart();
+    assert.equal(handlers.channelRefreshSeconds, 12);
+    occupants.push("two");
+    await emit();
+    assert.equal(timerCount(), 1);
+    cleanup.forEach(callback => callback?.());
+    cleanup = [];
+    assert.equal(timerCount(), 0);
+    assert.equal(voice.size, 0);
+    assert.equal(access.size, 0);
+});
+
+test("browsing another server keeps Discord navigation unchanged and verifies membership and join permissions", async () => {
+    const available = {
+        guild: {id: "guild", name: "Первый сервер"},
+        second: {id: "second", name: "Второй сервер"},
+        third: {id: "third", name: "Другой сервер"}
+    };
+    const channels = {
+        firstVoice: {id: "firstVoice", name: "First voice", type: 2, guild_id: "guild"},
+        secondVoice: {id: "secondVoice", name: "Second voice", type: 2, guild_id: "second"},
+        thirdVoice: {id: "thirdVoice", name: "Third voice", type: 2, guild_id: "third"}
+    };
+    let nativeGuildId = "guild";
+    let allowConnect = true;
+    const requests = [];
+    const nextView = [];
+    const membershipListeners = new Set();
+    const nativeListeners = new Set();
+    const observe = listeners => ({
+        addChangeListener: callback => listeners.add(callback),
+        removeChangeListener: callback => listeners.delete(callback)
+    });
+    const stores = {
+        SelectedGuildStore: {...observe(nativeListeners), getGuildId: () => nativeGuildId},
+        SelectedChannelStore: {getVoiceChannelId: () => "firstVoice"},
+        GuildStore: {...observe(membershipListeners), getGuilds: () => available},
+        ChannelStore: {getChannel: id => channels[id]},
+        GuildChannelStore: {getChannels: id => ({
+            VOCAL: Object.values(channels).filter(channel => channel.guild_id === id).map(channel => ({channel}))
+        })},
+        GuildRoleStore: {getSortedRoles: id => [{id: `role:${id}`, name: `Role of ${id}`}]},
+        GuildMemberStore: {getMember: () => ({roles: ["role:second"]})},
+        VoiceStateStore: {getVoiceStatesForChannel: () => [{userId: "participant"}]},
+        PermissionStore: {can: permission => (permission !== (1n << 20n)) || allowConnect},
+        UserStore: {getCurrentUser: () => ({id: "self"})}
+    };
+    const preferences = {roleId: null, favoriteRoleIds: [], excluded: {}, excludedCategories: {}};
+    const handlers = {guildChoices: Object.values(available), onBrowseGuild: id => adapter.browseGuild(id)};
+    const {adapter, render} = mountPanel(stores, preferences, {
+        handleVoiceConnect: ({channel}) => requests.push(channel.id)
+    }, handlers);
+    const ids = new Set();
+    const chooser = find(render(), node => hasClass(node, "bomzhikhi-guild-button"));
+    assert.match(chooser.props["aria-label"], /Первый сервер/);
+    chooser.props.onClick();
+    const search = find(render(), node => node.props?.["aria-label"] === "Поиск сервера");
+    search.props.onChange({target: {value: "второй"}});
+    const options = findAll(render(), node => hasClass(node, "bomzhikhi-guild-option"));
+    assert.equal(options.length, 1);
+    options[0].props.onClick();
+    assert.equal(nativeGuildId, "guild");
+    assert.equal(adapter.getGuildId(), "second");
+    assert.equal(adapter.getRoles("guild").length, 0);
+    assert.equal(adapter.getRoles("second")[0].id, "role:second");
+    const result = adapter.getChannels("second", "role:second", ids, ids);
+    assert.deepEqual(Array.from(result, room => [room.id, room.connected]), [["secondVoice", false]]);
+    assert.equal(adapter.join("second", "firstVoice", "role:second", ids, ids), false);
+    allowConnect = false;
+    assert.equal(adapter.join("second", "secondVoice", "role:second", ids, ids), false);
+    allowConnect = true;
+    assert.equal(adapter.join("second", "secondVoice", "role:second", ids, ids), true);
+    assert.deepEqual(requests, ["secondVoice"]);
+
+    const unsubscribe = adapter.subscribeGuild(() => nextView.push(adapter.getGuildId()));
+    nativeGuildId = "third";
+    for (const notify of nativeListeners) notify();
+    await Promise.resolve();
+    assert.equal(adapter.getGuildId(), "second");
+    delete available.second;
+    for (const notify of membershipListeners) notify();
+    await Promise.resolve();
+    assert.deepEqual(nextView, ["second", "third"]);
+    assert.equal(adapter.join("second", "secondVoice", "role:second", ids, ids), false);
+    assert.equal(adapter.browseGuild("second"), false);
+    nativeGuildId = null;
+    adapter.resetBrowsedGuild();
+    assert.equal(adapter.getGuildId(), "guild", "DMs can fall back to a joined guild");
+    unsubscribe();
+    assert.equal(nativeListeners.size, 0);
+    assert.equal(membershipListeners.size, 0);
+});
+
+test("the roster labels each participant's own camera and stream independently of role", t => {
+    const {render} = mountVoiceSearch(t, {
+        currentOccupants: ["both", "camera-only", "stream-only", "neither"],
+        membersWithOtherRole: ["both", "camera-only"],
+        cameraUsers: ["both", "camera-only"],
+        streamUsers: ["both", "stream-only"]
+    });
+    openRoster(render, "Zulu");
+    const row = find(render(), node => node.props?.["data-channel-id"] === "current");
+    const statuses = id => {
+        const person = find(row, node => hasClass(node, "bomzhikhi-member") && node.props.key === id);
+        const media = find(person, node => hasClass(node, "bomzhikhi-member-media"));
+        return findAll(media, node => node.props?.role === "img").map(node => {
+            assert.equal(node.props.title, node.props["aria-label"]);
+            return node.props["aria-label"];
+        });
+    };
+    assert.deepEqual(statuses("both"), ["Камера включена", "Стримит"]);
+    assert.deepEqual(statuses("camera-only"), ["Камера включена"]);
+    assert.deepEqual(statuses("stream-only"), ["Стримит"]);
+    assert.deepEqual(statuses("neither"), []);
+});
+
+test("opening the role picker reveals its selected favorite once and respects subsequent manual scrolling", async t => {
+    const favoriteRoles = Array.from({length: 25}, (_, index) => ({id: String(2000 + index), name: `Роль ${index}`}));
+    const selected = favoriteRoles.at(-1).id;
+    let counts = {};
+    const listeners = new Set();
+    const stores = {
+        SelectedGuildStore: {getGuildId: () => "guild"},
+        GuildRoleStore: {getSortedRoles: () => [...favoriteRoles, ...roles]},
+        GuildRoleMemberCountStore: {
+            getRoleMemberCount: () => counts,
+            addChangeListener: callback => listeners.add(callback),
+            removeChangeListener: callback => listeners.delete(callback)
+        }
+    };
+    const preferences = {roleId: selected, favoriteRoleIds: favoriteRoles.map(role => role.id), excluded: {}, excludedCategories: {}};
+    const {render, runEffects, flushFrames, runLayoutEffects} = mountPanel(stores, preferences);
+    const open = () => find(render(), node => hasClass(node, "bomzhikhi-role-button")).props.onClick();
+    open();
+    let options;
+    let geometryReads = 0;
+    const scroll = {
+        scrollTop: 0,
+        getBoundingClientRect: () => ({top: 0, bottom: 120}),
+        querySelector: () => ({
+            getBoundingClientRect: () => {
+                geometryReads++;
+                const index = options.findIndex(node => node.props["aria-pressed"]);
+                const top = index * 30 - scroll.scrollTop;
+                return {top, bottom: top + 30};
+            }
+        })
+    };
+    const layout = () => {
+        const panel = render();
+        const roleScroll = find(panel, node => hasClass(node, "bomzhikhi-role-scroll"));
+        roleScroll.props.ref.current = scroll;
+        options = findAll(roleScroll, node => hasClass(node, "bomzhikhi-role-option"));
+        runLayoutEffects();
+        return roleScroll;
+    };
+    layout();
+    const cleanup = runEffects();
+    t.after(() => cleanup.forEach(callback => callback?.()));
+    assert.equal(scroll.scrollTop, 630);
+    flushFrames();
+    layout();
+    assert.equal(geometryReads, 1, "unchanged order does not remeasure the selected role");
+
+    const notify = async () => {
+        for (const listener of listeners) listener();
+        await Promise.resolve();
+        assert.equal(flushFrames(), 1);
+    };
+    counts = {[selected]: 25};
+    await notify();
+    const roleScroll = layout();
+    assert.equal(scroll.scrollTop, 0, "late count data can move the role into a different part of the list");
+    scroll.scrollTop = 80;
+    roleScroll.props.onScroll({currentTarget: scroll});
+    counts = {};
+    await notify();
+    layout();
+    assert.equal(scroll.scrollTop, 80);
+    assert.equal(geometryReads, 2);
 });
