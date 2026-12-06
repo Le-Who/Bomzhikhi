@@ -261,6 +261,7 @@ function mountVoiceSearch(t, {
     uncachedMembers = [],
     cameraUsers = [],
     streamUsers = [],
+    voiceFlags = {},
     additionalChannels = [],
     blockedChannels = [],
     moveAllowedChannels = [],
@@ -290,7 +291,7 @@ function mountVoiceSearch(t, {
         ChannelStore: {getChannel: id => channels.get(id)},
         VoiceStateStore: {
             getVoiceStatesForChannel: id => (occupants[id] ?? []).map(userId => ({
-                userId, selfVideo: cameraUsers.includes(userId), selfStream: streamUsers.includes(userId)
+                userId, selfVideo: cameraUsers.includes(userId), selfStream: streamUsers.includes(userId), ...voiceFlags[userId]
             })),
             addChangeListener: callback => listeners.add(callback),
             removeChangeListener: callback => listeners.delete(callback)
@@ -916,6 +917,7 @@ test("pausing channel refresh keeps rows and rosters in place while tracking sta
     const makeChannel = name => ({id: name, name, guild_id: "guild", type: 2});
     const channels = new Map(["Alpha", "Beta", "Gamma"].map(name => [name, makeChannel(name)]));
     const occupants = {Alpha: ["tracked"], Beta: ["one", "two"], Gamma: []};
+    const muted = new Set(["tracked"]);
     const hidden = new Set();
     const voiceSubscriptions = new Set();
     const accessSubscriptions = new Set();
@@ -936,7 +938,7 @@ test("pausing channel refresh keeps rows and rosters in place while tracking sta
             ...observable(voiceSubscriptions),
             getVoiceStatesForChannel: id => {
                 reads++;
-                return (occupants[id] ?? []).map(userId => ({userId}));
+                return (occupants[id] ?? []).map(userId => ({userId, selfMute: muted.has(userId)}));
             },
             getDiscoverableVoiceStateForUser: userId => {
                 const channelId = Object.keys(occupants).find(key => occupants[key].includes(userId));
@@ -986,9 +988,11 @@ test("pausing channel refresh keeps rows and rosters in place while tracking sta
     occupants.Alpha = ["one", "two"];
     occupants.Beta = [];
     occupants.Gamma = ["tracked"];
+    muted.clear();
     await change(voiceSubscriptions, 0);
     assert.deepEqual(channelNames(render()), ["Beta", "Alpha"]);
     assert.ok(action(render(), "Исключить из результатов: tracked"));
+    assert.ok(find(render(), node => node.props?.["aria-label"] === "Микрофон отключён участником"));
     const genuineCounts = () => findAll(render(), node => node.props?.["data-kind"] === "role").map(text);
     assert.deepEqual(genuineCounts(), ["2", "1"]);
 
@@ -1017,6 +1021,7 @@ test("pausing channel refresh keeps rows and rosters in place while tracking sta
     assert.deepEqual(channelNames(render()), ["Alpha", "Gamma"]);
     assert.deepEqual(genuineCounts(), ["2", "1"]);
     assert.equal(action(render(), "Исключить из результатов: tracked"), undefined);
+    assert.equal(find(render(), node => node.props?.["aria-label"] === "Микрофон отключён участником"), undefined);
 
     hidden.add("Gamma");
     channels.delete("Alpha");
@@ -1242,6 +1247,11 @@ test("browsing another server keeps Discord navigation unchanged and verifies me
     for (const notify of nativeListeners) notify();
     await Promise.resolve();
     assert.equal(adapter.getGuildId(), "second");
+    const savedMembership = {...available};
+    for (const id of Object.keys(available)) delete available[id];
+    assert.equal(adapter.getGuildId(), null);
+    Object.assign(available, savedMembership);
+    assert.equal(adapter.getGuildId(), "second", "temporary empty membership preserves the manual selection");
     delete available.second;
     for (const notify of membershipListeners) notify();
     await Promise.resolve();
@@ -1250,7 +1260,7 @@ test("browsing another server keeps Discord navigation unchanged and verifies me
     assert.equal(adapter.browseGuild("second"), false);
     nativeGuildId = null;
     adapter.resetBrowsedGuild();
-    assert.equal(adapter.getGuildId(), "guild", "DMs can fall back to a joined guild");
+    assert.equal(adapter.getGuildId(), "third", "DMs can retain the last open joined guild");
     unsubscribe();
     assert.equal(nativeListeners.size, 0);
     assert.equal(membershipListeners.size, 0);
@@ -1444,7 +1454,7 @@ test("opening a voice room on its server uses native navigation independently of
     const hidden = new Set();
     const routes = [];
     const joins = [];
-    const closes = [];
+    const reveals = [];
     const stores = {
         SelectedGuildStore: {getGuildId: () => "guild"},
         SelectedChannelStore: {getVoiceChannelId: () => "current"},
@@ -1461,7 +1471,10 @@ test("opening a voice room on its server uses native navigation independently of
         UserStore: {getCurrentUser: () => ({id: "self"})}
     };
     const preferences = {roleId: "second", favoriteRoleIds: [], excluded: {}, excludedCategories: {}};
-    const handlers = {onClose: options => closes.push(options.restoreFocus)};
+    const handlers = {
+        onRevealSidebar: id => reveals.push(id),
+        onClose: () => assert.fail("navigating must leave the panel open")
+    };
     const {adapter, render} = mountPanel(stores, preferences, {
         handleVoiceConnect: (...args) => joins.push(args)
     }, handlers, token => {
@@ -1488,5 +1501,220 @@ test("opening a voice room on its server uses native navigation independently of
     assert.equal(stopped, 4);
     assert.deepEqual(routes, ["/channels/second/blocked", "/channels/second/full", "/channels/second/current"]);
     assert.deepEqual(joins, []);
-    assert.deepEqual(closes, [false, false, false]);
+    assert.deepEqual(reveals, ["blocked", "full", "current"]);
+});
+
+test("sidebar reveal waits for the target route and centers only the voice heading in its scrollable navigation", () => {
+    const frames = new Map();
+    const timers = new Map();
+    let nextId = 0;
+    let unsubscribeCount = 0;
+    let expandCalls = 0;
+    let currentGuild = "old";
+    let nowChanged;
+    let centered = 0;
+    const navigation = {
+        clientHeight: 300, scrollHeight: 2200, clientTop: 0, overflowY: "auto",
+        get scrollTop() { return centered; }, set scrollTop(top) { centered = top; },
+        getBoundingClientRect: () => ({top: 40}),
+        contains: element => element === navigation || element === sidebar
+    };
+    const heading = {
+        getClientRects: () => [1],
+        getBoundingClientRect: () => ({top: 40 + 1200 - centered, height: 28})
+    };
+    const sidebar = {
+        parentElement: navigation, clientHeight: 1000, overflowY: "visible",
+        closest: () => navigation, getClientRects: () => [1],
+        querySelector(selector) {
+            if (selector === 'a[href="/channels/new/voice"]' && centered >= 1050) return heading;
+            return null;
+        },
+        querySelectorAll: selector => selector.includes("channels___") ? [sample] : []
+    };
+    const sample = {parentElement: sidebar, getAttribute: () => "channels___another"};
+    heading.parentElement = sidebar;
+    const document = {body: {}, getElementById: id => id === "channels" ? sidebar : null, addEventListener() {}};
+    const window = {
+        location: {pathname: "/channels/old/previous"},
+        requestAnimationFrame: callback => { frames.set(++nextId, callback); return nextId; },
+        cancelAnimationFrame: id => frames.delete(id),
+        setTimeout: callback => { timers.set(++nextId, callback); return nextId; },
+        clearTimeout: id => timers.delete(id),
+        getComputedStyle: element => ({overflowY: element.overflowY}),
+        addEventListener() {}
+    };
+    const reveal = vm.runInNewContext(fs.readFileSync(filename, "utf8") + "\nrevealChannelInSidebar", {
+        module: {}, document, window, AbortController,
+        MutationObserver: class { observe() {} disconnect() {} }
+    });
+    const adapter = {
+        getNativeGuildId: () => currentGuild,
+        isVisibleSidebarChannel: () => true,
+        isSidebarItemInGuild: (guild, id) => guild === "new" && id === "another",
+        revealSidebarCategory: () => { expandCalls++; return true; },
+        getSidebarChannelPosition: () => ({section: 2, row: 4}),
+        subscribeSidebarChanges: callback => {
+            nowChanged = callback;
+            return () => { unsubscribeCount++; };
+        }
+    };
+    const tick = () => {
+        const queued = [...frames.values()];
+        frames.clear();
+        queued.forEach(callback => callback());
+    };
+    const cancel = reveal({ReactUtils: {getInternalInstance: () => ({ref: {current: {
+        getScrollerNode: () => navigation,
+        getScrollPosition(section, row) {
+            assert.deepEqual([section, row], [2, 4]);
+            return [1200, 260];
+        }
+    }}})}}, adapter, "new", "voice", window.location.pathname);
+    tick();
+    assert.equal(centered, 0);
+    currentGuild = "new";
+    window.location.pathname = "/channels/new/voice";
+    nowChanged();
+    tick();
+    assert.equal(expandCalls, 1);
+    tick();
+    assert.equal(centered, 1200, "the native row offset realizes the virtual channel");
+    tick();
+    assert.equal(centered, 1064, "the clickable heading, not its 260px roster, is centered");
+    tick();
+    assert.equal(timers.size, 0);
+    assert.equal(unsubscribeCount, 1);
+    cancel();
+    assert.equal(unsubscribeCount, 1);
+});
+
+test("an open panel keeps its host through empty guild state and app mount replacement", () => {
+    let guild = "old";
+    let renders = 0;
+    let unmounts = 0;
+    let resets = 0;
+    const makeApp = () => ({append(element) { element.parentNode = this; }, querySelector: () => null});
+    let app = makeApp();
+    const document = {body: makeApp(), getElementById: id => id === "app-mount" ? app : null};
+    const Plugin = vm.runInNewContext(fs.readFileSync(filename, "utf8") + "\nmodule.exports", {module: {}, document});
+    const host = {parentNode: app};
+    const launcher = {remove() {}, setAttribute() {}, classList: {toggle() {}}};
+    const panelMount = {unmount() { unmounts++; }};
+    const plugin = Object.assign(new Plugin(), {
+        api: {}, guildId: "old", launcher, panelHost: host, panelMount,
+        adapter: {getGuildId: () => guild, refresh() {}, resetBrowsedGuild() { resets++; }},
+        renderPanel() { renders++; }
+    });
+    guild = null;
+    app = makeApp();
+    plugin.updateGuild();
+    assert.equal(host.hidden, true);
+    assert.equal(host.parentNode, app);
+    assert.equal(plugin.panelMount, panelMount);
+    assert.equal(unmounts, 0);
+    guild = "new";
+    plugin.updateGuild();
+    assert.equal(host.hidden, false);
+    assert.equal(plugin.guildId, "new");
+    assert.equal(renders, 1);
+    plugin.closePanel(false);
+    assert.equal(plugin.panelMount, null);
+    assert.equal(unmounts, 1);
+    assert.equal(resets, 1);
+    guild = "other";
+    plugin.updateGuild();
+    assert.equal(renders, 1, "a manually closed panel does not reopen");
+});
+
+test("roster displays independent mute and deaf states with server overrides per icon", t => {
+    const {render} = mountVoiceSearch(t, {
+        currentOccupants: ["mixed", "deaf", "mute", "neither", "self"],
+        voiceFlags: {
+            mixed: {selfMute: true, mute: true, selfDeaf: true},
+            deaf: {selfDeaf: true, deaf: true},
+            mute: {selfMute: true},
+            self: {selfDeaf: true}
+        },
+        cameraUsers: ["mixed"]
+    });
+    openRoster(render, "Zulu");
+    const panel = render();
+    const statuses = id => {
+        const row = find(panel, node => hasClass(node, "bomzhikhi-member") && node.props.key === id);
+        return findAll(row, node => typeof node.props?.["data-source"] === "string").map(node => {
+            assert.equal(node.props.title, node.props["aria-label"]);
+            return [node.props["data-kind"], node.props["data-source"], node.props.title];
+        });
+    };
+    assert.deepEqual(statuses("mixed"), [
+        ["mute", "server", "Микрофон отключён сервером"], ["deaf", "self", "Наушники отключены участником"]
+    ]);
+    assert.deepEqual(statuses("deaf"), [["deaf", "server", "Наушники отключены сервером"]]);
+    assert.deepEqual(statuses("mute"), [["mute", "self", "Микрофон отключён участником"]]);
+    assert.deepEqual(statuses("neither"), []);
+    assert.deepEqual(statuses("self"), [["deaf", "self", "Наушники отключены участником"]]);
+    assert.ok(find(panel, node => node.props?.["aria-label"] === "Камера включена"));
+});
+
+test("Discord profile buttons use participant context and restore focus without toggling the roster", async () => {
+    const self = "1152889909363875900";
+    const member = "1242889909363875900";
+    const tracked = "1352889909363875900";
+    const excluded = "1452889909363875900";
+    const channels = {
+        home: {id: "home", name: "Home", guild_id: "guild", type: 2},
+        tracked: {id: "tracked", name: "Away", guild_id: "second", type: 13}
+    };
+    const guilds = {guild: {id: "guild", name: "Home"}, second: {id: "second", name: "Away"}};
+    const calls = [];
+    let trackedVisible = true;
+    const stores = {
+        SelectedGuildStore: {getGuildId: () => "guild"},
+        SelectedChannelStore: {getVoiceChannelId: () => "home"},
+        GuildStore: {getGuilds: () => guilds, getGuild: id => guilds[id]},
+        GuildChannelStore: {getChannels: () => ({VOCAL: [{channel: channels.home}]})},
+        ChannelStore: {getChannel: id => channels[id]},
+        GuildRoleStore: {getSortedRoles: () => [{id: "guild", name: "@everyone"}]},
+        PermissionStore: {can: (_, channel) => channel.id !== "tracked" || trackedVisible},
+        UserStore: {getCurrentUser: () => ({id: self}), getUser: id => ({username: id === member ? "Member" : id})},
+        VoiceStateStore: {
+            getVoiceStatesForChannel: () => [self, member, excluded].map(userId => ({userId})),
+            getDiscoverableVoiceStateForUser: () => ({channelId: "tracked"})
+        }
+    };
+    const preferences = {roleId: "guild", favoriteRoleIds: [], excluded: {[excluded]: "Excluded"}, excludedCategories: {}};
+    const handlers = {trackedUsers: {[tracked]: "Tracked"}};
+    const {render, flushFrames} = mountPanel(stores, preferences, undefined, handlers, needle => {
+        assert.equal(needle, 'type:"USER_PROFILE_MODAL_OPEN"');
+        return options => { calls.push(options); };
+    });
+    openRoster(render, "Home");
+    let stopped = 0;
+    let focuses = 0;
+    const click = {stopPropagation() { stopped++; }, currentTarget: {isConnected: true,
+        focus(options) { assert.equal(options.preventScroll, true); focuses++; }}};
+    await action(render(), "Открыть профиль Discord: Member").props.onClick(click);
+    assert.equal(action(render(), "Состав канала «Home»").props["aria-expanded"], true);
+    await action(render(), "Открыть профиль Discord: Вы").props.onClick(click);
+    await action(render(), "Открыть профиль Discord: Excluded").props.onClick(click);
+    handlers.activeView = "tracked";
+    await action(render(), `Открыть профиль Discord: ${tracked}`).props.onClick(click);
+    trackedVisible = false;
+    await action(render(), `Открыть профиль Discord: ${tracked}`).props.onClick(click);
+    assert.equal(stopped, 5);
+    assert.deepEqual(calls.map(({userId, guildId, channelId}) => [userId, guildId, channelId]), [
+        [member, "guild", "home"], [self, "guild", "home"], [excluded, "guild", undefined],
+        [tracked, "second", "tracked"], [tracked, undefined, undefined]
+    ]);
+    calls[0].onModalClose();
+    assert.equal(flushFrames(), 1);
+    assert.equal(focuses, 1);
+    click.currentTarget.isConnected = false;
+    calls[0].onModalClose();
+    flushFrames();
+    assert.equal(focuses, 1);
+
+    const unavailable = mountPanel(stores, preferences);
+    assert.equal(await unavailable.adapter.openMemberProfile(member), false);
 });

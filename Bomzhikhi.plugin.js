@@ -2,7 +2,7 @@
  * @name Бомжихи
  * @author Codex
  * @description Поиск голосовых каналов по ролям, камерам и стримам. Быстрое подключение и список отслеживаемых участников.
- * @version 1.9.0
+ * @version 1.10.0
  * @source https://github.com/Le-Who/Bomzhikhi
  */
 
@@ -242,7 +242,13 @@ function createDiscordAdapter(api) {
     let users;
     let voiceConnect;
     let transitionToChannelPath;
+    let openUserProfileModal;
+    let categoryCollapse;
+    let voiceCategoryCollapse;
+    let channelList;
+    let dispatchCategory;
     let browsedGuildId = null;
+    let lastNativeGuildId = null;
     const pendingRoleCounts = new Set();
 
     function refresh() {
@@ -272,6 +278,7 @@ function createDiscordAdapter(api) {
     const GUILD_STAGE_VOICE = 13;
     const isFunction = (value) => typeof value === "function";
     const hasVoiceAction = () => isFunction(voiceConnect?.handleVoiceConnect);
+    const getNativeGuildId = () => selectedGuild?.getGuildId?.() || null;
     function getGuildChoices() {
         const available = new Map();
         for (const guild of Object.values(guilds?.getGuilds?.() ?? {})) {
@@ -297,12 +304,16 @@ function createDiscordAdapter(api) {
     const getCurrentUserId = () => users?.getCurrentUser?.()?.id ?? null;
 
     function getGuildId() {
-        const nativeGuildId = selectedGuild?.getGuildId?.() || null;
+        const nativeGuildId = getNativeGuildId();
         const available = guilds?.getGuilds?.();
         if (!available) return nativeGuildId;
+        if (!Object.keys(available).length) return null;
+        if (nativeGuildId && available[nativeGuildId] && !available[nativeGuildId].unavailable) {
+            lastNativeGuildId = nativeGuildId;
+        }
         if (browsedGuildId && available[browsedGuildId] && !available[browsedGuildId].unavailable) return browsedGuildId;
         browsedGuildId = null;
-        if (nativeGuildId && available[nativeGuildId] && !available[nativeGuildId].unavailable) return nativeGuildId;
+        if (lastNativeGuildId && available[lastNativeGuildId] && !available[lastNativeGuildId].unavailable) return lastNativeGuildId;
         return Object.values(available).find(guild => guild?.id && !guild.unavailable)?.id ?? null;
     }
 
@@ -399,7 +410,8 @@ function createDiscordAdapter(api) {
             if (!channel?.guild_id || (channel.type !== GUILD_VOICE && channel.type !== GUILD_STAGE_VOICE) ||
                 !can(VIEW_CHANNEL, channel)) return {id, name};
             const guild = guilds?.getGuild?.(channel.guild_id);
-            return guild ? {id, name, guildName: guild.name, channelName: channel.name} : {id, name};
+            return guild ? {id, name, guildId: channel.guild_id, channelId: channel.id,
+                guildName: guild.name, channelName: channel.name} : {id, name};
         });
     }
 
@@ -457,7 +469,12 @@ function createDiscordAdapter(api) {
         const occupants = new Map();
         for (const state of Object.values(voiceStates?.getVoiceStatesForChannel?.(channelId) ?? {})) {
             if (typeof state?.userId === "string") {
-                occupants.set(state.userId, {camera: state.selfVideo === true, stream: state.selfStream === true});
+                occupants.set(state.userId, {
+                    camera: state.selfVideo === true,
+                    stream: state.selfStream === true,
+                    mute: state.mute === true ? "server" : state.selfMute === true ? "self" : null,
+                    deaf: state.deaf === true ? "server" : state.selfDeaf === true ? "self" : null
+                });
             }
         }
         return occupants;
@@ -471,14 +488,15 @@ function createDiscordAdapter(api) {
         let visibleMatchCount = 0;
         let cameraCount = 0;
         let streamCount = 0;
-        for (const [id, {camera, stream}] of occupants) {
+        for (const [id, media] of occupants) {
+            const {camera, stream} = media;
             cameraCount += Number(camera);
             streamCount += Number(stream);
             const member = guildMembers?.getMember?.(guildId, id);
             const hasRole = Boolean(roleId && (roleId === guildId || member?.roles?.includes(roleId)));
             const self = id === selfId;
             const excluded = !self && excludedIds?.has(id);
-            if (!excluded) roster.push({id, member, hasRole, self, camera, stream});
+            if (!excluded) roster.push({id, member, hasRole, self, ...media});
             if (hasRole) roleMatchCount++;
             if ((roleId && !hasRole) || (cameraOnly && !camera) || (streamOnly && !stream)) continue;
             matchCount++;
@@ -568,6 +586,7 @@ function createDiscordAdapter(api) {
     return {
         refresh,
         getGuildId,
+        getNativeGuildId,
         getGuildChoices,
         getCurrentUserId,
         browseGuild,
@@ -609,6 +628,39 @@ function createDiscordAdapter(api) {
             if (pickerOpen) stores.push(guildRoles, guildRoleMemberCounts);
             return subscribe(stores, listener);
         },
+        subscribeSidebarChanges(listener) {
+            return subscribe([selectedGuild, selectedChannel, channels, permissions], listener);
+        },
+        isVisibleSidebarChannel(guildId, channelId) {
+            const available = guilds?.getGuilds?.();
+            if (available && (!available[guildId] || available[guildId].unavailable)) return false;
+            return isVisibleVoice(channels?.getChannel?.(channelId), guildId);
+        },
+        isSidebarItemInGuild(guildId, channelId) {
+            return channels?.getChannel?.(channelId)?.guild_id === guildId;
+        },
+        getSidebarChannelPosition(guildId, channelId) {
+            channelList ??= webpack.getStore("ChannelListStore");
+            const list = channelList?.getGuildWithoutChangingGuildActionRows?.(guildId)?.guildChannels;
+            return list?.getSectionRowsFromChannel?.(channelId)?.find(({section, row}) =>
+                Number.isInteger(section) && section >= 0 && Number.isInteger(row) && row >= 0);
+        },
+        revealSidebarCategory(guildId, channelId) {
+            const channel = channels?.getChannel?.(channelId);
+            if (!isVisibleVoice(channel, guildId)) return false;
+            categoryCollapse ??= webpack.getStore("CategoryCollapseStore");
+            voiceCategoryCollapse ??= webpack.getStore("ChannelListVoiceCategoryStore");
+            const parentId = channel.parent_id;
+            const expandParent = parentId && categoryCollapse?.isCollapsed?.(parentId);
+            const expandVoice = guilds?.getGuild?.(guildId)?.optInEnabled === true &&
+                voiceCategoryCollapse?.isVoiceCategoryCollapsed?.(guildId);
+            if (!expandParent && !expandVoice) return false;
+            dispatchCategory ??= webpack.getByKeys?.("dispatch", "subscribe", "wait", {searchExports: true});
+            if (!isFunction(dispatchCategory?.dispatch)) return false;
+            if (expandParent) dispatchCategory.dispatch({type: "CATEGORY_EXPAND", id: parentId});
+            if (expandVoice) dispatchCategory.dispatch({type: "VOICE_CATEGORY_EXPAND", guildId, expand: true});
+            return true;
+        },
         openChannelOnServer(guildId, channelId) {
             if (!guildId || guildId !== getGuildId()) return false;
             try {
@@ -622,6 +674,33 @@ function createDiscordAdapter(api) {
                 }
                 if (!isFunction(transitionToChannelPath)) return false;
                 return transitionToChannelPath(`/channels/${encodeURIComponent(guildId)}/${encodeURIComponent(channelId)}`) !== false;
+            } catch {
+                return false;
+            }
+        },
+        async openMemberProfile(userId, {guildId, channelId, onModalClose} = {}) {
+            if (!/^\d{17,20}$/.test(userId)) return false;
+            try {
+                const membership = guilds?.getGuilds?.();
+                if (guildId && membership && (!membership[guildId] || membership[guildId].unavailable)) {
+                    guildId = undefined;
+                    channelId = undefined;
+                }
+                if (channelId) {
+                    const channel = channels?.getChannel?.(channelId);
+                    if (!channel || channel.guild_id !== guildId || !can(VIEW_CHANNEL, channel)) {
+                        guildId = undefined;
+                        channelId = undefined;
+                    }
+                }
+                if (!isFunction(openUserProfileModal)) {
+                    const profiles = webpack.getByKeys?.("openUserProfileModal", {searchExports: true});
+                    openUserProfileModal = isFunction(profiles?.openUserProfileModal)
+                        ? profiles.openUserProfileModal.bind(profiles)
+                        : webpack.getByStrings?.('type:"USER_PROFILE_MODAL_OPEN"', {searchExports: true});
+                }
+                if (!isFunction(openUserProfileModal)) return false;
+                return await openUserProfileModal({userId, guildId, channelId, onModalClose}) !== false;
             } catch {
                 return false;
             }
@@ -1217,6 +1296,8 @@ body:has(:is([aria-modal="true"], .bd-modal-wrapper):not(#bomzhikhi-root *, [hid
 }
 #bomzhikhi-root .bomzhikhi-member-media [data-kind="camera"] { color: var(--bomzhikhi-camera); }
 #bomzhikhi-root .bomzhikhi-member-media [data-kind="stream"] { color: var(--bomzhikhi-stream); }
+#bomzhikhi-root .bomzhikhi-member-media [data-source="self"] { color: var(--bomzhikhi-muted); }
+#bomzhikhi-root .bomzhikhi-member-media [data-source="server"] { color: var(--bomzhikhi-error); }
 #bomzhikhi-root .bomzhikhi-member-media svg { display: block; }
 #bomzhikhi-root .bomzhikhi-channel-members .bomzhikhi-member-actions .bomzhikhi-button {
     width: 29px;
@@ -1232,6 +1313,21 @@ body:has(:is([aria-modal="true"], .bd-modal-wrapper):not(#bomzhikhi-root *, [hid
 }
 #bomzhikhi-root .bomzhikhi-member + .bomzhikhi-member { border-top: 1px solid var(--bomzhikhi-divider); }
 #bomzhikhi-root .bomzhikhi-member-name { min-width: 0; overflow-wrap: anywhere; }
+#bomzhikhi-root .bomzhikhi-member-open {
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    text-align: start;
+    cursor: pointer;
+}
+#bomzhikhi-root .bomzhikhi-member-open:hover { text-decoration: underline; }
+#bomzhikhi-root .bomzhikhi-member-open:focus-visible {
+    outline: 2px solid var(--bomzhikhi-focus);
+    outline-offset: 2px;
+    border-radius: 2px;
+}
 #bomzhikhi-root .bomzhikhi-member-identity {
     display: flex;
     align-items: center;
@@ -1325,6 +1421,8 @@ function createPanel(api, adapter) {
         role: "M10 17v-2a4 4 0 0 0-8 0v2m7-9a3 3 0 1 1-6 0 3 3 0 0 1 6 0Zm4-3a3 3 0 0 1 0 6m1 2a4 4 0 0 1 4 4",
         camera: "M11 8l6-3v10l-6-3M3 5h7a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Z",
         stream: "M2 4h16v10H2zM10 14v3m-4 0h8",
+        mute: "M8 5a2 2 0 0 1 4 0v5m-4-1v1a2 2 0 0 0 2 2m-5-2a5 5 0 0 0 7 4.6m3-4.6a5 5 0 0 1-.4 2M10 15v3m-3 0h6M2 2l16 16",
+        deaf: "M3 12v-2a7 7 0 0 1 2-5m3-1.7A7 7 0 0 1 17 10v2M3 12h3v5H5a2 2 0 0 1-2-2v-3Zm11 0h3v3a2 2 0 0 1-2 2h-1v-5ZM2 2l16 16",
         voice: "M2 8h3l4-4v12l-4-4H2zm10-1a4 4 0 0 1 0 6m2-8a7 7 0 0 1 0 10",
         enter: "M11 3h6v14h-6M2 10h10m-4-4 4 4-4 4",
         check: "m4 10 4 4 8-8",
@@ -1377,6 +1475,7 @@ function createPanel(api, adapter) {
 
     return function Panel({
         guildId, guildChoices = [], favoriteGuildIds = [], focusGuildButton, onBrowseGuild, onToggleFavoriteGuild,
+        onRevealSidebar,
         preferences, expandRoleMembersByDefault = false, compactRows = false, autoRefreshChannels = true,
         onAutoRefreshChannels, channelRefreshSeconds = 0, onChannelRefreshSeconds, onOpenSettings,
         activeView = "channels", trackedUsers = {}, onViewChange, onTrack, onUntrack,
@@ -1876,14 +1975,32 @@ function createPanel(api, adapter) {
         const memberLabel = memberTraits.length ? `Участники с ${traitList.format(memberTraits)}` : "Участники";
         const counter = (type, count, label, value = String(count)) => h("span", {className: "bomzhikhi-channel-counter",
             "data-kind": type, "data-empty": count === 0, title: label, "aria-hidden": true}, icon(type), value);
-        const memberMedia = (type, label) => h("span", {
-            "data-kind": type, role: "img", "aria-label": label, title: label
+        const memberMedia = (type, label, source) => h("span", {
+            "data-kind": type, "data-source": source, role: "img", "aria-label": label, title: label
         }, icon(type));
-        const renderMemberIdentity = ({id, name, self, camera, stream}) => h("span", {className: "bomzhikhi-member-identity"},
-            h("span", {className: "bomzhikhi-member-name"}, name),
-            (camera || stream) && h("span", {className: "bomzhikhi-member-media"},
+        const renderMemberIdentity = ({id, name, self, camera, stream, mute, deaf}, contextGuildId, contextChannelId) =>
+            h("span", {className: "bomzhikhi-member-identity"},
+            /^\d{17,20}$/.test(id) ? h("button", {
+                type: "button", className: "bomzhikhi-member-name bomzhikhi-member-open",
+                "aria-label": `Открыть профиль Discord: ${name}`, "aria-haspopup": "dialog",
+                title: "Открыть профиль в Discord",
+                onClick: async event => {
+                    event.stopPropagation();
+                    const button = event.currentTarget;
+                    const opened = await adapter.openMemberProfile(id, {
+                        guildId: contextGuildId, channelId: contextChannelId,
+                        onModalClose: () => window.requestAnimationFrame(() => {
+                            if (button.isConnected) button.focus({preventScroll: true});
+                        })
+                    });
+                    if (!opened) api.UI?.showToast?.("Не удалось открыть профиль в Discord.", {type: "error"});
+                }
+            }, name) : h("span", {className: "bomzhikhi-member-name"}, name),
+            (camera || stream || mute || deaf) && h("span", {className: "bomzhikhi-member-media"},
                 camera && memberMedia("camera", "Камера включена"),
-                stream && memberMedia("stream", "Стримит")),
+                stream && memberMedia("stream", "Стримит"),
+                mute && memberMedia("mute", mute === "server" ? "Микрофон отключён сервером" : "Микрофон отключён участником", mute),
+                deaf && memberMedia("deaf", deaf === "server" ? "Наушники отключены сервером" : "Наушники отключены участником", deaf)),
             !self && /^\d{17,20}$/.test(id) && h("span", {className: "bomzhikhi-member-profiles"},
                 MEMBER_PROFILES.map(({label, url, icon}) => h("a", {
                     key: label, className: "bomzhikhi-button",
@@ -1949,7 +2066,10 @@ function createPanel(api, adapter) {
                             "aria-label": openLabel, title: openLabel,
                             onClick: event => {
                                 event.stopPropagation();
-                                if (adapter.openChannelOnServer(guildId, channel.id)) onClose({restoreFocus: false});
+                                const previousPath = window.location?.pathname;
+                                if (adapter.openChannelOnServer(guildId, channel.id)) {
+                                    onRevealSidebar?.(channel.id, previousPath);
+                                }
                                 else setJoinStatus({guildId, channelId: channel.id,
                                     text: "Не удалось открыть канал на сервере.", pending: false});
                             }
@@ -1983,7 +2103,7 @@ function createPanel(api, adapter) {
                             h("span", {className: "bomzhikhi-member-identity"},
                                 member.hasRole && h("span", {className: "bomzhikhi-member-role",
                                     title: "Есть выбранная роль", role: "img", "aria-label": "Есть выбранная роль"}, icon("role")),
-                                renderMemberIdentity(member)),
+                                renderMemberIdentity(member, guildId, channel.id)),
                             !member.self && h("div", {className: "bomzhikhi-member-actions"},
                                 !Object.hasOwn(trackedUsers, member.id) && h("button", {
                                     type: "button", className: "bomzhikhi-button",
@@ -2067,7 +2187,7 @@ function createPanel(api, adapter) {
             ? h("ul", {className: "bomzhikhi-members", "aria-label": "Отслеживаемые участники"}, watchResults.map(entry =>
                 h("li", {className: "bomzhikhi-member", key: entry.id},
                     h("div", {className: "bomzhikhi-watch-identity"},
-                        renderMemberIdentity(entry),
+                        renderMemberIdentity(entry, entry.guildId, entry.channelId),
                         h("span", {className: "bomzhikhi-watch-location bomzhikhi-muted"},
                             entry.channelName ? `${entry.guildName} / ${entry.channelName}` : "Не виден в голосовых каналах")),
                     h("button", {type: "button", className: "bomzhikhi-button",
@@ -2281,7 +2401,7 @@ function createPanel(api, adapter) {
                     exclusionEntries.length
                         ? h("ul", { className: "bomzhikhi-members" }, exclusionEntries.map(([id, name]) =>
                             h("li", { key: id, className: "bomzhikhi-member" },
-                                renderMemberIdentity({id, name}),
+                                renderMemberIdentity({id, name}, guildId),
                                 h("button", {
                                     type: "button", className: "bomzhikhi-button",
                                     "aria-label": `Вернуть в результаты: ${name}`,
@@ -2347,6 +2467,150 @@ body:has([role="dialog"][aria-modal="true"]:not(#bomzhikhi-root *)) #bomzhikhi-l
 }
 `;
 
+function getChannelSidebarScroller(sidebar, row) {
+    const navigation = sidebar.closest("nav, [role='navigation']") ?? sidebar;
+    const scrollable = element => element.clientHeight > 0 &&
+        /^(auto|scroll|overlay)$/.test(window.getComputedStyle(element).overflowY);
+    for (let element = row?.parentElement; element && navigation.contains(element); element = element.parentElement) {
+        if (scrollable(element)) return element;
+    }
+    if (row) return null;
+    if (scrollable(sidebar)) return sidebar;
+    return [...sidebar.querySelectorAll('[class^="scroller_"], [class*=" scroller_"]')].find(scrollable) ?? null;
+}
+
+function revealChannelInSidebar(api, adapter, guildId, channelId, previousPath) {
+    const path = `/channels/${encodeURIComponent(guildId)}/${encodeURIComponent(channelId)}`;
+    const byItemId = `[data-list-item-id=${JSON.stringify(`channels___${channelId}`)}]`;
+    const byPath = `a[href=${JSON.stringify(path)}]`;
+    const guildPath = `/channels/${encodeURIComponent(guildId)}/`;
+    const input = new AbortController();
+    let frame = null;
+    let reachedTarget = false;
+    let categoryChecked = false;
+    let nativeScrollerTried = null;
+    let searchScroller = null;
+    let startScrollTop;
+    let pages = 0;
+    let corrections = 0;
+    let closed = false;
+
+    const finish = () => {
+        if (closed) return;
+        closed = true;
+        nativeScrollerTried = null;
+        searchScroller = null;
+        observer.disconnect();
+        unsubscribe();
+        input.abort();
+        window.clearTimeout(deadline);
+        if (frame !== null) window.cancelAnimationFrame(frame);
+    };
+
+    const queueFrame = () => {
+        if (closed || frame !== null) return;
+        frame = window.requestAnimationFrame(() => {
+            frame = null;
+            try {
+                update();
+            } catch {
+                finish();
+            }
+        });
+    };
+
+    function update() {
+        const currentPath = window.location.pathname;
+        if (currentPath !== path) {
+            if (reachedTarget || currentPath !== previousPath) finish();
+            return;
+        }
+        reachedTarget = true;
+        const nativeGuildId = adapter.getNativeGuildId();
+        if (nativeGuildId && nativeGuildId !== guildId) return;
+        if (!adapter.isVisibleSidebarChannel(guildId, channelId)) return finish();
+
+        const sidebar = document.getElementById("channels");
+        if (!sidebar?.getClientRects().length) return;
+        const item = sidebar.querySelector(byItemId);
+        const row = sidebar.querySelector(byPath) ?? item?.querySelector("a, button") ?? item;
+        if (row?.getClientRects().length) {
+            const scroller = getChannelSidebarScroller(sidebar, row);
+            if (!scroller) return finish();
+            const rowBounds = row.getBoundingClientRect();
+            if (!rowBounds.height) return;
+            const viewportTop = scroller.getBoundingClientRect().top + scroller.clientTop;
+            const centeredTop = scroller.scrollTop + rowBounds.top + rowBounds.height / 2 -
+                viewportTop - scroller.clientHeight / 2;
+            const boundedTop = Math.max(0, Math.min(centeredTop, scroller.scrollHeight - scroller.clientHeight));
+            if (Math.abs(scroller.scrollTop - boundedTop) < 1 || corrections++ >= 4) return finish();
+            scroller.scrollTop = boundedTop;
+            queueFrame();
+            return;
+        }
+
+        const sample = sidebar.querySelector(`a[href^=${JSON.stringify(guildPath)}]`) ??
+            [...sidebar.querySelectorAll('[data-list-item-id^="channels___"]')].find(element =>
+                adapter.isSidebarItemInGuild(guildId, element.getAttribute("data-list-item-id").slice("channels___".length)));
+        if (!sample) return;
+        if (!categoryChecked) {
+            categoryChecked = true;
+            if (adapter.revealSidebarCategory(guildId, channelId)) {
+                queueFrame();
+                return;
+            }
+        }
+        const scroller = getChannelSidebarScroller(sidebar, sample);
+        if (!scroller || scroller.scrollHeight <= scroller.clientHeight) return;
+        if (nativeScrollerTried !== scroller) {
+            nativeScrollerTried = scroller;
+            const position = adapter.getSidebarChannelPosition(guildId, channelId);
+            if (position) {
+                let fiber = api.ReactUtils?.getInternalInstance?.(scroller);
+                for (let depth = 0; fiber && depth < 24; depth++, fiber = fiber.return) {
+                    const handle = fiber.ref?.current;
+                    if (handle?.getScrollerNode?.() !== scroller || typeof handle.getScrollPosition !== "function") continue;
+                    const offset = handle.getScrollPosition(position.section, position.row)?.[0];
+                    if (!Number.isFinite(offset)) continue;
+                    scroller.scrollTop = offset;
+                    queueFrame();
+                    return;
+                }
+            }
+        }
+
+        // Older clients can leave offscreen rows unmounted without exposing the list handle.
+        if (searchScroller !== scroller) {
+            searchScroller = scroller;
+            startScrollTop = scroller.scrollTop;
+            scroller.scrollTop = 0;
+        } else {
+            const next = Math.min(scroller.scrollTop + scroller.clientHeight * 0.8, scroller.scrollHeight - scroller.clientHeight);
+            if (pages++ >= 64 || next - scroller.scrollTop < 1) {
+                scroller.scrollTop = startScrollTop;
+                finish();
+                return;
+            }
+            scroller.scrollTop = next;
+        }
+        queueFrame();
+    }
+
+    const observer = new MutationObserver(queueFrame);
+    const unsubscribe = adapter.subscribeSidebarChanges(queueFrame);
+    const deadline = window.setTimeout(finish, 3000);
+    observer.observe(document.body, {childList: true, subtree: true, attributes: true, attributeFilter: ["href", "data-list-item-id"]});
+    const cancelOnSidebarInput = event => {
+        if (event.target.closest?.("#channels")) finish();
+    };
+    for (const type of ["wheel", "pointerdown", "touchstart", "keydown"]) {
+        document.addEventListener(type, cancelOnSidebarInput, {capture: true, signal: input.signal});
+    }
+    window.addEventListener("popstate", queueFrame, {signal: input.signal});
+    queueFrame();
+    return finish;
+}
+
 function getLauncherAnchor(channels, launcher) {
     // Discord anchors its top unread bar to a wrapper immediately before the scroller.
     let previous = channels?.previousElementSibling;
@@ -2400,7 +2664,7 @@ module.exports = class Bomzhikhi {
             this.panelHost = document.createElement("div");
             this.panelHost.id = "bomzhikhi-root";
             this.scheduleLayout = () => {
-                if (this.layoutFrame || !this.guildId) return;
+                if (this.layoutFrame || (!this.guildId && !this.panelMount)) return;
                 this.layoutFrame = requestAnimationFrame(() => {
                     this.layoutFrame = 0;
                     this.placeElements();
@@ -2411,7 +2675,11 @@ module.exports = class Bomzhikhi {
                 : null;
             this.sidebarStyleObserver = new MutationObserver(this.scheduleLayout);
             this.observer = new MutationObserver(records => {
-                if (!this.guildId) return;
+                if (!this.guildId && !this.panelMount) return;
+                if (!this.guildId) {
+                    if (!this.panelHost.isConnected) this.scheduleLayout();
+                    return;
+                }
                 if (!this.panelHost.isConnected || !this.launcher.isConnected ||
                     (this.sidebar && !this.sidebar.isConnected) ||
                     (!this.launcher.classList.contains("bomzhikhi-launcher-floating") &&
@@ -2547,12 +2815,12 @@ module.exports = class Bomzhikhi {
 
         this.guildId = guildId;
         if (!guildId) {
-            this.closePanel(false);
             this.launcher.remove();
-            this.panelHost.remove();
             this.sidebarSizeObserver?.disconnect();
             this.sidebarStyleObserver?.disconnect();
             this.sidebar = null;
+            if (this.panelMount) this.placeElements();
+            else this.panelHost.remove();
             return;
         }
 
@@ -2564,9 +2832,11 @@ module.exports = class Bomzhikhi {
     }
 
     placeElements() {
-        if (!this.guildId) return;
+        if (!this.guildId && !this.panelMount) return;
         const app = document.getElementById("app-mount") || document.body;
         if (this.panelHost.parentNode !== app) app.append(this.panelHost);
+        this.panelHost.hidden = !this.guildId;
+        if (!this.guildId) return;
 
         const channels = this.sidebar && app.contains(this.sidebar)
             ? this.sidebar
@@ -2673,6 +2943,8 @@ module.exports = class Bomzhikhi {
         const guildId = this.guildId;
         if (!guildId) return;
         if (!this.panelMount) {
+            this.cancelSidebarReveal?.();
+            this.cancelSidebarReveal = null;
             this.adapter.refresh();
             this.placeElements();
             this.panelMount = this.api.ReactDOM.createRoot(this.panelHost);
@@ -2761,13 +3033,19 @@ module.exports = class Bomzhikhi {
                 const {[id]: removed, ...excludedCategories} = prefs.excludedCategories;
                 return {...prefs, excludedCategories};
             }),
-            onClose: options => {
-                if (this.guildId === guildId) this.closePanel(options?.restoreFocus !== false);
+            onRevealSidebar: (channelId, previousPath) => {
+                this.cancelSidebarReveal?.();
+                this.cancelSidebarReveal = revealChannelInSidebar(this.api, this.adapter, guildId, channelId, previousPath);
+            },
+            onClose: () => {
+                if (this.guildId === guildId) this.closePanel(true);
             }
         }));
     }
 
     closePanel(restoreFocus) {
+        this.cancelSidebarReveal?.();
+        this.cancelSidebarReveal = null;
         if (!this.panelMount) return;
         this.panelMount.unmount();
         this.panelMount = null;
