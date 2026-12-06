@@ -1344,3 +1344,149 @@ test("opening the role picker reveals its selected favorite once and respects su
     assert.equal(scroll.scrollTop, 80);
     assert.equal(geometryReads, 2);
 });
+
+test("the guild picker follows Discord's sidebar order within favorites and search results", async t => {
+    const available = {
+        guild: {id: "guild", name: "Alpha"},
+        middle: {id: "middle", name: "Zulu"},
+        favorite: {id: "favorite", name: "Yankee"},
+        last: {id: "last", name: "Beta"},
+        offline: {id: "offline", name: "Offline", unavailable: true}
+    };
+    let flatIds = ["middle", "last", "favorite", "outside", "last", "offline"];
+    const folders = [{guildIds: ["favorite", "middle"]}, {guildIds: ["last"]}];
+    const listeners = new Set();
+    const preferences = {roleId: null, favoriteRoleIds: [], excluded: {}, excludedCategories: {}};
+    const handlers = {
+        favoriteGuildIds: ["favorite", "last", "outside"],
+        onToggleFavoriteGuild: id => {
+            handlers.favoriteGuildIds = handlers.favoriteGuildIds.includes(id)
+                ? handlers.favoriteGuildIds.filter(guildId => guildId !== id) : [...handlers.favoriteGuildIds, id];
+        },
+        onBrowseGuild: () => assert.fail("the favorite action must not select a guild")
+    };
+    const stores = {
+        SelectedGuildStore: {getGuildId: () => "guild"},
+        GuildStore: {getGuilds: () => available},
+        SortedGuildStore: {
+            getFlattenedGuildIds: () => flatIds,
+            getGuildFolders: () => folders,
+            addChangeListener: listener => listeners.add(listener),
+            removeChangeListener: listener => listeners.delete(listener)
+        }
+    };
+    const {adapter, render} = mountPanel(stores, preferences, undefined, handlers);
+    handlers.guildChoices = adapter.getGuildChoices();
+    const unsubscribe = adapter.subscribeGuild(() => { handlers.guildChoices = adapter.getGuildChoices(); });
+    t.after(unsubscribe);
+    find(render(), node => hasClass(node, "bomzhikhi-guild-button")).props.onClick();
+    const ordered = () => findAll(render(), node => hasClass(node, "bomzhikhi-guild-option"))
+        .map(node => text(node.children.at(-1)));
+    assert.deepEqual(Array.from(handlers.guildChoices, guild => guild.id), ["middle", "last", "favorite", "guild"]);
+    assert.deepEqual(ordered(), ["Beta", "Yankee", "Zulu", "Alpha"]);
+    const newFavorite = action(render(), "Избранный сервер: Zulu");
+    assert.equal(newFavorite.props["aria-pressed"], false);
+    newFavorite.props.onClick();
+    assert.equal(action(render(), "Избранный сервер: Zulu").props["aria-pressed"], true);
+    assert.deepEqual(ordered(), ["Zulu", "Beta", "Yankee", "Alpha"]);
+    const search = () => find(render(), node => node.props?.["aria-label"] === "Поиск сервера");
+    search().props.onChange({target: {value: "a"}});
+    assert.deepEqual(ordered(), ["Beta", "Yankee", "Alpha"]);
+
+    flatIds = undefined;
+    for (const notify of listeners) notify();
+    await Promise.resolve();
+    assert.deepEqual(ordered(), ["Yankee", "Beta", "Alpha"]);
+    delete available.favorite;
+    for (const notify of listeners) notify();
+    await Promise.resolve();
+    assert.deepEqual(ordered(), ["Beta", "Alpha"]);
+});
+
+test("favorite guild settings persist per Discord user and reject stale account or membership", () => {
+    const {exports: Plugin} = vm.runInNewContext(
+        fs.readFileSync(filename, "utf8") + "\nmodule", {module: {}}, {filename}
+    );
+    const saved = new Map();
+    let props;
+    let account = "first-user";
+    const choices = [{id: "guild", name: "Guild"}, {id: "next", name: "Next guild"}];
+    const api = {
+        Data: {load: key => saved.get(key), save: (key, value) => saved.set(key, value)},
+        React: {createElement: (_, props) => props}
+    };
+    const adapter = {getCurrentUserId: () => account, getGuildChoices: () => choices};
+    const render = () => {
+        Object.assign(new Plugin(), {api, adapter, guildId: "guild", preferences: {},
+            panelMount: {render(next) { props = next; }}, Panel() {}}).renderPanel();
+    };
+    render();
+    props.onToggleFavoriteGuild("next");
+    assert.deepEqual(Array.from(props.favoriteGuildIds), ["next"]);
+    const staleToggle = props.onToggleFavoriteGuild;
+    account = "second-user";
+    staleToggle("guild");
+    render();
+    assert.deepEqual(Array.from(props.favoriteGuildIds), []);
+    props.onToggleFavoriteGuild("nonmember");
+    assert.equal(saved.has("favoriteGuildIds-second-user"), false);
+    account = "first-user";
+    render();
+    assert.deepEqual(Array.from(props.favoriteGuildIds), ["next"]);
+});
+
+test("opening a voice room on its server uses native navigation independently of joining", () => {
+    const blocked = {id: "blocked", name: "Blocked", type: 2, guild_id: "second"};
+    const full = {id: "full", name: "Full", type: 2, guild_id: "second", userLimit: 1};
+    const current = {id: "current", name: "Current", type: 2, guild_id: "second"};
+    const foreign = {id: "foreign", name: "Foreign", type: 2, guild_id: "guild"};
+    const channels = {blocked, full, current, foreign};
+    const hidden = new Set();
+    const routes = [];
+    const joins = [];
+    const closes = [];
+    const stores = {
+        SelectedGuildStore: {getGuildId: () => "guild"},
+        SelectedChannelStore: {getVoiceChannelId: () => "current"},
+        GuildStore: {getGuilds: () => ({guild: {id: "guild", name: "Discord"}, second: {id: "second", name: "Second"}})},
+        ChannelStore: {getChannel: id => channels[id]},
+        GuildChannelStore: {getChannels: () => ({VOCAL: [blocked, full, current, foreign].map(channel => ({channel}))})},
+        GuildRoleStore: {getSortedRoles: id => [{id, name: "@everyone"}]},
+        VoiceStateStore: {getVoiceStatesForChannel: id => [{userId: id === "current" ? "self" : "member"}]},
+        PermissionStore: {can: (permission, channel) => {
+            if (permission === (1n << 10n)) return !hidden.has(channel.id);
+            if (permission === (1n << 20n)) return channel.id !== "blocked";
+            return false;
+        }},
+        UserStore: {getCurrentUser: () => ({id: "self"})}
+    };
+    const preferences = {roleId: "second", favoriteRoleIds: [], excluded: {}, excludedCategories: {}};
+    const handlers = {onClose: options => closes.push(options.restoreFocus)};
+    const {adapter, render} = mountPanel(stores, preferences, {
+        handleVoiceConnect: (...args) => joins.push(args)
+    }, handlers, token => {
+        assert.equal(token, "transitionTo -");
+        return path => routes.push(path);
+    });
+    assert.equal(adapter.browseGuild("second"), true);
+    handlers.guildId = "second";
+    assert.deepEqual(channelNames(render()), ["Current", "Blocked", "Full"]);
+    let stopped = 0;
+    const click = {stopPropagation: () => { stopped++; }};
+    for (const name of ["Blocked", "Full", "Current"]) {
+        const panel = render();
+        assert.equal(action(panel, `Подключиться к каналу «${name}»`), undefined);
+        const open = action(panel, `Открыть на сервере: «${name}»`);
+        assert.equal(open.props.title, open.props["aria-label"]);
+        open.props.onClick(click);
+        assert.equal(action(render(), `Состав канала «${name}»`).props["aria-expanded"], false);
+    }
+    hidden.add("blocked");
+    action(render(), "Открыть на сервере: «Blocked»").props.onClick(click);
+    assert.match(text(render()), /Не удалось открыть канал на сервере/);
+    assert.equal(adapter.openChannelOnServer("second", "foreign"), false);
+    assert.equal(stopped, 4);
+    assert.deepEqual(routes, ["/channels/second/blocked", "/channels/second/full", "/channels/second/current"]);
+    assert.deepEqual(joins, []);
+    assert.deepEqual(closes, [false, false, false]);
+});

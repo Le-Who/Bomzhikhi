@@ -2,7 +2,7 @@
  * @name Бомжихи
  * @author Codex
  * @description Поиск голосовых каналов по ролям, камерам и стримам. Быстрое подключение и список отслеживаемых участников.
- * @version 1.8.0
+ * @version 1.9.0
  * @source https://github.com/Le-Who/Bomzhikhi
  */
 
@@ -230,6 +230,7 @@ function createDiscordAdapter(api) {
     let selectedGuild;
     let selectedChannel;
     let guilds;
+    let sortedGuilds;
     let guildChannels;
     let channels;
     let guildRoles;
@@ -240,6 +241,7 @@ function createDiscordAdapter(api) {
     let permissions;
     let users;
     let voiceConnect;
+    let transitionToChannelPath;
     let browsedGuildId = null;
     const pendingRoleCounts = new Set();
 
@@ -247,6 +249,7 @@ function createDiscordAdapter(api) {
         selectedGuild ??= webpack.getStore("SelectedGuildStore");
         selectedChannel ??= webpack.getStore("SelectedChannelStore");
         guilds ??= webpack.getStore("GuildStore");
+        sortedGuilds ??= webpack.getStore("SortedGuildStore");
         guildChannels ??= webpack.getStore("GuildChannelStore");
         channels ??= webpack.getStore("ChannelStore");
         guildRoles ??= webpack.getStore("GuildRoleStore");
@@ -270,10 +273,28 @@ function createDiscordAdapter(api) {
     const isFunction = (value) => typeof value === "function";
     const hasVoiceAction = () => isFunction(voiceConnect?.handleVoiceConnect);
     function getGuildChoices() {
-        return Object.values(guilds?.getGuilds?.() ?? {}).filter(guild =>
-            typeof guild?.id === "string" && typeof guild.name === "string" && !guild.unavailable
-        ).map(({id, name, icon, acronym}) => ({id, name, icon, acronym}));
+        const available = new Map();
+        for (const guild of Object.values(guilds?.getGuilds?.() ?? {})) {
+            if (typeof guild?.id !== "string" || typeof guild.name !== "string" || guild.unavailable) continue;
+            const {id, name, icon, acronym} = guild;
+            available.set(id, {id, name, icon, acronym});
+        }
+        let order = sortedGuilds?.getFlattenedGuildIds?.();
+        if (!Array.isArray(order) || !order.length) {
+            const folders = sortedGuilds?.getGuildFolders?.();
+            order = Array.isArray(folders) ? folders.flatMap(folder => Array.isArray(folder?.guildIds) ? folder.guildIds : []) : [];
+        }
+        const ordered = [];
+        for (const id of order) {
+            const guild = available.get(id);
+            if (!guild) continue;
+            ordered.push(guild);
+            available.delete(id);
+        }
+        return ordered.concat([...available.values()]);
     }
+
+    const getCurrentUserId = () => users?.getCurrentUser?.()?.id ?? null;
 
     function getGuildId() {
         const nativeGuildId = selectedGuild?.getGuildId?.() || null;
@@ -548,6 +569,7 @@ function createDiscordAdapter(api) {
         refresh,
         getGuildId,
         getGuildChoices,
+        getCurrentUserId,
         browseGuild,
         resetBrowsedGuild() { browsedGuildId = null; },
         getProblem,
@@ -559,7 +581,18 @@ function createDiscordAdapter(api) {
         getChannels,
         keepVisibleChannels,
         subscribeGuild(listener) {
-            return subscribe([selectedGuild, guilds], listener);
+            let accountId = getCurrentUserId();
+            const unsubscribeGuilds = subscribe([selectedGuild, guilds, sortedGuilds], listener);
+            const unsubscribeAccount = subscribe([users], () => {
+                const id = getCurrentUserId();
+                if (id === accountId) return;
+                accountId = id;
+                listener();
+            });
+            return () => {
+                unsubscribeGuilds();
+                unsubscribeAccount();
+            };
         },
         subscribeContent(listener) {
             return subscribe([
@@ -575,6 +608,23 @@ function createDiscordAdapter(api) {
             const stores = [permissions, channels, guildChannels];
             if (pickerOpen) stores.push(guildRoles, guildRoleMemberCounts);
             return subscribe(stores, listener);
+        },
+        openChannelOnServer(guildId, channelId) {
+            if (!guildId || guildId !== getGuildId()) return false;
+            try {
+                const channel = channels?.getChannel?.(channelId);
+                if (!isVisibleVoice(channel, guildId)) return false;
+                if (!isFunction(transitionToChannelPath)) {
+                    const navigation = webpack.getByKeys?.("transitionTo", "replaceWith", "getHistory", {searchExports: true});
+                    transitionToChannelPath = isFunction(navigation?.transitionTo)
+                        ? navigation.transitionTo.bind(navigation)
+                        : webpack.getByStrings?.("transitionTo -", {searchExports: true});
+                }
+                if (!isFunction(transitionToChannelPath)) return false;
+                return transitionToChannelPath(`/channels/${encodeURIComponent(guildId)}/${encodeURIComponent(channelId)}`) !== false;
+            } catch {
+                return false;
+            }
         },
         join(guildId, channelId, roleId, excludedIds, excludedCategoryIds, filters = {}) {
             if (!guildId || guildId !== getGuildId()) return false;
@@ -742,6 +792,18 @@ body:has(:is([aria-modal="true"], .bd-modal-wrapper):not(#bomzhikhi-root *, [hid
     justify-content: flex-start;
     border-color: transparent;
     overflow-wrap: anywhere;
+}
+#bomzhikhi-root .bomzhikhi-guild-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 4px;
+}
+#bomzhikhi-root .bomzhikhi-guild-group-title {
+    padding: 4px 8px 1px;
+    color: var(--bomzhikhi-muted);
+    font-size: 12px;
+    font-weight: 650;
 }
 #bomzhikhi-root .bomzhikhi-guild-option[aria-pressed="true"] {
     background: var(--bomzhikhi-selected);
@@ -1032,6 +1094,12 @@ body:has(:is([aria-modal="true"], .bd-modal-wrapper):not(#bomzhikhi-root *, [hid
 }
 #bomzhikhi-root .bomzhikhi-channel-title svg { color: var(--bomzhikhi-muted); }
 #bomzhikhi-root .bomzhikhi-channel-access { display: flex; align-items: center; gap: 7px; flex: none; }
+#bomzhikhi-root .bomzhikhi-channel-access .bomzhikhi-open-channel {
+    width: 32px;
+    min-height: 32px;
+    padding: 0;
+    color: var(--bomzhikhi-muted);
+}
 #bomzhikhi-root .bomzhikhi-channel-category { padding-inline-start: 22px; }
 #bomzhikhi-root :is(.bomzhikhi-channel-category, .bomzhikhi-channel-occupancy) {
     margin: 1px 0 0;
@@ -1263,7 +1331,8 @@ function createPanel(api, adapter) {
         lock: "M5 9h10v8H5zm2 0V6a3 3 0 0 1 6 0v3",
         track: "M2 10c2-3.3 4.7-5 8-5s6 1.7 8 5c-2 3.3-4.7 5-8 5s-6-1.7-8-5Zm10.5 0a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0Z",
         exclude: "M5 10h10m3 0a8 8 0 1 1-16 0 8 8 0 0 1 16 0Z",
-        star: "m10 1.8 2.5 5.1 5.6.8-4.05 3.95.95 5.55-5-2.65-5 2.65.95-5.55L1.9 7.7l5.6-.8Z"
+        star: "m10 1.8 2.5 5.1 5.6.8-4.05 3.95.95 5.55-5-2.65-5 2.65.95-5.55L1.9 7.7l5.6-.8Z",
+        openChannel: "M9 4H4v12h12v-5m-7 0 7-7m-5 0h5v5"
     };
     const icon = name => h("svg", {viewBox: "0 0 20 20", "aria-hidden": true, fill: "none",
         stroke: "currentColor", strokeWidth: 1.5, strokeLinecap: "round", strokeLinejoin: "round"},
@@ -1307,7 +1376,7 @@ function createPanel(api, adapter) {
     }
 
     return function Panel({
-        guildId, guildChoices = [], focusGuildButton, onBrowseGuild,
+        guildId, guildChoices = [], favoriteGuildIds = [], focusGuildButton, onBrowseGuild, onToggleFavoriteGuild,
         preferences, expandRoleMembersByDefault = false, compactRows = false, autoRefreshChannels = true,
         onAutoRefreshChannels, channelRefreshSeconds = 0, onChannelRefreshSeconds, onOpenSettings,
         activeView = "channels", trackedUsers = {}, onViewChange, onTrack, onUntrack,
@@ -1336,6 +1405,7 @@ function createPanel(api, adapter) {
         const guildButtonRef = useRef(null);
         const guildSearchRef = useRef(null);
         const guildPickerRef = useRef(null);
+        const focusedGuildFavorite = useRef(null);
         const roleButtonRef = useRef(null);
         const resultsRef = useRef(null);
         const exclusionsRef = useRef(null);
@@ -1347,8 +1417,11 @@ function createPanel(api, adapter) {
         const matchingGuilds = useMemo(() => {
             if (!guildPickerOpen) return [];
             const query = normalizeRoleName(guildQuery);
-            return guildChoices.filter(guild => normalizeRoleName(guild.name).includes(query)).sort(compareByName);
+            return guildChoices.filter(guild => normalizeRoleName(guild.name).includes(query));
         }, [guildChoices, guildPickerOpen, guildQuery]);
+        const favoriteGuildIdSet = new Set(favoriteGuildIds);
+        const favoriteGuilds = matchingGuilds.filter(guild => favoriteGuildIdSet.has(guild.id));
+        const otherGuilds = matchingGuilds.filter(guild => !favoriteGuildIdSet.has(guild.id));
         const channelSort = normalizeChannelSort(preferences.channelSort);
         const cameraOnly = preferences.cameraOnly === true;
         const streamOnly = preferences.streamOnly === true;
@@ -1635,6 +1708,15 @@ function createPanel(api, adapter) {
             if (focusGuildButton) guildButtonRef.current?.focus({preventScroll: true});
         }, [focusGuildButton]);
 
+        useLayoutEffect(() => {
+            const id = focusedGuildFavorite.current;
+            if (!id) return;
+            focusedGuildFavorite.current = null;
+            const buttons = guildPickerRef.current?.querySelectorAll("[data-guild-favorite-id]");
+            if (!buttons) return;
+            Array.from(buttons).find(button => button.dataset.guildFavoriteId === id)?.focus();
+        }, [favoriteGuildIds]);
+
         useEffect(() => () => {
             pendingJoin.current = null;
         }, [guildId]);
@@ -1725,9 +1807,10 @@ function createPanel(api, adapter) {
         const handleGuildPickerKeys = event => {
             if (event.nativeEvent.isComposing || event.defaultPrevented) return;
             const inSearch = event.target === guildSearchRef.current;
-            if (inSearch && event.key === "Enter" && matchingGuilds.length) {
+            const firstGuild = favoriteGuilds[0] ?? otherGuilds[0];
+            if (inSearch && event.key === "Enter" && firstGuild) {
                 event.preventDefault();
-                selectGuild(matchingGuilds[0].id);
+                selectGuild(firstGuild.id);
                 return;
             }
             if (!["ArrowDown", "ArrowUp"].includes(event.key)) return;
@@ -1739,6 +1822,25 @@ function createPanel(api, adapter) {
             if (event.key === "ArrowDown") options[Math.min(index + 1, options.length - 1)].focus();
             else if (inSearch) options.at(-1).focus();
             else (options[index - 1] ?? guildSearchRef.current).focus();
+        };
+
+        const renderGuildRow = guild => {
+            const saved = favoriteGuildIdSet.has(guild.id);
+            return h("li", {key: guild.id, className: "bomzhikhi-guild-row"},
+                h("button", {
+                    type: "button", className: "bomzhikhi-button bomzhikhi-guild-option",
+                    "aria-pressed": guild.id === guildId, onClick: () => selectGuild(guild.id)
+                }, h(GuildAvatar, {guild, lazy: true}), guild.name),
+                h("button", {
+                    type: "button", className: "bomzhikhi-button bomzhikhi-favorite-button",
+                    "aria-label": `Избранный сервер: ${guild.name}`, "aria-pressed": saved,
+                    title: saved ? "Убрать сервер из избранного" : "Добавить сервер в избранное",
+                    disabled: !onToggleFavoriteGuild, "data-guild-favorite-id": guild.id,
+                    onClick: () => {
+                        focusedGuildFavorite.current = guild.id;
+                        onToggleFavoriteGuild(guild.id);
+                    }
+                }, icon("star")));
         };
 
         const handleEscape = (event) => {
@@ -1816,6 +1918,7 @@ function createPanel(api, adapter) {
             const cameraCounterLabel = `Включённые камеры: ${channel.cameraCount}`;
             const streamCounterLabel = `Активные стримы: ${channel.streamCount}`;
             const joinLabel = `Подключиться к каналу «${channel.name}»`;
+            const openLabel = `Открыть на сервере: «${channel.name}»`;
 
             return h(channel.connected ? "div" : "li", {
                 key: channel.id, className: "bomzhikhi-channel", "data-channel-id": channel.id,
@@ -1841,6 +1944,16 @@ function createPanel(api, adapter) {
                             className: "bomzhikhi-muted bomzhikhi-channel-occupancy",
                             title: `Заполненность канала: ${occupancyLabel}`
                         }, occupancy),
+                        h("button", {
+                            type: "button", className: "bomzhikhi-button bomzhikhi-open-channel",
+                            "aria-label": openLabel, title: openLabel,
+                            onClick: event => {
+                                event.stopPropagation();
+                                if (adapter.openChannelOnServer(guildId, channel.id)) onClose({restoreFocus: false});
+                                else setJoinStatus({guildId, channelId: channel.id,
+                                    text: "Не удалось открыть канал на сервере.", pending: false});
+                            }
+                        }, icon("openChannel")),
                         channel.connected || !channel.joinable
                         ? h("span", {
                             className: "bomzhikhi-tag bomzhikhi-muted",
@@ -1936,11 +2049,12 @@ function createPanel(api, adapter) {
                 placeholder: "Название сервера", value: guildQuery, onChange: event => setGuildQuery(event.target.value)
             }),
             matchingGuilds.length > 0
-                ? h("ul", {className: "bomzhikhi-guild-options"}, matchingGuilds.map(guild =>
-                    h("li", {key: guild.id}, h("button", {
-                        type: "button", className: "bomzhikhi-button bomzhikhi-guild-option",
-                        "aria-pressed": guild.id === guildId, onClick: () => selectGuild(guild.id)
-                    }, h(GuildAvatar, {guild, lazy: true}), guild.name))))
+                ? h("ul", {className: "bomzhikhi-guild-options"},
+                    favoriteGuilds.length > 0 && h("li", {className: "bomzhikhi-guild-group-title"}, "Избранные серверы"),
+                    favoriteGuilds.map(renderGuildRow),
+                    favoriteGuilds.length > 0 && otherGuilds.length > 0 &&
+                        h("li", {className: "bomzhikhi-guild-group-title"}, "Другие серверы"),
+                    otherGuilds.map(renderGuildRow))
                 : h("p", {className: "bomzhikhi-muted", role: "status"}, "Серверы не найдены.")),
         h("nav", {className: "bomzhikhi-view-switches", "aria-label": "Разделы"},
             h("button", {type: "button", className: "bomzhikhi-button", "aria-pressed": !watching,
@@ -2549,6 +2663,12 @@ module.exports = class Bomzhikhi {
         return isChannelRefreshInterval(seconds) ? seconds : 0;
     }
 
+    getFavoriteGuildIds(userId) {
+        if (!userId) return [];
+        const saved = this.api.Data.load(`favoriteGuildIds-${userId}`);
+        return Array.isArray(saved) ? [...new Set(saved.filter(isPreferenceId))] : [];
+    }
+
     renderPanel() {
         const guildId = this.guildId;
         if (!guildId) return;
@@ -2558,10 +2678,21 @@ module.exports = class Bomzhikhi {
             this.panelMount = this.api.ReactDOM.createRoot(this.panelHost);
             this.launcher.setAttribute("aria-expanded", "true");
         }
+        const userId = this.adapter?.getCurrentUserId?.();
+        const favoriteGuildIds = this.getFavoriteGuildIds(userId);
         this.panelMount.render(this.api.React.createElement(this.Panel, {
             key: guildId,
             guildId,
             guildChoices: this.adapter?.getGuildChoices(),
+            favoriteGuildIds,
+            onToggleFavoriteGuild: userId ? id => {
+                if (this.adapter.getCurrentUserId() !== userId ||
+                    !this.adapter.getGuildChoices().some(guild => guild.id === id)) return;
+                const current = this.getFavoriteGuildIds(userId);
+                const saved = current.includes(id) ? current.filter(guildId => guildId !== id) : [...current, id];
+                this.api.Data.save(`favoriteGuildIds-${userId}`, saved);
+                this.renderPanel();
+            } : undefined,
             focusGuildButton: this.focusGuildButton,
             onBrowseGuild: id => {
                 if (!this.adapter.browseGuild(id)) return false;
@@ -2630,8 +2761,8 @@ module.exports = class Bomzhikhi {
                 const {[id]: removed, ...excludedCategories} = prefs.excludedCategories;
                 return {...prefs, excludedCategories};
             }),
-            onClose: () => {
-                if (this.guildId === guildId) this.closePanel(true);
+            onClose: options => {
+                if (this.guildId === guildId) this.closePanel(options?.restoreFocus !== false);
             }
         }));
     }
