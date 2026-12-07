@@ -248,6 +248,32 @@ test("skips older, equal, prerelease and overridden assets before downloading", 
     }
 });
 
+test("BetterDiscord rejects PTB release tags and assets returned as latest", async t => {
+    const ptbTag = "ptb-v12.5.0";
+    const ptbAsset = "Bomzhikhi-PTB-Plugin-12.5.0.zip";
+    for (const [name, updateRelease] of [
+        ["PTB prerelease", release => {
+            release.tag_name = ptbTag;
+            release.prerelease = true;
+        }],
+        ["PTB tag mistakenly marked stable", release => { release.tag_name = ptbTag; }],
+        ["PTB asset under a stable BetterDiscord tag", release => {
+            release.assets[0].name = ptbAsset;
+            release.assets[0].browser_download_url =
+                `https://github.com/Le-Who/Bomzhikhi/releases/download/${release.tag_name}/${ptbAsset}`;
+        }]
+    ]) {
+        await t.test(name, async subtest => {
+            const env = setup(subtest, {automaticUpdates: false, updateRelease});
+            await manualCheck(env.plugin);
+            assert.deepEqual(env.requests, [releaseApi]);
+            assert.deepEqual(env.reloads, []);
+            assert.equal(fs.readFileSync(env.installedPath, "utf8"), env.original);
+            assert.equal(fs.existsSync(env.installedPath + ".previous"), false);
+        });
+    }
+});
+
 test("rejects asset contents with a bad digest, wrong metadata or invalid syntax", async t => {
     for (const options of [
         {updateAsset: asset => { asset.digest = "sha256:" + "0".repeat(64); }},

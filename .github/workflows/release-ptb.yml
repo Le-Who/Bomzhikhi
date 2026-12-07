@@ -1,0 +1,53 @@
+name: Release PTB extension
+
+on:
+  push:
+    tags:
+      - 'ptb-v[0-9]*.[0-9]*.[0-9]*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing PTB prerelease tag (ptb-vX.Y.Z)
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: bash
+    env:
+      RELEASE_TAG: ${{ github.event_name != 'workflow_dispatch' && github.ref_name || inputs.tag }}
+    steps:
+      - name: Validate tag
+        run: |
+          if [[ ! "$RELEASE_TAG" =~ ^ptb-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "Expected a PTB tag in the form ptb-vX.Y.Z."
+            exit 1
+          fi
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', env.RELEASE_TAG) || github.sha }}
+          persist-credentials: false
+      - name: Verify Windows plugin update and recovery
+        shell: powershell
+        run: .\tests\ptb-update.qa.ps1
+      - name: Test and package the PTB extension
+        run: |
+          if [[ "$RELEASE_TAG" != "ptb-v$(tr -d '\r\n' < moonlight/version.txt)" ]]; then
+            echo "The tag must match moonlight/version.txt."
+            exit 1
+          fi
+          node --test
+          python moonlight/package-plugin.py
+      - name: Publish the PTB prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          archive="dist/Bomzhikhi-PTB-Plugin-${RELEASE_TAG#ptb-v}.zip"
+          gh release create "$RELEASE_TAG" "$archive" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --generate-notes --prerelease --latest=false

@@ -2,14 +2,10 @@
  * @name Бомжихи
  * @author Codex
  * @description Поиск голосовых каналов по ролям, камерам и стримам. Быстрое подключение и список отслеживаемых участников.
- * @version 1.10.0
+ * @version 1.11.0
  * @source https://github.com/Le-Who/Bomzhikhi
  */
 
-const UPDATE_REPO = "https://github.com/Le-Who/Bomzhikhi";
-const RELEASE_API = "https://api.github.com/repos/Le-Who/Bomzhikhi/releases/latest";
-const RELEASE_ASSET = "Bomzhikhi.plugin.js";
-const PLUGIN_NAME = "Бомжихи";
 const MEMBER_PROFILES = [
     {
         label: "Discord Sensor",
@@ -37,6 +33,12 @@ function isChannelRefreshInterval(value) {
 }
 const normalizeChannelSort = value =>
     typeof value === "string" && Object.hasOwn(CHANNEL_SORTS, value) ? value : "availability";
+// The embedded build omits @addon-only blocks used by BetterDiscord and Moonlight.
+// @addon-only
+const UPDATE_REPO = "https://github.com/Le-Who/Bomzhikhi";
+const RELEASE_API = "https://api.github.com/repos/Le-Who/Bomzhikhi/releases/latest";
+const RELEASE_ASSET = "Bomzhikhi.plugin.js";
+const PLUGIN_NAME = "Бомжихи";
 const UPDATE_INTERVAL = 4 * 60 * 60 * 1000;
 const MAX_ASSET_SIZE = 1024 * 1024;
 const STABLE_VERSION = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
@@ -218,6 +220,7 @@ function createReleaseUpdater(api, meta, isAutomaticEnabled) {
     };
 }
 
+// @end-addon-only
 const normalizeRoleName = name => name
     .replace(/[\p{Default_Ignorable_Code_Point}\p{Cf}\u115f\u1160\u2800\u3164\uffa0]/gu, "")
     .replace(/\p{White_Space}+/gu, " ")
@@ -225,6 +228,7 @@ const normalizeRoleName = name => name
     .trim()
     .toLocaleLowerCase("ru");
 
+// @addon-only
 function createDiscordAdapter(api) {
     const webpack = api.Webpack;
     let selectedGuild;
@@ -250,6 +254,7 @@ function createDiscordAdapter(api) {
     let browsedGuildId = null;
     let lastNativeGuildId = null;
     const pendingRoleCounts = new Set();
+    let rosterUserNames = new Map();
 
     function refresh() {
         selectedGuild ??= webpack.getStore("SelectedGuildStore");
@@ -302,6 +307,10 @@ function createDiscordAdapter(api) {
     }
 
     const getCurrentUserId = () => users?.getCurrentUser?.()?.id ?? null;
+    function getRosterUserName(id) {
+        const user = users?.getUser?.(id);
+        return user?.globalName || user?.username || id;
+    }
 
     function getGuildId() {
         const nativeGuildId = getNativeGuildId();
@@ -396,23 +405,96 @@ function createDiscordAdapter(api) {
 
     function keepVisibleChannels(guildId, results) {
         if (guildId !== getGuildId()) return [];
-        return results.filter(({id}) => isVisibleVoice(channels?.getChannel?.(id), guildId));
+        const visible = [];
+        for (const result of results) {
+            const channel = channels?.getChannel?.(result.id);
+            if (!isVisibleVoice(channel, guildId)) continue;
+            const category = getVisibleCategory(guildId, channel.parent_id);
+            const categoryId = category?.id ?? null;
+            const categoryName = category?.name ?? null;
+            visible.push(result.categoryId === categoryId && result.category === categoryName ? result
+                : {...result, categoryId, category: categoryName});
+        }
+        return visible.length === results.length && visible.every((result, index) => result === results[index])
+            ? results : visible;
     }
 
-    function getTrackedUsers(trackedUsers) {
-        return Object.entries(trackedUsers).map(([id, savedName]) => {
+    function getTrackingGuild(guildId) {
+        const membership = guilds?.getGuilds?.();
+        const guild = membership ? membership[guildId] : guilds?.getGuild?.(guildId);
+        return guild && !guild.unavailable ? guild : null;
+    }
+
+    function getTrackedChannel(state, guildId) {
+        if (!state?.channelId || state.discoverable === false) return null;
+        const channel = channels?.getChannel?.(state.channelId);
+        if (!channel?.guild_id || (guildId && channel.guild_id !== guildId) ||
+            (channel.type !== GUILD_VOICE && channel.type !== GUILD_STAGE_VOICE) ||
+            !getTrackingGuild(channel.guild_id) || !can(VIEW_CHANNEL, channel)) return null;
+        return channel;
+    }
+
+    function getDiscoverableVoiceState(id) {
+        if (isFunction(voiceStates?.getDiscoverableVoiceStateForUser)) {
+            return voiceStates.getDiscoverableVoiceStateForUser(id);
+        }
+        return voiceStates?.getVoiceStateForUser?.(id);
+    }
+
+    function getTrackingSnapshot(trackedUsers) {
+        const membership = guilds?.getGuilds?.();
+        const availableGuilds = Object.values(membership ?? {}).filter(guild =>
+            typeof guild?.id === "string" && typeof guild.name === "string" && !guild.unavailable);
+        const guildIndex = voiceStates?.getAllVoiceStates?.();
+        const hasGuildDiscoverability = isFunction(voiceStates?.getDiscoverableVoiceState);
+        const indexedGuilds = new Map();
+        const recordsByGuild = new Map();
+        for (const guild of availableGuilds) {
+            const records = guildIndex ? guildIndex[guild.id] : voiceStates?.getVoiceStates?.(guild.id);
+            for (const id in records) {
+                if (!Object.hasOwn(records, id) || !records[id]?.channelId) continue;
+                indexedGuilds.set(guild.id, guild.name);
+                recordsByGuild.set(guild.id, records);
+                break;
+            }
+        }
+
+        const entries = Object.entries(trackedUsers).map(([id, savedName]) => {
             const user = users?.getUser?.(id);
             const name = user?.globalName || user?.username || savedName;
-            const state = isFunction(voiceStates?.getDiscoverableVoiceStateForUser)
-                ? voiceStates.getDiscoverableVoiceStateForUser(id)
-                : voiceStates?.getVoiceStateForUser?.(id);
-            const channel = state?.channelId && state.discoverable !== false ? channels?.getChannel?.(state.channelId) : null;
-            if (!channel?.guild_id || (channel.type !== GUILD_VOICE && channel.type !== GUILD_STAGE_VOICE) ||
-                !can(VIEW_CHANNEL, channel)) return {id, name};
-            const guild = guilds?.getGuild?.(channel.guild_id);
-            return guild ? {id, name, guildId: channel.guild_id, channelId: channel.id,
-                guildName: guild.name, channelName: channel.name} : {id, name};
+            let state = getDiscoverableVoiceState(id);
+            let channel = getTrackedChannel(state);
+            if (!channel) {
+                for (const [guildId, records] of recordsByGuild) {
+                    const indexed = records[id];
+                    if (!indexed?.channelId) continue;
+                    state = hasGuildDiscoverability ? voiceStates.getDiscoverableVoiceState(guildId, id) : indexed;
+                    if (!hasGuildDiscoverability && state.discoverable !== true) continue;
+                    channel = getTrackedChannel(state, guildId);
+                    if (channel) break;
+                }
+            }
+            if (!channel) return {id, name};
+            const guildName = getTrackingGuild(channel.guild_id).name;
+            indexedGuilds.set(channel.guild_id, guildName);
+            const channelId = state.channelId;
+            const connected = selectedChannel?.getVoiceChannelId?.() === channelId;
+            const joinable = !connected && canJoinTrackedChannel(channel, channelId);
+            return {id, name, guildId: channel.guild_id, guildName, channelId, channelName: channel.name, connected, joinable};
         });
+        return {entries, guildCount: membership ? availableGuilds.length : null,
+            indexedGuilds: [...indexedGuilds.values()].sort((a, b) => a.localeCompare(b, "ru")), checkedAt: new Date()};
+    }
+
+    function getCurrentTrackedChannel(userId, guildId, channelId) {
+        if (isFunction(voiceStates?.getDiscoverableVoiceState)) {
+            const state = voiceStates.getDiscoverableVoiceState(guildId, userId);
+            return state?.channelId === channelId ? getTrackedChannel(state, guildId) : null;
+        }
+        const records = voiceStates?.getAllVoiceStates?.()?.[guildId] ?? voiceStates?.getVoiceStates?.(guildId);
+        const indexed = records?.[userId];
+        const state = indexed?.discoverable === true ? indexed : getDiscoverableVoiceState(userId);
+        return state?.channelId === channelId ? getTrackedChannel(state, guildId) : null;
     }
 
     function getVoiceCandidates(guildId, guildChannelList = guildChannels?.getChannels?.(guildId)) {
@@ -515,7 +597,35 @@ function createDiscordAdapter(api) {
             (userLimit <= 0 || occupantCount < userLimit || can(MOVE_MEMBERS, channel));
     }
 
+    function canJoinTrackedChannel(channel, channelId) {
+        const userLimit = getUserLimit(channel);
+        if (userLimit > 0 && !isFunction(voiceStates?.getVoiceStatesForChannel)) return false;
+        return canJoin(channel, userLimit > 0 ? getVoiceOccupants(channelId).size : 0, userLimit);
+    }
+
+    function connectToVoice(channel) {
+        const request = voiceConnect.handleVoiceConnect({channel, connected: false});
+        // The native confirmation promise can remain pending when its dialog is dismissed.
+        Promise.resolve(request).catch((error) => {
+            console.warn("[Bomzhikhi]", error);
+            api.UI?.showToast?.("Не удалось подключиться к голосовому каналу.", {type: "error"});
+        });
+        return request !== false;
+    }
+
+    function navigateToChannel(guildId, channelId) {
+        if (!isFunction(transitionToChannelPath)) {
+            const navigation = webpack.getByKeys?.("transitionTo", "replaceWith", "getHistory", {searchExports: true});
+            transitionToChannelPath = isFunction(navigation?.transitionTo)
+                ? navigation.transitionTo.bind(navigation)
+                : webpack.getByStrings?.("transitionTo -", {searchExports: true});
+        }
+        if (!isFunction(transitionToChannelPath)) return false;
+        return transitionToChannelPath(`/channels/${encodeURIComponent(guildId)}/${encodeURIComponent(channelId)}`) !== false;
+    }
+
     function getChannels(guildId, roleId, excludedIds, excludedCategoryIds, filters = {}) {
+        rosterUserNames = new Map();
         const mediaFiltered = filters.cameraOnly || filters.streamOnly;
         const matchingRequired = roleId || mediaFiltered || (filters.browseOccupied && !filters.joinableOnly);
         if ((!matchingRequired && !filters.joinableOnly) || !guildId || guildId !== getGuildId()) return [];
@@ -542,8 +652,12 @@ function createDiscordAdapter(api) {
             const {roster, visibleMatchCount, ...matches} = getMatchingOccupants(guildId, roleId, occupants, selfId, excludedIds, filters);
             if (connected ? mediaFiltered && !matches.matchCount : matchingRequired && !visibleMatchCount) continue;
             const members = roster.sort((a, b) => Number(b.hasRole) - Number(a.hasRole)).map(({id, member, ...status}) => {
-                const user = users?.getUser?.(id);
-                return {id, name: status.self ? "Вы" : member?.nick || user?.globalName || user?.username || id, ...status};
+                let name = status.self ? "Вы" : member?.nick;
+                if (!name) {
+                    name = getRosterUserName(id);
+                    rosterUserNames.set(id, name);
+                }
+                return {id, name, ...status};
             });
             const category = getVisibleCategory(guildId, channel.parent_id);
             results.push({
@@ -596,12 +710,22 @@ function createDiscordAdapter(api) {
         sortRolesByMembership,
         requestRoleMemberCounts,
         getCategories,
-        getTrackedUsers,
+        getTrackingSnapshot,
+        subscribeTracked(listener) {
+            return subscribe([voiceStates, selectedGuild, selectedChannel, permissions, channels, guilds, users], listener);
+        },
         getChannels,
         keepVisibleChannels,
         subscribeGuild(listener) {
+            const getGuildSelection = () => JSON.stringify([getNativeGuildId(), getGuildId(), getGuildChoices()]);
+            let selection = getGuildSelection();
+            const unsubscribeGuilds = subscribe([selectedGuild, guilds, sortedGuilds], () => {
+                const next = getGuildSelection();
+                if (next === selection) return;
+                selection = next;
+                listener();
+            });
             let accountId = getCurrentUserId();
-            const unsubscribeGuilds = subscribe([selectedGuild, guilds, sortedGuilds], listener);
             const unsubscribeAccount = subscribe([users], () => {
                 const id = getCurrentUserId();
                 if (id === accountId) return;
@@ -613,20 +737,41 @@ function createDiscordAdapter(api) {
                 unsubscribeAccount();
             };
         },
-        subscribeContent(listener) {
-            return subscribe([
-                voiceStates, selectedChannel, permissions, channels, guilds, guildChannels, guildRoles, guildRoleMemberCounts,
-                guildMembers, users
-            ], listener);
+        subscribeChannelRosters(listener) {
+            const unsubscribeRosters = subscribe([voiceStates, selectedChannel, guildMembers], listener);
+            let accountId = getCurrentUserId();
+            const unsubscribeNames = subscribe([users], () => {
+                const nextAccountId = getCurrentUserId();
+                let changed = nextAccountId !== accountId;
+                accountId = nextAccountId;
+                for (const [id, name] of rosterUserNames) {
+                    const next = getRosterUserName(id);
+                    if (next === name) continue;
+                    rosterUserNames.set(id, next);
+                    changed = true;
+                }
+                if (changed) listener();
+            });
+            return () => {
+                unsubscribeRosters();
+                unsubscribeNames();
+            };
         },
-        subscribeTimedChannels(listener) {
-            return subscribe([voiceStates, selectedChannel, permissions, channels, guildChannels, guildRoles, guildMembers, users],
-                listener);
+        subscribeChannelAccess(listener) {
+            return subscribe([permissions, channels, guildChannels], listener);
         },
-        subscribePausedChannels(listener, pickerOpen) {
-            const stores = [permissions, channels, guildChannels];
-            if (pickerOpen) stores.push(guildRoles, guildRoleMemberCounts);
-            return subscribe(stores, listener);
+        subscribeRoles(listener) {
+            const readRoles = () => JSON.stringify(getRoles(getGuildId()));
+            let previous = readRoles();
+            return subscribe([guildRoles], () => {
+                const next = readRoles();
+                if (next === previous) return;
+                previous = next;
+                listener();
+            });
+        },
+        subscribeRoleCounts(listener) {
+            return subscribe([guildRoleMemberCounts], listener);
         },
         subscribeSidebarChanges(listener) {
             return subscribe([selectedGuild, selectedChannel, channels, permissions], listener);
@@ -666,14 +811,24 @@ function createDiscordAdapter(api) {
             try {
                 const channel = channels?.getChannel?.(channelId);
                 if (!isVisibleVoice(channel, guildId)) return false;
-                if (!isFunction(transitionToChannelPath)) {
-                    const navigation = webpack.getByKeys?.("transitionTo", "replaceWith", "getHistory", {searchExports: true});
-                    transitionToChannelPath = isFunction(navigation?.transitionTo)
-                        ? navigation.transitionTo.bind(navigation)
-                        : webpack.getByStrings?.("transitionTo -", {searchExports: true});
-                }
-                if (!isFunction(transitionToChannelPath)) return false;
-                return transitionToChannelPath(`/channels/${encodeURIComponent(guildId)}/${encodeURIComponent(channelId)}`) !== false;
+                return navigateToChannel(guildId, channelId);
+            } catch {
+                return false;
+            }
+        },
+        openTrackedChannel(userId, guildId, channelId) {
+            try {
+                return Boolean(getCurrentTrackedChannel(userId, guildId, channelId)) && navigateToChannel(guildId, channelId);
+            } catch {
+                return false;
+            }
+        },
+        joinTrackedChannel(userId, guildId, channelId) {
+            try {
+                const channel = getCurrentTrackedChannel(userId, guildId, channelId);
+                if (!channel || selectedChannel?.getVoiceChannelId?.() === channelId ||
+                    !canJoinTrackedChannel(channel, channelId)) return false;
+                return connectToVoice(channel);
             } catch {
                 return false;
             }
@@ -719,13 +874,7 @@ function createDiscordAdapter(api) {
                         return false;
                     }
                 }
-                const request = voiceConnect.handleVoiceConnect({channel, connected: false});
-                // The native confirmation promise can remain pending when its dialog is dismissed.
-                Promise.resolve(request).catch((error) => {
-                    console.warn("[Bomzhikhi]", error);
-                    api.UI?.showToast?.("Не удалось подключиться к голосовому каналу.", {type: "error"});
-                });
-                return request !== false;
+                return connectToVoice(channel);
             } catch {
                 return false;
             }
@@ -733,6 +882,7 @@ function createDiscordAdapter(api) {
     };
 }
 
+// @end-addon-only
 const panelCss = `
 #bomzhikhi-root {
     --bomzhikhi-panel: #1a1b23;
@@ -942,9 +1092,14 @@ body:has(:is([aria-modal="true"], .bd-modal-wrapper):not(#bomzhikhi-root *, [hid
 }
 #bomzhikhi-root .bomzhikhi-panel [hidden] { display: none; }
 #bomzhikhi-root .bomzhikhi-watchlist { padding-block: 8px 12px; }
-#bomzhikhi-root .bomzhikhi-watchlist .bomzhikhi-member { min-height: 45px; }
+#bomzhikhi-root .bomzhikhi-watchlist .bomzhikhi-member { min-height: 45px; flex-wrap: wrap; }
 #bomzhikhi-root .bomzhikhi-watch-identity { min-width: 0; overflow-wrap: anywhere; }
+#bomzhikhi-root .bomzhikhi-watch-identity .bomzhikhi-member-identity { flex-wrap: nowrap; }
 #bomzhikhi-root .bomzhikhi-watch-location { display: block; }
+#bomzhikhi-root .bomzhikhi-watch-coverage { margin-block-end: 8px; }
+#bomzhikhi-root .bomzhikhi-watch-coverage > summary { cursor: pointer; }
+#bomzhikhi-root .bomzhikhi-watch-coverage p { margin-block: 6px; overflow-wrap: anywhere; }
+#bomzhikhi-root .bomzhikhi-watch-actions { display: flex; flex-wrap: wrap; gap: 4px; }
 #bomzhikhi-root .bomzhikhi-member-actions { display: flex; flex: none; gap: 3px; }
 #bomzhikhi-root .bomzhikhi-member-actions .bomzhikhi-button { padding-inline: 5px; }
 #bomzhikhi-root .bomzhikhi-filter-switches {
@@ -1414,8 +1569,7 @@ body:has(:is([aria-modal="true"], .bd-modal-wrapper):not(#bomzhikhi-root *, [hid
 }
 `;
 
-function createPanel(api, adapter) {
-    const React = BdApi.React;
+function createPanel(api, adapter, React = api.React) {
     const { createElement: h, useEffect, useLayoutEffect, useMemo, useRef, useState } = React;
     const icons = {
         role: "M10 17v-2a4 4 0 0 0-8 0v2m7-9a3 3 0 1 1-6 0 3 3 0 0 1 6 0Zm4-3a3 3 0 0 1 0 6m1 2a4 4 0 0 1 4 4",
@@ -1484,9 +1638,15 @@ function createPanel(api, adapter) {
     }) {
         const [revision, setRevision] = useState(0);
         const [channelRevision, setChannelRevision] = useState(0);
+        const [channelUpdate, setChannelUpdate] = useState(null);
+        const [accessRevision, setAccessRevision] = useState(0);
+        const [roleRevision, setRoleRevision] = useState(0);
+        const [roleCountRevision, setRoleCountRevision] = useState(0);
+        const [channelViewOpened, setChannelViewOpened] = useState(() => activeView !== "tracked");
         const [manualRefresh, setManualRefresh] = useState(0);
         const [refreshIntervalDraft, setRefreshIntervalDraft] = useState(null);
         const channelRefreshPending = useRef(false);
+        const rolesChangedWhileHidden = useRef(false);
         const [categoriesOpen, setCategoriesOpen] = useState(false);
         const [roleQuery, setRoleQuery] = useState(null);
         const [guildQuery, setGuildQuery] = useState(null);
@@ -1494,6 +1654,9 @@ function createPanel(api, adapter) {
         const panelRef = useRef(null);
         const contentRef = useRef(null);
         const watchedTabRef = useRef(null);
+        const [watchRevision, setWatchRevision] = useState(0);
+        const [watchUpdate, setWatchUpdate] = useState(null);
+        const [watchStatus, setWatchStatus] = useState("");
         const scrollAnchor = useRef(null);
         const [memberDisclosures, setMemberDisclosures] = useState(() => new Map());
         const titleRef = useRef(null);
@@ -1527,10 +1690,51 @@ function createPanel(api, adapter) {
         const joinableOnly = preferences.joinableOnly === true;
         const watching = activeView === "tracked";
         const timedRefresh = autoRefreshChannels && channelRefreshSeconds > 0;
+        const liveRefresh = autoRefreshChannels && !timedRefresh;
         const customRefreshInterval = refreshIntervalDraft !== null || !CHANNEL_REFRESH_PRESETS.has(channelRefreshSeconds);
-        const watchResults = useMemo(() => watching
-            ? adapter.getTrackedUsers(trackedUsers).sort(compareByName) : [],
-        [watching, trackedUsers, revision, manualRefresh]);
+        const hasTrackedUsers = Object.keys(trackedUsers).length > 0;
+        const watchSeed = useMemo(() => {
+            if (!watching || !hasTrackedUsers) return null;
+            const snapshot = adapter.getTrackingSnapshot(trackedUsers);
+            return {...snapshot, trackedUsers};
+        }, [watching, hasTrackedUsers, trackedUsers, watchRevision]);
+        const watchSnapshot = watchUpdate?.seed === watchSeed ? watchUpdate.snapshot : watchSeed;
+        const watchEntries = useMemo(() => watchSnapshot ? [...watchSnapshot.entries].sort(compareByName) : [],
+            [watchSnapshot]);
+
+        useEffect(() => {
+            if (!watchSeed) return;
+            let frame = null;
+            const trackingKey = ({entries, guildCount, indexedGuilds}) => JSON.stringify([entries, guildCount, indexedGuilds]);
+            let previous = trackingKey(watchSeed);
+            const schedule = () => {
+                if (frame !== null) return;
+                frame = window.requestAnimationFrame(() => {
+                    frame = null;
+                    const snapshot = adapter.getTrackingSnapshot(watchSeed.trackedUsers);
+                    const next = trackingKey(snapshot);
+                    if (next === previous) return;
+                    previous = next;
+                    setWatchUpdate({seed: watchSeed, snapshot});
+                });
+            };
+            const unsubscribe = adapter.subscribeTracked(schedule);
+            return () => {
+                unsubscribe();
+                if (frame !== null) window.cancelAnimationFrame(frame);
+            };
+        }, [watchSeed]);
+
+        const refreshWatch = () => {
+            adapter.refresh();
+            setWatchStatus("");
+            setWatchRevision(current => current + 1);
+        };
+        const runTrackedAction = (entry, action, failureMessage) => {
+            const succeeded = action(entry.id, entry.guildId, entry.channelId);
+            setWatchStatus(succeeded ? "" : failureMessage);
+            if (!succeeded) setWatchRevision(current => current + 1);
+        };
         const browseOccupied = Boolean(roleId && preferences.roleFilterEnabled === false);
         const filters = useMemo(() => ({cameraOnly, streamOnly, joinableOnly, browseOccupied}),
             [cameraOnly, streamOnly, joinableOnly, browseOccupied]);
@@ -1542,8 +1746,6 @@ function createPanel(api, adapter) {
         const excludedIds = useMemo(() => new Set(JSON.parse(excludedKey)), [excludedKey]);
         const excludedCategoryIds = useMemo(() => new Set(JSON.parse(excludedCategoryKey)), [excludedCategoryKey]);
         const pickerOpen = roleQuery !== null;
-        const observePausedRoles = (!autoRefreshChannels || timedRefresh) && !watching && pickerOpen;
-        const roleRevision = pickerOpen && !watching ? revision : channelRevision;
         const roles = useMemo(() => {
             const names = new Map();
             const items = adapter.getRoles(guildId).map(role => {
@@ -1568,6 +1770,9 @@ function createPanel(api, adapter) {
         const searchRoleId = browseOccupied ? null : selectedRole?.id ?? null;
         const favorite = favoriteIds.has(roleId);
         const hasFilters = Boolean(searchRoleId || browseOccupied || cameraOnly || streamOnly || joinableOnly);
+        const searchActive = hasFilters || adapter.showUnfilteredChannels === true;
+        const orderedRoles = useMemo(() => pickerOpen && !watching
+            ? adapter.sortRolesByMembership(guildId, roles) : [], [guildId, roles, pickerOpen, watching, roleCountRevision]);
         const matchingRoles = useMemo(() => {
             if (roleQuery === null) return [];
             const input = roleQuery.trim();
@@ -1578,20 +1783,24 @@ function createPanel(api, adapter) {
                 if (exactId[1]) return [];
             }
             const query = normalizeRoleName(input);
-            const orderedRoles = adapter.sortRolesByMembership(guildId, roles);
             return orderedRoles.filter(role => role.searchName.includes(query) || role.searchEmoji.includes(query));
-        }, [guildId, roles, roleQuery]);
+        }, [roles, orderedRoles, roleQuery]);
         const groupedFavorites = pickerOpen && !roleQuery.trim();
         const favoriteRoles = groupedFavorites ? matchingRoles.filter(role => favoriteIds.has(role.id)) : [];
         const otherRoles = groupedFavorites ? matchingRoles.filter(role => !favoriteIds.has(role.id)) : matchingRoles;
         const roleOrder = pickerOpen && roleQuery === "" && roleId
             ? `${favoriteRoles.map(role => role.id).join(",")}|${otherRoles.map(role => role.id).join(",")}`
             : null;
-        const channelResults = useMemo(() =>
-            adapter.getChannels(guildId, searchRoleId, excludedIds, excludedCategoryIds, filters),
-        [guildId, searchRoleId, excludedIds, excludedCategoryIds, filters, channelRevision, manualRefresh]);
-        const matchingChannels = useMemo(() => autoRefreshChannels && !timedRefresh ? channelResults :
-            adapter.keepVisibleChannels(guildId, channelResults), [guildId, autoRefreshChannels, timedRefresh, channelResults, revision]);
+        const readChannelResults = searchActive && (!watching || (channelViewOpened && !liveRefresh));
+        const readChannels = useMemo(() => () => readChannelResults
+            ? adapter.getChannels(guildId, searchRoleId, excludedIds, excludedCategoryIds, filters) : [],
+        [guildId, readChannelResults, searchRoleId, excludedIds, excludedCategoryIds, filters, channelRevision, manualRefresh]);
+        const channelResults = useMemo(() => channelUpdate?.read === readChannels ? channelUpdate.results : readChannels(),
+            [readChannels, channelUpdate]);
+        const matchingChannels = useMemo(() => {
+            if (watching) return [];
+            return liveRefresh ? channelResults : adapter.keepVisibleChannels(guildId, channelResults);
+        }, [guildId, liveRefresh, watching, channelResults, accessRevision]);
         const currentChannel = matchingChannels.find(channel => channel.connected);
         const otherChannels = useMemo(() => matchingChannels.filter(channel => !channel.connected).sort(channelSort === "name"
             ? compareByName
@@ -1621,13 +1830,13 @@ function createPanel(api, adapter) {
             }
         ), [matchingChannels, channelSort]);
         const categories = useMemo(() => {
-            if (!categoriesOpen) return [];
+            if (!categoriesOpen || watching) return [];
             const available = adapter.getCategories(guildId);
             const known = new Set(available.map(category => category.id));
             return available.concat(Object.entries(excludedCategories)
                 .filter(([id]) => !known.has(id))
                 .map(([id, name]) => ({ id, name, unavailable: true })));
-        }, [guildId, excludedCategories, channelRevision, manualRefresh, categoriesOpen]);
+        }, [guildId, excludedCategories, accessRevision, manualRefresh, categoriesOpen, watching]);
         const categoryNames = new Map();
         for (const category of categories) {
             const key = normalizeRoleName(category.name);
@@ -1661,47 +1870,127 @@ function createPanel(api, adapter) {
         });
 
         useEffect(() => {
+            if (watching) {
+                const unsubscribeRoles = adapter.subscribeRoles(() => { rolesChangedWhileHidden.current = true; });
+                if (!timedRefresh || !searchActive) return unsubscribeRoles;
+                const markPending = () => { channelRefreshPending.current = true; };
+                const unsubscribeRosters = adapter.subscribeChannelRosters(markPending);
+                const unsubscribeAccess = adapter.subscribeChannelAccess(markPending);
+                return () => {
+                    unsubscribeRoles();
+                    unsubscribeRosters();
+                    unsubscribeAccess();
+                };
+            }
+            setChannelViewOpened(true);
             let frame = null;
             let timer = null;
             let refreshChannels = false;
-            const refresh = (updateChannels = false) => {
-                refreshChannels ||= updateChannels;
+            let refreshAccess = false;
+            let refreshRoles = false;
+            let latestChannelResults = channelResults;
+            let channelProjection = autoRefreshChannels ? JSON.stringify(channelResults) : null;
+            const projectAccess = (visible, categories) => JSON.stringify([
+                !liveRefresh && visible.map(({id, categoryId, category}) => [id, categoryId, category]),
+                categoriesOpen && categories
+            ]);
+            let accessProjection = projectAccess(matchingChannels, categories.filter(category => !category.unavailable));
+            const queueFrame = () => {
                 if (frame !== null) return;
                 frame = window.requestAnimationFrame(() => {
                     frame = null;
-                    if (!watching) captureScroll();
-                    setRevision(current => current + 1);
                     if (refreshChannels) {
                         refreshChannels = false;
                         channelRefreshPending.current = false;
-                        setChannelRevision(current => current + 1);
+                        const results = readChannels();
+                        const next = JSON.stringify(results);
+                        if (next !== channelProjection) {
+                            captureScroll();
+                            channelProjection = next;
+                            latestChannelResults = results;
+                            setChannelUpdate({read: readChannels, results});
+                            if (timedRefresh && !refreshAccess) {
+                                accessProjection = projectAccess(results, categories.filter(category => !category.unavailable));
+                            }
+                        }
+                    }
+                    if (refreshAccess) {
+                        refreshAccess = false;
+                        const visible = liveRefresh ? [] : adapter.keepVisibleChannels(guildId, latestChannelResults);
+                        const available = categoriesOpen ? adapter.getCategories(guildId) : [];
+                        const next = projectAccess(visible, available);
+                        if (next !== accessProjection) {
+                            captureScroll();
+                            accessProjection = next;
+                            setAccessRevision(current => current + 1);
+                        }
+                    }
+                    if (refreshRoles) {
+                        refreshRoles = false;
+                        setRoleRevision(current => current + 1);
                     }
                 });
             };
             const scheduleChannels = () => {
+                if (liveRefresh) {
+                    refreshChannels = true;
+                    queueFrame();
+                    return;
+                }
                 channelRefreshPending.current = true;
                 if (timer !== null || refreshChannels) return;
                 timer = window.setTimeout(() => {
                     timer = null;
-                    if (channelRefreshPending.current) refresh(true);
+                    if (!channelRefreshPending.current) return;
+                    refreshChannels = true;
+                    queueFrame();
                 }, channelRefreshSeconds * 1000);
             };
-            const unsubscribe = watching ? adapter.subscribeContent(() => {
-                if (timedRefresh) channelRefreshPending.current = true;
-                refresh();
-            }) : timedRefresh ? adapter.subscribeTimedChannels(scheduleChannels)
-                : autoRefreshChannels ? adapter.subscribeContent(() => refresh(true)) : null;
-            const unsubscribeVisibility = !watching && (!autoRefreshChannels || timedRefresh)
-                ? adapter.subscribePausedChannels(refresh, observePausedRoles) : null;
-            if (!watching && timedRefresh && channelRefreshPending.current) scheduleChannels();
-            refresh(autoRefreshChannels && !timedRefresh && !watching);
+            const refreshRosters = autoRefreshChannels && searchActive;
+            const unsubscribeRosters = refreshRosters ? adapter.subscribeChannelRosters(scheduleChannels) : null;
+            const unsubscribeAccess = searchActive || categoriesOpen ? adapter.subscribeChannelAccess(() => {
+                if (refreshRosters) scheduleChannels();
+                if (!liveRefresh || categoriesOpen) {
+                    refreshAccess = true;
+                    queueFrame();
+                }
+            }) : null;
+            const unsubscribeRoles = adapter.subscribeRoles(() => {
+                refreshRoles = true;
+                queueFrame();
+            });
+            if (rolesChangedWhileHidden.current) {
+                rolesChangedWhileHidden.current = false;
+                refreshRoles = true;
+                queueFrame();
+            }
+            if (refreshRosters && timedRefresh && channelRefreshPending.current) scheduleChannels();
             return () => {
-                unsubscribe?.();
-                unsubscribeVisibility?.();
+                unsubscribeRosters?.();
+                unsubscribeAccess?.();
+                unsubscribeRoles();
                 if (frame !== null) window.cancelAnimationFrame(frame);
                 if (timer !== null) window.clearTimeout(timer);
             };
-        }, [guildId, manualRefresh, autoRefreshChannels, channelRefreshSeconds, timedRefresh, watching, observePausedRoles]);
+        }, [guildId, manualRefresh, autoRefreshChannels, channelRefreshSeconds, timedRefresh, liveRefresh,
+            watching, searchActive, categoriesOpen, readChannels]);
+
+        useEffect(() => {
+            if (!pickerOpen || watching) return;
+            let frame = null;
+            const unsubscribe = adapter.subscribeRoleCounts(() => {
+                if (frame !== null) return;
+                frame = window.requestAnimationFrame(() => {
+                    frame = null;
+                    setRoleCountRevision(current => current + 1);
+                });
+            });
+            adapter.requestRoleMemberCounts(guildId);
+            return () => {
+                unsubscribe();
+                if (frame !== null) window.cancelAnimationFrame(frame);
+            };
+        }, [guildId, pickerOpen, watching]);
 
         useLayoutEffect(() => {
             const panel = panelRef.current;
@@ -1777,9 +2066,6 @@ function createPanel(api, adapter) {
             };
         }, []);
 
-        useEffect(() => {
-            if (pickerOpen && !watching) adapter.requestRoleMemberCounts(guildId);
-        }, [guildId, pickerOpen, manualRefresh, watching]);
 
         useEffect(() => {
             if (pickerOpen) searchRef.current?.focus({preventScroll: true});
@@ -2183,19 +2469,40 @@ function createPanel(api, adapter) {
                 ref: watchedTabRef, "aria-controls": "bomzhikhi-tracked-view",
                 onClick: () => onViewChange?.("tracked")}, "Отслеживаемые")),
         h("div", {className: "bomzhikhi-content bomzhikhi-watchlist", id: "bomzhikhi-tracked-view", hidden: !watching},
-            watchResults.length
-            ? h("ul", {className: "bomzhikhi-members", "aria-label": "Отслеживаемые участники"}, watchResults.map(entry =>
+            watchSnapshot
+            ? h("div", null,
+                h("details", {className: "bomzhikhi-watch-coverage"},
+                    h("summary", {className: "bomzhikhi-muted"},
+                        `Серверы с голосовыми данными Discord — ${watchSnapshot.indexedGuilds.length}` +
+                        (watchSnapshot.guildCount === null ? "" : ` из ${watchSnapshot.guildCount}`)),
+                    watchSnapshot.indexedGuilds.length > 0 && h("p", null, watchSnapshot.indexedGuilds.join(", ")),
+                    h("p", {className: "bomzhikhi-muted"},
+                        "Проверены голосовые данные, которые уже есть у клиента Discord. Они могут быть неполными. Чтобы Discord загрузил данные нужного сервера, откройте его обычным способом."),
+                    h("p", {className: "bomzhikhi-muted"},
+                        `Данные обновляются по событиям Discord, пока открыта вкладка. Обновлено в ${watchSnapshot.checkedAt.toLocaleTimeString("ru-RU")}.`),
+                    h("button", {type: "button", className: "bomzhikhi-button", onClick: refreshWatch}, "Проверить снова")),
+                h("p", {role: "status", className: "bomzhikhi-muted bomzhikhi-refresh-feedback"}, watchStatus),
+                h("ul", {className: "bomzhikhi-members", "aria-label": "Отслеживаемые участники"}, watchEntries.map(entry =>
                 h("li", {className: "bomzhikhi-member", key: entry.id},
                     h("div", {className: "bomzhikhi-watch-identity"},
                         renderMemberIdentity(entry, entry.guildId, entry.channelId),
                         h("span", {className: "bomzhikhi-watch-location bomzhikhi-muted"},
-                            entry.channelName ? `${entry.guildName} / ${entry.channelName}` : "Не виден в голосовых каналах")),
-                    h("button", {type: "button", className: "bomzhikhi-button",
-                        "aria-label": `Перестать отслеживать: ${entry.name}`,
-                        onClick: () => {
-                            watchedTabRef.current?.focus();
-                            onUntrack?.(entry.id);
-                        }}, "Удалить"))))
+                            entry.channelId ? `${entry.guildName} / ${entry.channelName}` : "Не найден в доступных голосовых данных")),
+                    h("div", {className: "bomzhikhi-watch-actions"},
+                        entry.channelId && adapter.openTrackedChannel && h("button", {type: "button", className: "bomzhikhi-button",
+                            "aria-label": `Открыть канал «${entry.channelName}» на сервере «${entry.guildName}»`,
+                            onClick: () => runTrackedAction(entry, adapter.openTrackedChannel, "Не удалось открыть канал. Местоположение или доступ могли измениться.")
+                        }, "Открыть канал"),
+                        entry.channelId && adapter.joinTrackedChannel && h("button", {type: "button", className: "bomzhikhi-button",
+                            disabled: !entry.joinable, "aria-label": `Войти в канал «${entry.channelName}» на сервере «${entry.guildName}»`,
+                            onClick: () => runTrackedAction(entry, adapter.joinTrackedChannel, "Не удалось войти в канал. Местоположение, доступ или заполненность могли измениться.")
+                        }, entry.connected ? "Вы в канале" : "Войти"),
+                        h("button", {type: "button", className: "bomzhikhi-button",
+                            "aria-label": `Перестать отслеживать: ${entry.name}`,
+                            onClick: () => {
+                                watchedTabRef.current?.focus();
+                                onUntrack?.(entry.id);
+                            }}, "Удалить"))))))
             : h("p", {className: "bomzhikhi-muted bomzhikhi-empty"}, "Чтобы добавить человека, нажмите «Отслеживать» рядом с его именем.")),
         h("div", { className: "bomzhikhi-content", id: "bomzhikhi-channel-view", ref: contentRef, hidden: watching },
             h("section", { className: "bomzhikhi-section bomzhikhi-toolbar", "aria-label": "Фильтры каналов" },
@@ -2304,7 +2611,7 @@ function createPanel(api, adapter) {
                                 channelRefreshPending.current = false;
                                 if (enabled) {
                                     captureScroll();
-                                    if (channelRefreshSeconds > 0) setChannelRevision(current => current + 1);
+                                    setChannelRevision(current => current + 1);
                                 }
                                 onAutoRefreshChannels(enabled);
                             }
@@ -2467,6 +2774,7 @@ body:has([role="dialog"][aria-modal="true"]:not(#bomzhikhi-root *)) #bomzhikhi-l
 }
 `;
 
+// @addon-only
 function getChannelSidebarScroller(sidebar, row) {
     const navigation = sidebar.closest("nav, [role='navigation']") ?? sidebar;
     const scrollable = element => element.clientHeight > 0 &&
@@ -2619,6 +2927,7 @@ function getLauncherAnchor(channels, launcher) {
     return previous?.matches(unreadWrapper) ? previous : channels;
 }
 
+// @end-addon-only
 function isPreferenceId(id) {
     return typeof id === "string" && id.trim().length > 0;
 }
@@ -2629,17 +2938,12 @@ function normalizeSavedNames(value) {
         isPreferenceId(id) && typeof name === "string"));
 }
 
-module.exports = class Bomzhikhi {
-    constructor(meta) {
-        this.meta = meta;
-    }
-
-    start() {
-        if (this.api) return;
-        this.api = new BdApi("Bomzhikhi");
+class BomzhikhiPanel {
+    start(api, React) {
+        this.api = api;
         try {
-            this.adapter = createDiscordAdapter(this.api);
-            this.Panel = createPanel(this.api, this.adapter);
+            this.adapter = this.createAdapter(api);
+            this.Panel = createPanel(this.api, this.adapter, React);
             this.preferences = this.loadPreferences();
             this.trackedUsers = normalizeSavedNames(this.api.Data.load("trackedUsers"));
             this.activeView = "channels";
@@ -2663,60 +2967,17 @@ module.exports = class Bomzhikhi {
 
             this.panelHost = document.createElement("div");
             this.panelHost.id = "bomzhikhi-root";
-            this.scheduleLayout = () => {
-                if (this.layoutFrame || (!this.guildId && !this.panelMount)) return;
-                this.layoutFrame = requestAnimationFrame(() => {
-                    this.layoutFrame = 0;
-                    this.placeElements();
-                });
-            };
-            this.sidebarSizeObserver = typeof ResizeObserver === "function"
-                ? new ResizeObserver(this.scheduleLayout)
-                : null;
-            this.sidebarStyleObserver = new MutationObserver(this.scheduleLayout);
-            this.observer = new MutationObserver(records => {
-                if (!this.guildId && !this.panelMount) return;
-                if (!this.guildId) {
-                    if (!this.panelHost.isConnected) this.scheduleLayout();
-                    return;
-                }
-                if (!this.panelHost.isConnected || !this.launcher.isConnected ||
-                    (this.sidebar && !this.sidebar.isConnected) ||
-                    (!this.launcher.classList.contains("bomzhikhi-launcher-floating") &&
-                        this.launcher.nextElementSibling !== getLauncherAnchor(this.sidebar, this.launcher))) {
-                    this.scheduleLayout();
-                    return;
-                }
-                if (this.sidebar && this.panelHost.parentNode !== document.body) return;
-                const selector = "#app-mount, #channels";
-                for (const record of records) {
-                    for (const node of record.addedNodes) {
-                        if (node.nodeType === 1 && (node.matches(selector) || node.querySelector(selector))) {
-                            this.scheduleLayout();
-                            return;
-                        }
-                    }
-                }
-            });
-            this.observer.observe(document.body, {childList: true, subtree: true});
-            window.addEventListener("resize", this.scheduleLayout);
+            this.observeLayout?.();
             this.unsubscribeGuild = this.adapter.subscribeGuild(() => this.updateGuild());
             this.updateGuild();
         } catch (error) {
             this.stop();
             throw error;
         }
-        try {
-            this.releaseUpdater = createReleaseUpdater(this.api, this.meta,
-                () => this.api.Data.load("automaticUpdates") !== false);
-            if (this.api.Data.load("automaticUpdates") !== false) this.releaseUpdater?.start();
-        } catch (error) {
-            this.api.Logger?.warn("Не удалось запустить проверку обновлений", error);
-        }
     }
 
     getSettingsPanel() {
-        const api = this.api ?? new BdApi("Bomzhikhi");
+        const api = this.api ?? this.getHostApi();
         return api.UI.buildSettingsPanel({
             settings: [
                 {
@@ -2731,22 +2992,7 @@ module.exports = class Bomzhikhi {
                     name: "Компактные карточки каналов",
                     value: api.Data.load("compactRows") === true
                 },
-                {
-                    type: "switch",
-                    id: "automaticUpdates",
-                    name: "Автоматические обновления",
-                    note: "Проверять GitHub Releases и устанавливать новые стабильные версии плагина.",
-                    value: api.Data.load("automaticUpdates") !== false
-                },
-                {
-                    type: "button",
-                    id: "checkUpdates",
-                    name: "Проверка обновлений",
-                    note: "Проверить GitHub Releases и установить новый стабильный выпуск, если он доступен.",
-                    children: "Проверить обновления",
-                    disabled: !this.releaseUpdater,
-                    onClick: () => this.releaseUpdater?.checkNow()
-                }
+                ...(this.getUpdateSettings?.(api) ?? [])
             ],
             onChange: (_category, id, enabled) => {
                 if (typeof enabled !== "boolean") return;
@@ -2756,13 +3002,7 @@ module.exports = class Bomzhikhi {
                     return;
                 }
                 if (id !== "automaticUpdates") return;
-                api.Data.save(id, enabled);
-                if (enabled) {
-                    api.Data.save("lastReleaseCheck", 0);
-                    this.releaseUpdater?.start();
-                } else {
-                    this.releaseUpdater?.stopAutomatic();
-                }
+                this.setAutomaticUpdates?.(api, enabled);
             }
         });
     }
@@ -2776,20 +3016,9 @@ module.exports = class Bomzhikhi {
 
     stop() {
         if (!this.api) return;
-        this.releaseUpdater?.stop();
-        this.releaseUpdater = null;
         this.unsubscribeGuild?.();
         this.unsubscribeGuild = null;
-        this.observer?.disconnect();
-        this.observer = null;
-        this.sidebarSizeObserver?.disconnect();
-        this.sidebarSizeObserver = null;
-        this.sidebarStyleObserver?.disconnect();
-        this.sidebarStyleObserver = null;
-        this.sidebar = null;
-        if (this.scheduleLayout) window.removeEventListener("resize", this.scheduleLayout);
-        if (this.layoutFrame) cancelAnimationFrame(this.layoutFrame);
-        this.layoutFrame = 0;
+        this.stopLayout?.();
         this.closePanel(false);
         if (this.launcher) this.launcher.onclick = null;
         this.launcher?.remove();
@@ -2816,9 +3045,7 @@ module.exports = class Bomzhikhi {
         this.guildId = guildId;
         if (!guildId) {
             this.launcher.remove();
-            this.sidebarSizeObserver?.disconnect();
-            this.sidebarStyleObserver?.disconnect();
-            this.sidebar = null;
+            this.resetLayout?.();
             if (this.panelMount) this.placeElements();
             else this.panelHost.remove();
             return;
@@ -2831,51 +3058,13 @@ module.exports = class Bomzhikhi {
         }
     }
 
-    placeElements() {
-        if (!this.guildId && !this.panelMount) return;
-        const app = document.getElementById("app-mount") || document.body;
-        if (this.panelHost.parentNode !== app) app.append(this.panelHost);
-        this.panelHost.hidden = !this.guildId;
-        if (!this.guildId) return;
-
-        const channels = this.sidebar && app.contains(this.sidebar)
-            ? this.sidebar
-            : app.querySelector("#channels");
-        if (this.sidebar !== channels) {
-            this.sidebarSizeObserver?.disconnect();
-            this.sidebarStyleObserver?.disconnect();
-            this.sidebar = channels;
-            if (channels) this.sidebarSizeObserver?.observe(channels);
-            for (let element = channels; element; element = element.parentElement) {
-                this.sidebarStyleObserver?.observe(element, {
-                    attributes: true,
-                    attributeFilter: ["class", "style", "hidden", "aria-hidden"]
-                });
-                if (element === app) break;
-            }
-        }
-        const useSidebar = channels?.getClientRects().length > 0 &&
-            (channels.checkVisibility?.({visibilityProperty: true}) ?? true);
-        const hadFocus = document.activeElement === this.launcher;
-        this.launcher.classList.toggle("bomzhikhi-launcher-floating", !useSidebar);
-        if (useSidebar) {
-            const anchor = getLauncherAnchor(channels, this.launcher);
-            if (this.launcher.nextElementSibling !== anchor) anchor.before(this.launcher);
-        } else {
-            const baseSelector = '[class^="baseLayer_"], [class*=" baseLayer_"]';
-            const fallback = channels?.closest(baseSelector) || app.querySelector(baseSelector) || app;
-            if (this.launcher.parentNode !== fallback) fallback.append(this.launcher);
-        }
-        if (hadFocus && document.activeElement !== this.launcher) this.launcher.focus();
-    }
-
     loadPreferences() {
         const key = "guildPreferences";
         const saved = this.api.Data.load(key);
         if (saved !== undefined) {
             return saved && typeof saved === "object" && !Array.isArray(saved) ? saved : {};
         }
-        const legacy = BdApi.Data.load("VoiceRoleNavigator", key);
+        const legacy = this.loadLegacyPreferences?.(key);
         if (!legacy || typeof legacy !== "object" || Array.isArray(legacy)) return {};
         this.api.Data.save(key, legacy);
         return legacy;
@@ -3033,10 +3222,10 @@ module.exports = class Bomzhikhi {
                 const {[id]: removed, ...excludedCategories} = prefs.excludedCategories;
                 return {...prefs, excludedCategories};
             }),
-            onRevealSidebar: (channelId, previousPath) => {
+            onRevealSidebar: this.revealSidebar && ((channelId, previousPath) => {
                 this.cancelSidebarReveal?.();
-                this.cancelSidebarReveal = revealChannelInSidebar(this.api, this.adapter, guildId, channelId, previousPath);
-            },
+                this.cancelSidebarReveal = this.revealSidebar(guildId, channelId, previousPath);
+            }),
             onClose: () => {
                 if (this.guildId === guildId) this.closePanel(true);
             }
@@ -3056,4 +3245,187 @@ module.exports = class Bomzhikhi {
             this.launcher.focus();
         }
     }
+}
+
+// @addon-only
+module.exports = class Bomzhikhi extends BomzhikhiPanel {
+    constructor(meta) {
+        super();
+        this.meta = meta;
+    }
+
+    getHostApi() {
+        return new BdApi("Bomzhikhi");
+    }
+
+    createAdapter(api) {
+        return createDiscordAdapter(api);
+    }
+
+    start() {
+        if (this.api) return;
+        super.start(this.getHostApi(), BdApi.React);
+        try {
+            this.releaseUpdater = createReleaseUpdater(this.api, this.meta,
+                () => this.api.Data.load("automaticUpdates") !== false);
+            if (this.api.Data.load("automaticUpdates") !== false) this.releaseUpdater?.start();
+        } catch (error) {
+            this.api.Logger?.warn("Не удалось запустить проверку обновлений", error);
+        }
+    }
+
+    getUpdateSettings(api) {
+        return [
+            {
+                type: "switch",
+                id: "automaticUpdates",
+                name: "Автоматические обновления",
+                note: "Проверять GitHub Releases и устанавливать новые стабильные версии плагина.",
+                value: api.Data.load("automaticUpdates") !== false
+            },
+            {
+                type: "button",
+                id: "checkUpdates",
+                name: "Проверка обновлений",
+                note: "Проверить GitHub Releases и установить новый стабильный выпуск, если он доступен.",
+                children: "Проверить обновления",
+                disabled: !this.releaseUpdater,
+                onClick: () => this.releaseUpdater?.checkNow()
+            }
+        ];
+    }
+
+    setAutomaticUpdates(api, enabled) {
+        api.Data.save("automaticUpdates", enabled);
+        if (enabled) {
+            api.Data.save("lastReleaseCheck", 0);
+            this.releaseUpdater?.start();
+        } else {
+            this.releaseUpdater?.stopAutomatic();
+        }
+    }
+
+    loadLegacyPreferences(key) {
+        return BdApi.Data.load("VoiceRoleNavigator", key);
+    }
+
+    observeLayout() {
+        this.scheduleLayout = () => {
+            if (this.layoutFrame || (!this.guildId && !this.panelMount)) return;
+            this.layoutFrame = requestAnimationFrame(() => {
+                this.layoutFrame = 0;
+                this.placeElements();
+            });
+        };
+        this.sidebarSizeObserver = typeof ResizeObserver === "function"
+            ? new ResizeObserver(this.scheduleLayout)
+            : null;
+        this.sidebarStyleObserver = new MutationObserver(this.scheduleLayout);
+        this.observer = new MutationObserver(records => {
+            if (!this.guildId && !this.panelMount) return;
+            if (!this.guildId) {
+                if (!this.panelHost.isConnected) this.scheduleLayout();
+                return;
+            }
+            if (!this.panelHost.isConnected || !this.launcher.isConnected ||
+                (this.sidebar && !this.sidebar.isConnected) ||
+                (!this.launcher.classList.contains("bomzhikhi-launcher-floating") &&
+                    this.launcher.nextElementSibling !== getLauncherAnchor(this.sidebar, this.launcher))) {
+                this.scheduleLayout();
+                return;
+            }
+            if (this.sidebar && this.panelHost.parentNode !== document.body) return;
+            const selector = "#app-mount, #channels";
+            for (const record of records) {
+                for (const node of record.addedNodes) {
+                    if (node.nodeType === 1 && (node.matches(selector) || node.querySelector(selector))) {
+                        this.scheduleLayout();
+                        return;
+                    }
+                }
+            }
+        });
+        this.observer.observe(document.body, {childList: true, subtree: true});
+        window.addEventListener("resize", this.scheduleLayout);
+    }
+
+    revealSidebar(guildId, channelId, previousPath) {
+        return revealChannelInSidebar(this.api, this.adapter, guildId, channelId, previousPath);
+    }
+
+    placeElements() {
+        if (!this.guildId && !this.panelMount) return;
+        const app = document.getElementById("app-mount") || document.body;
+        if (this.panelHost.parentNode !== app) app.append(this.panelHost);
+        this.panelHost.hidden = !this.guildId;
+        if (!this.guildId) return;
+
+        const channels = this.sidebar && app.contains(this.sidebar)
+            ? this.sidebar
+            : app.querySelector("#channels");
+        if (this.sidebar !== channels) {
+            this.sidebarSizeObserver?.disconnect();
+            this.sidebarStyleObserver?.disconnect();
+            this.sidebar = channels;
+            if (channels) this.sidebarSizeObserver?.observe(channels);
+            for (let element = channels; element; element = element.parentElement) {
+                this.sidebarStyleObserver?.observe(element, {
+                    attributes: true,
+                    attributeFilter: ["class", "style", "hidden", "aria-hidden"]
+                });
+                if (element === app) break;
+            }
+        }
+        const floatingClass = "bomzhikhi-launcher-floating";
+        const modalOpen = document.querySelector?.(':is([aria-modal="true"], .bd-modal-wrapper, dialog[open]):not([hidden], [aria-hidden="true"])');
+        let useSidebar = channels?.getClientRects().length > 0 &&
+            (channels.checkVisibility?.({visibilityProperty: true}) ?? true) &&
+            !(modalOpen && this.launcher.classList.contains(floatingClass));
+        const hadFocus = document.activeElement === this.launcher;
+        this.launcher.classList.toggle(floatingClass, !useSidebar);
+        if (useSidebar) {
+            const anchor = getLauncherAnchor(channels, this.launcher);
+            if (this.launcher.nextElementSibling !== anchor) anchor.before(this.launcher);
+            if (!modalOpen && document.elementFromPoint) {
+                const {left, top, width, height} = this.launcher.getBoundingClientRect();
+                if (width > 0 && height > 0) {
+                    const hit = document.elementFromPoint(left + width / 2, top + height / 2);
+                    useSidebar = this.launcher.contains(hit) || this.panelHost.contains(hit);
+                }
+            }
+        }
+        if (!useSidebar) {
+            this.launcher.classList.toggle(floatingClass, true);
+            const baseSelector = '[class^="baseLayer_"], [class*=" baseLayer_"]';
+            const fallback = channels?.closest(baseSelector) || app.querySelector(baseSelector) || app;
+            if (this.launcher.parentNode !== fallback) fallback.append(this.launcher);
+        }
+        if (hadFocus && document.activeElement !== this.launcher) this.launcher.focus();
+    }
+
+    resetLayout() {
+        this.sidebarSizeObserver?.disconnect();
+        this.sidebarStyleObserver?.disconnect();
+        this.sidebar = null;
+    }
+
+    stopLayout() {
+        this.observer?.disconnect();
+        this.observer = null;
+        this.sidebarSizeObserver?.disconnect();
+        this.sidebarSizeObserver = null;
+        this.sidebarStyleObserver?.disconnect();
+        this.sidebarStyleObserver = null;
+        this.sidebar = null;
+        if (this.scheduleLayout) window.removeEventListener("resize", this.scheduleLayout);
+        if (this.layoutFrame) cancelAnimationFrame(this.layoutFrame);
+        this.layoutFrame = 0;
+    }
+
+    stop() {
+        this.releaseUpdater?.stop();
+        this.releaseUpdater = null;
+        super.stop();
+    }
 };
+// @end-addon-only

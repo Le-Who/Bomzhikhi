@@ -1,0 +1,476 @@
+diff --git a/packages/injector/src/index.ts b/packages/injector/src/index.ts
+index c80eff7..1649068 100644
+--- a/packages/injector/src/index.ts
++++ b/packages/injector/src/index.ts
+@@ -6,7 +6,6 @@ import { readConfig, writeConfig } from "@moonlight-mod/core/config";
+ import { getExtensions } from "@moonlight-mod/core/extension";
+ import { loadExtensions, loadProcessedExtensions } from "@moonlight-mod/core/extension/loader";
+ import createFS from "@moonlight-mod/core/fs";
+-import persist from "@moonlight-mod/core/persist";
+ import { getConfigOption, getManifest, setConfigOption } from "@moonlight-mod/core/util/config";
+ import { getConfigPath, getExtensionsPath, getMoonlightDir } from "@moonlight-mod/core/util/data";
+ import Logger, { initLogger } from "@moonlight-mod/core/util/logger";
+@@ -21,8 +20,6 @@ import electron, {
+ const logger = new Logger("injector");
+ 
+ let oldPreloadPath: string | undefined;
+-let corsAllow: string[] = [];
+-let blockedUrls: RegExp[] = [];
+ let injectorConfig: InjectorConfig | undefined;
+ 
+ ipcMain.on(constants.ipcGetOldPreloadPath, (e) => {
+@@ -35,82 +32,73 @@ ipcMain.on(constants.ipcGetAppData, (e) => {
+ ipcMain.handle(constants.ipcMessageBox, (_, opts) => {
+   electron.dialog.showMessageBoxSync(opts);
+ });
+-ipcMain.handle(constants.ipcSetCorsList, (_, list) => {
+-  corsAllow = list;
+-});
+-
+-const reEscapeRegExp = /[\\^$.*+?()[\]{}|]/g;
+-const reMatchPattern = /^(?<scheme>\*|[a-z][a-z0-9+.-]*):\/\/(?<host>.+?)\/(?<path>.+)?$/;
+-
+-const escapeRegExp = (s: string) => s.replace(reEscapeRegExp, "\\$&");
+-ipcMain.handle(constants.ipcSetBlockedList, (_, list: string[]) => {
+-  // We compile the patterns into a RegExp based on a janky match pattern-like syntax
+-  const compiled = list
+-    .map((pattern) => {
+-      const match = pattern.match(reMatchPattern);
+-      if (!match?.groups) return [];
+-
+-      let regex = "";
+-      if (match.groups.scheme === "*") regex += ".+?";
+-      else regex += escapeRegExp(match.groups.scheme);
+-      regex += ":\\/\\/";
+-
+-      const parts = match.groups.host.split(".");
+-      if (parts[0] === "*") {
+-        parts.shift();
+-        regex += "(?:.+?\\.)?";
+-      }
+-      regex += escapeRegExp(parts.join("."));
+-
+-      regex += `\\/${escapeRegExp(match.groups.path).replace("\\*", ".*?")}`;
+ 
+-      return new RegExp(`^${regex}$`);
+-    })
+-    .filter(Boolean) as RegExp[];
++const startupWindows = new Set<number>();
++const observedSessions = new WeakSet<Electron.Session>();
++const startupGates = new Map<number, {
++  allow: Array<() => void>;
++  timeout?: ReturnType<typeof setTimeout>;
++}>();
++
++function releaseStartup(id: number) {
++  const gate = startupGates.get(id);
++  if (!gate) return;
++  startupGates.delete(id);
++  if (gate.timeout) clearTimeout(gate.timeout);
++  for (const allow of gate.allow) allow();
++}
+ 
+-  blockedUrls = compiled;
++ipcMain.on(constants.ipcStartupReady, (event) => {
++  if (event.senderFrame === event.sender.mainFrame) releaseStartup(event.sender.id);
+ });
+ 
+-function patchCsp(headers: Record<string, string[]>, extensionCspOverrides: Record<string, string[]>) {
+-  const directives = ["script-src", "style-src", "connect-src", "img-src", "font-src", "media-src", "worker-src"];
+-  const values = ["*", "blob:", "data:", "'unsafe-inline'", "'unsafe-eval'", "disclip:"];
+-
+-  const csp = "content-security-policy";
+-  if (headers[csp] == null) return;
+-
+-  // This parsing is jank af lol
+-  const entries = headers[csp][0]
+-    .trim()
+-    .split(";")
+-    .map((x) => x.trim())
+-    .filter((x) => x.length > 0)
+-    .map((x) => x.split(" "))
+-    .map((x) => [x[0], x.slice(1)]);
+-  const parts = Object.fromEntries(entries);
+-
+-  for (const directive of directives) {
+-    parts[directive] = values;
+-  }
++function observeStartup(contents: Electron.WebContents) {
++  const id = contents.id;
++  startupWindows.add(id);
++  contents.once("destroyed", () => {
++    startupWindows.delete(id);
++    releaseStartup(id);
++  });
++
++  const session = contents.session;
++  if (observedSessions.has(session)) return;
++  observedSessions.add(session);
++  session.webRequest.onBeforeRequest((details, callback) => {
++    const windowId = details.webContentsId;
++    if (windowId === undefined || !startupWindows.has(windowId)) return callback({});
++
++    if (details.resourceType === "mainFrame") {
++      releaseStartup(windowId);
++      const url = new URL(details.url);
++      if (url.protocol === "https:" && ["ptb.discord.com", "discord.com"].includes(url.hostname) &&
++          !url.pathname.startsWith("/popout")) {
++        startupGates.set(windowId, { allow: [] });
++      }
++      return callback({});
++    }
+ 
+-  for (const [directive, urls] of Object.entries(extensionCspOverrides)) {
+-    parts[directive] ??= [];
+-    parts[directive].push(...urls);
+-  }
++    const gate = startupGates.get(windowId);
++    if (!gate || details.resourceType !== "script" || details.frame?.parent ||
++        !/^https:\/\/(?:ptb\.discord\.com|discord\.com|static(?:-edge)?\.discord\.com)\/assets\//.test(details.url)) {
++      return callback({});
++    }
+ 
+-  const stringified = Object.entries<string[]>(parts)
+-    .map(([key, value]) => {
+-      return `${key} ${value.join(" ")}`;
+-    })
+-    .join("; ");
+-  headers[csp] = [stringified];
++    // Keep the original requests and the browser's document; wait briefly for Moonlight's bootstrap.
++    gate.allow.push(() => callback({}));
++    gate.timeout ??= setTimeout(() => {
++      logger.warn("Moonlight startup timed out; continuing Discord's original requests.");
++      releaseStartup(windowId);
++    }, 2500);
++  });
+ }
+ 
+ class BrowserWindow extends ElectronBrowserWindow {
+   constructor(opts: BrowserWindowConstructorOptions) {
+-    const isMainWindow = opts.webPreferences!.preload!.indexOf("discord_desktop_core") > -1;
++    const originalPreload = opts.webPreferences?.preload;
++    const isMainWindow = originalPreload?.includes("discord_desktop_core") === true;
+ 
+     if (isMainWindow) {
+-      if (!oldPreloadPath) oldPreloadPath = opts.webPreferences!.preload;
++      oldPreloadPath ??= originalPreload;
+       opts.webPreferences!.preload = require.resolve("./node-preload.js");
+     }
+ 
+@@ -122,67 +110,7 @@ class BrowserWindow extends ElectronBrowserWindow {
+     // Event for when a window is created
+     moonlightHost.events.emit("window-created", this, isMainWindow);
+ 
+-    const extensionCspOverrides: Record<string, string[]> = {};
+-
+-    {
+-      const extCsps = moonlightHost.processedExtensions.extensions.map((x) => x.manifest.csp ?? {});
+-      for (const csp of extCsps) {
+-        for (const [directive, urls] of Object.entries(csp)) {
+-          extensionCspOverrides[directive] ??= [];
+-          extensionCspOverrides[directive].push(...urls);
+-        }
+-      }
+-    }
+-
+-    this.webContents.session.webRequest.onHeadersReceived((details, cb) => {
+-      if (details.responseHeaders != null) {
+-        // Patch CSP so things can use externally hosted assets
+-        if (details.resourceType === "mainFrame") {
+-          patchCsp(details.responseHeaders, extensionCspOverrides);
+-        }
+-
+-        // Allow plugins to bypass CORS for specific URLs
+-        if (corsAllow.some((x) => details.url.startsWith(x))) {
+-          if (!details.responseHeaders) details.responseHeaders = {};
+-
+-          // Work around HTTP header case sensitivity by reusing the header name if it exists
+-          // https://github.com/moonlight-mod/moonlight/issues/201
+-          const fallback = "access-control-allow-origin";
+-          const key = Object.keys(details.responseHeaders).find((h) => h.toLowerCase() === fallback) ?? fallback;
+-          details.responseHeaders[key] = ["*"];
+-        }
+-
+-        moonlightHost.events.emit("headers-received", details, isMainWindow);
+-
+-        cb({ cancel: false, responseHeaders: details.responseHeaders });
+-      }
+-    });
+-
+-    let blockScripts = false;
+-    let mainUrl = "";
+-    this.webContents.session.webRequest.onBeforeRequest((details, cb) => {
+-      // {{{ fix race conditions when reloading scripts for stophack
+-      if (
+-        details.resourceType === "mainFrame" &&
+-        details.url.includes("discord.com") &&
+-        !details.url.includes("/popout")
+-      ) {
+-        mainUrl = details.url;
+-        blockScripts = true;
+-      }
+-      if (blockScripts && details.resourceType === "script") {
+-        cb({ cancel: true });
+-        return;
+-      }
+-      if (mainUrl !== "" && blockScripts && details.url === mainUrl && details.resourceType !== "mainFrame") {
+-        blockScripts = false;
+-      }
+-      // }}}
+-
+-      // Allow plugins to block some URLs,
+-      // this is needed because multiple webRequest handlers cannot be registered at once
+-      cb({ cancel: blockedUrls.some((u) => u.test(details.url)) });
+-    });
++    if (isMainWindow) observeStartup(this.webContents);
+   }
+ }
+ 
+@@ -278,10 +206,6 @@ export async function inject(asarPath: string, _injectorConfig?: InjectorConfig)
+     logger.error("Failed to inject:", error);
+   }
+ 
+-  if (injectorConfig?.disablePersist !== true) {
+-    persist(asarPath);
+-  }
+-
+   if (injectorConfig?.disableLoad !== true) {
+     try {
+       fixAppBranding(asarPath);
+diff --git a/packages/node-preload/src/index.ts b/packages/node-preload/src/index.ts
+index b7813ea..d407a91 100644
+--- a/packages/node-preload/src/index.ts
++++ b/packages/node-preload/src/index.ts
+@@ -1,7 +1,6 @@
+ import fs from "node:fs";
+ import path from "node:path";
+ import { readConfig, writeConfig } from "@moonlight-mod/core/config";
+-import { getDynamicCors, registerBlocked, registerCors } from "@moonlight-mod/core/cors";
+ import { getExtensions } from "@moonlight-mod/core/extension";
+ import { loadExtensions, loadProcessedExtensions } from "@moonlight-mod/core/extension/loader";
+ import createFS from "@moonlight-mod/core/fs";
+@@ -13,31 +12,15 @@ import { constants, type MoonlightBranch } from "@moonlight-mod/types";
+ import { type NodeEventPayloads, NodeEventType } from "@moonlight-mod/types/core/event";
+ import { contextBridge, ipcRenderer, webFrame } from "electron";
+ 
+-let initialized = false;
+-let logger: Logger;
+-
+-function setCors() {
+-  const data = getDynamicCors();
+-  ipcRenderer.invoke(constants.ipcSetCorsList, data.cors);
+-  ipcRenderer.invoke(constants.ipcSetBlockedList, data.blocked);
+-}
+-
+ async function injectGlobals() {
+   global.moonlightNodeSandboxed = {
+     fs: createFS(),
+-    addCors(url) {
+-      registerCors(url);
+-      if (initialized) setCors();
+-    },
+-    addBlocked(url) {
+-      registerBlocked(url);
+-      if (initialized) setCors();
+-    }
++    addCors() {},
++    addBlocked() {}
+   };
+ 
+   let config = await readConfig();
+   initLogger(config);
+-  logger = new Logger("node-preload");
+ 
+   const extensions = await getExtensions();
+   const processedExtensions = await loadExtensions([...extensions]);
+@@ -93,26 +76,6 @@ async function injectGlobals() {
+ 
+   await loadProcessedExtensions(processedExtensions);
+   contextBridge.exposeInMainWorld("moonlightNode", moonlightNode);
+-
+-  const extCors = moonlightNode.processedExtensions.extensions.flatMap((x) => x.manifest.cors ?? []);
+-  for (const cors of extCors) {
+-    registerCors(cors);
+-  }
+-
+-  for (const repo of moonlightNode.config.repositories) {
+-    const url = new URL(repo);
+-    url.pathname = "/";
+-    registerCors(url.toString());
+-  }
+-
+-  const extBlocked = moonlightNode.processedExtensions.extensions.flatMap((e) => e.manifest.blocked ?? []);
+-  for (const blocked of extBlocked) {
+-    registerBlocked(blocked);
+-  }
+-
+-  setCors();
+-
+-  initialized = true;
+ }
+ 
+ async function loadPreload() {
+@@ -121,70 +84,20 @@ async function loadPreload() {
+   await webFrame.executeJavaScript(webPreload);
+ }
+ 
+-async function init() {
+-  try {
+-    await injectGlobals();
+-    await loadPreload();
+-  } catch (e) {
+-    const message = e instanceof Error ? e.stack : e;
+-    await ipcRenderer.invoke(constants.ipcMessageBox, {
+-      title: "moonlight node-preload error",
+-      message: message
+-    });
+-  }
+-}
+-
+-const oldPreloadPath: string = ipcRenderer.sendSync(constants.ipcGetOldPreloadPath);
+-const isOverlay = window.location.href.indexOf("discord_overlay") > -1;
++const oldPreloadPath: string | undefined = ipcRenderer.sendSync(constants.ipcGetOldPreloadPath);
++if (oldPreloadPath) require(oldPreloadPath);
+ 
+-if (isOverlay) {
+-  // The overlay has an inline script tag to call to DiscordNative, so we'll
+-  // just load it immediately. Somehow moonlight still loads in this env, I
+-  // have no idea why - so I suspect it's just forwarding render calls or
+-  // something from the original process
+-  require(oldPreloadPath);
+-} else {
+-  const doInit = async () => {
++if (window.top === window && !window.location.href.includes("discord_overlay")) {
++  void (async () => {
+     try {
+-      await init();
+-
+-      const oldPreloadPath: string = ipcRenderer.sendSync(constants.ipcGetOldPreloadPath);
+-      logger!.debug("Old preload path:", oldPreloadPath);
+-      if (oldPreloadPath) require(oldPreloadPath);
+-
+-      // Do this to get global.DiscordNative assigned
+-      // @ts-expect-error Lying to discord_desktop_core
+-      process.emit("loaded");
+-
+-      const func = await webFrame.executeJavaScript("async () => { await window._moonlightWebLoad(); }");
+-      await func();
+-    } catch (e) {
+-      // biome-ignore lint/suspicious/noConsole: logger unlikely to be initialized
+-      console.error("[moonlight:node-preload] Error initializing:", e);
+-    }
+-  };
+-
+-  // violentmonkey's document-start injector logic
+-  const getOwnProp = (obj: any, key: any, defVal?: any) => {
+-    try {
+-      if (obj && Object.hasOwn(obj, key)) {
+-        defVal = obj[key];
+-      }
+-    } catch {
+-      // noop
+-    }
+-    return defVal;
+-  };
+-  const elemByTag = (tag: string, i?: number) => getOwnProp(document.getElementsByTagName(tag), i || 0);
+-  const observer = new MutationObserver(() => {
+-    if (elemByTag("*")) {
+-      observer.disconnect();
+-
+-      setTimeout(() => {
+-        window.stop();
+-        doInit();
+-      }, 0);
++      await injectGlobals();
++      await loadPreload();
++      await webFrame.executeJavaScript("window._moonlightWebLoad()");
++    } catch (error) {
++      // biome-ignore lint/suspicious/noConsole: logger may be unavailable while the preload starts
++      console.error("[moonlight:node-preload] Error initializing:", error);
++    } finally {
++      ipcRenderer.send(constants.ipcStartupReady);
+     }
+-  });
+-  observer.observe(document, { childList: true, subtree: true });
++  })();
+ }
+diff --git a/packages/types/src/constants.ts b/packages/types/src/constants.ts
+index 6d900ee..599178c 100644
+--- a/packages/types/src/constants.ts
++++ b/packages/types/src/constants.ts
+@@ -8,8 +8,7 @@ export const ipcGetOldPreloadPath = "_moonlight_getOldPreloadPath";
+ export const ipcGetAppData = "_moonlight_getAppData";
+ export const ipcGetInjectorConfig = "_moonlight_getInjectorConfig";
+ export const ipcMessageBox = "_moonlight_messageBox";
+-export const ipcSetCorsList = "_moonlight_setCorsList";
+-export const ipcSetBlockedList = "_moonlight_setBlockedList";
++export const ipcStartupReady = "_moonlight_startupReady";
+ 
+ export const apiLevel = 2;
+ 
+diff --git a/packages/web-preload/src/index.ts b/packages/web-preload/src/index.ts
+index 424d7c4..8817df9 100644
+--- a/packages/web-preload/src/index.ts
++++ b/packages/web-preload/src/index.ts
+@@ -14,10 +14,6 @@ async function load() {
+   initLogger(moonlightNode.config);
+   const logger = new Logger("web-preload");
+ 
+-  // workaround for stophack already loading a partial state of discord
+-  // this needs to be this early, otherwise we end up with a half broken webpack
+-  window.webpackChunkdiscord_app = [];
+-
+   window.moonlight = {
+     patched: new Map(),
+     unpatched: new Set(),
+@@ -55,46 +51,15 @@ async function load() {
+   try {
+     loadMappings(window.moonlight.moonmap, window.moonlight.lunast);
+     await loadProcessedExtensions(moonlightNode.processedExtensions);
++    if (Object.hasOwn(window, "webpackChunkdiscord_app")) {
++      logger.warn("Discord's Webpack has already started; continuing without Moonlight.");
++      return;
++    }
+     await installWebpackPatcher();
+   } catch (e) {
+     logger.error("Error setting up web-preload", e);
+   }
+ 
+-  // {{{ stophack
+-  // recreate the document since stophack stopped loading everything
+-  const newDocument = await fetch(document.location.href.split("#")[0])
+-    .then((res) => res.text())
+-    .then((t) => new DOMParser().parseFromString(t, "text/html"));
+-
+-  // remove preloads because it confuses the browser and anything thats uncached will fail to (re)load properly
+-  for (const preload of newDocument.querySelectorAll('link[rel="preload"]')) {
+-    preload.remove();
+-  }
+-  // unknown if this is needed
+-  for (const script of newDocument.querySelectorAll("script[defer]")) {
+-    script.removeAttribute("defer");
+-  }
+-
+-  const oldRoot = document.documentElement;
+-  const newRoot = newDocument.documentElement;
+-
+-  for (const attr of oldRoot.attributes) oldRoot.removeAttributeNode(attr);
+-  for (const attr of newRoot.attributes) oldRoot.setAttributeNode(attr.cloneNode() as Attr);
+-  oldRoot.replaceChildren(...newRoot.children);
+-
+-  // force all scripts to re-evaluate
+-  for (const script of document.getElementsByTagName("script")) {
+-    const newScript = document.createElement("script");
+-    for (const attr of script.attributes) {
+-      if (attr.name === "src" && attr.value.includes("/sentry.")) continue;
+-      newScript.setAttribute(attr.name, attr.value);
+-    }
+-    if (script.textContent !== "") newScript.textContent = script.textContent;
+-
+-    script.replaceWith(newScript);
+-  }
+-  // }}}
+-
+   if (document.readyState === "complete") {
+     installStyles(document);
+   } else {

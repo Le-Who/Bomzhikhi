@@ -26,13 +26,16 @@ function mountPanel(stores, preferences, voiceConnect, handlers = {}, getByStrin
     let nextTimer = 0;
     let nextFrame = 0;
     let cursor = 0;
+    let stateWrites = 0;
     const React = {
         createElement: (type, props, ...children) => ({type, props, children}),
         useState(initial) {
             const index = cursor++;
             if (!(index in state)) state[index] = typeof initial === "function" ? initial() : initial;
             return [state[index], value => {
-                state[index] = typeof value === "function" ? value(state[index]) : value;
+                const next = typeof value === "function" ? value(state[index]) : value;
+                if (!Object.is(state[index], next)) stateWrites++;
+                state[index] = next;
             }];
         },
         useMemo(callback, dependencies) {
@@ -67,10 +70,10 @@ function mountPanel(stores, preferences, voiceConnect, handlers = {}, getByStrin
     };
     const { createDiscordAdapter, createPanel } = vm.runInNewContext(
         fs.readFileSync(filename, "utf8") + "\n({ createDiscordAdapter, createPanel })",
-        {module: {}, BdApi: {React}, window, queueMicrotask},
+        {module: {}, window, queueMicrotask},
         {filename}
     );
-    const api = {Webpack: {getStore: name => stores[name], getByKeys: () => voiceConnect, getByStrings}};
+    const api = {React, Webpack: {getStore: name => stores[name], getByKeys: () => voiceConnect, getByStrings}};
     const adapter = createDiscordAdapter(api);
     const Panel = createPanel(api, adapter);
     function renderChildren(node) {
@@ -89,6 +92,7 @@ function mountPanel(stores, preferences, voiceConnect, handlers = {}, getByStrin
     return {
         adapter,
         render,
+        stateWrites: () => stateWrites,
         runEffects: () => effects.map(effect => effect()),
         runLayoutEffects: () => layoutEffects.forEach(effect => effect()),
         advanceTime(ms) {
@@ -201,6 +205,8 @@ test("voice channel rows show total occupancy, capacity, and store updates", asy
         moderator: ["matching"]
     };
     const listeners = new Set();
+    const userListeners = new Set();
+    const usernames = {};
     const stores = {
         SelectedGuildStore: {getGuildId: () => "guild"},
         SelectedChannelStore: {getVoiceChannelId: () => "elsewhere"},
@@ -220,10 +226,15 @@ test("voice channel rows show total occupancy, capacity, and store updates", asy
             if (permission === (1n << 24n)) return channel === moderator;
             return true;
         }},
-        UserStore: {getCurrentUser: () => ({id: "self"}), getUser: id => ({username: id})}
+        UserStore: {
+            getCurrentUser: () => ({id: "self"}),
+            getUser: id => ({username: usernames[id] ?? id}),
+            addChangeListener: listener => userListeners.add(listener),
+            removeChangeListener: listener => userListeners.delete(listener)
+        }
     };
     const preferences = {roleId: "1005", favoriteRoleIds: [], excluded: {excluded: "excluded"}, excludedCategories: {}};
-    const {adapter, render, runEffects, flushFrames} = mountPanel(stores, preferences, {handleVoiceConnect() {}});
+    const {adapter, render, runEffects, flushFrames, stateWrites} = mountPanel(stores, preferences, {handleVoiceConnect() {}});
     const cleanup = runEffects();
     t.after(() => cleanup.forEach(callback => callback?.()));
     flushFrames();
@@ -243,12 +254,45 @@ test("voice channel rows show total occupancy, capacity, and store updates", asy
     assert.equal(occupancy("moderator"), "1/1");
     assert.ok(action(row("moderator"), "Подключиться к каналу «Moderator»"));
 
-    activeUsers.limited = activeUsers.limited.filter(id => id !== "another-role");
+    usernames.unrelated = "Someone else";
+    for (const notify of userListeners) notify();
+    await Promise.resolve();
+    assert.equal(flushFrames(), 0);
+    usernames.matching = "Updated name";
+    for (const notify of userListeners) notify();
+    await Promise.resolve();
+    assert.equal(flushFrames(), 1);
+    assert.equal(text(find(row("limited"), node => hasClass(node, "bomzhikhi-member-name"))), "Updated name");
+
+    let scrollMeasurements = 0;
+    const content = find(render(), node => node.props?.id === "bomzhikhi-channel-view");
+    content.props.ref.current = {
+        scrollTop: 10,
+        getBoundingClientRect() {
+            scrollMeasurements++;
+            return {top: 0, bottom: 100};
+        },
+        querySelectorAll: () => []
+    };
+    const writesBeforeBurst = stateWrites();
+    for (let i = 0; i < 500; i++) {
+        for (const notify of listeners) notify();
+    }
+    await Promise.resolve();
+    assert.equal(flushFrames(), 1);
+    assert.equal(stateWrites(), writesBeforeBurst);
+    assert.equal(scrollMeasurements, 0);
+
+    activeUsers.limited = activeUsers.limited.filter(id => id !== "excluded");
+    activeUsers.unlimited.push("excluded");
     for (const notify of listeners) notify();
     await Promise.resolve();
     assert.equal(occupancy("limited"), "4/4");
     assert.equal(flushFrames(), 1);
     assert.equal(occupancy("limited"), "3/4");
+    assert.equal(occupancy("unlimited"), "3/∞");
+    assert.equal(stateWrites(), writesBeforeBurst + 1);
+    assert.equal(scrollMeasurements, 1);
     assert.ok(action(row("limited"), "Подключиться к каналу «Limited»"));
 });
 
@@ -683,19 +727,27 @@ test("the role picker keeps Discord order while counts load and sorts using one 
     const counts = {};
     let resolveRequest;
     let requests = 0;
+    let countReads = 0;
+    let rosterReads = 0;
     const request = new Promise(resolve => { resolveRequest = resolve; });
     const guildRoles = [...roles, {id: "guild", name: "@everyone"}];
+    const channel = {id: "voice", name: "Voice", guild_id: "guild", type: 2};
     const stores = {
         SelectedGuildStore: {getGuildId: () => "guild"},
         GuildRoleStore: {getSortedRoles: () => guildRoles},
+        GuildChannelStore: {getChannels: () => ({VOCAL: [{channel}]})},
+        VoiceStateStore: {getVoiceStatesForChannel() { rosterReads++; return [{userId: "member"}]; }},
+        GuildMemberStore: {getMember: () => ({roles: ["1005"]})},
+        PermissionStore: {can: () => true},
+        UserStore: {getCurrentUser: () => ({id: "self"})},
         GuildRoleMemberCountStore: {
-            getRoleMemberCount: () => counts,
+            getRoleMemberCount() { countReads++; return counts; },
             shouldFetch: () => !Object.hasOwn(counts, "1001"),
             addChangeListener: callback => listeners.add(callback),
             removeChangeListener: callback => listeners.delete(callback)
         }
     };
-    const preferences = {roleId: null, favoriteRoleIds: ["1004", "1006"], excluded: {}, excludedCategories: {}};
+    const preferences = {roleId: "1005", favoriteRoleIds: ["1004", "1006"], excluded: {}, excludedCategories: {}};
     const {adapter, render, runEffects, flushFrames} = mountPanel(stores, preferences, null, {}, () => async guildId => {
         assert.equal(guildId, "guild");
         requests++;
@@ -711,6 +763,12 @@ test("the role picker keeps Discord order while counts load and sorts using one 
     const order = () => findAll(render(), node => hasClass(node, "bomzhikhi-role-option"))
         .map(node => node.props.title.replace("ID: ", ""));
     assert.deepEqual(order(), ["1004", "1006", "1001", "1002", "1003", "1005", "guild"]);
+    const search = () => find(render(), node => node.props?.["aria-label"] === "Поиск по названию, эмодзи или ID роли");
+    const countsBeforeTyping = countReads;
+    search().props.onChange({target: {value: "Поддержка"}});
+    assert.deepEqual(order(), ["1003"]);
+    search().props.onChange({target: {value: ""}});
+    assert.equal(countReads, countsBeforeTyping);
     await adapter.requestRoleMemberCounts("guild");
     assert.equal(requests, 1);
 
@@ -719,8 +777,30 @@ test("the role picker keeps Discord order while counts load and sorts using one 
     await Promise.resolve();
     assert.equal(flushFrames(), 1);
     assert.deepEqual(order(), ["1006", "1004", "guild", "1003", "1001", "1002", "1005"]);
+    assert.equal(rosterReads, 1, "loading role counts does not refresh channel rosters");
     await adapter.requestRoleMemberCounts("guild");
     assert.equal(requests, 1);
+});
+
+test("initial tracking view does not scan channel rosters", () => {
+    let reads = 0;
+    const channel = {id: "voice", name: "Voice", guild_id: "guild", type: 2};
+    const stores = {
+        SelectedGuildStore: {getGuildId: () => "guild"},
+        GuildRoleStore: {getSortedRoles: () => roles},
+        GuildChannelStore: {getChannels: () => ({VOCAL: [{channel}]})},
+        PermissionStore: {can: () => true},
+        UserStore: {getCurrentUser: () => ({id: "self"})},
+        VoiceStateStore: {getVoiceStatesForChannel() { reads++; return [{userId: "member"}]; }},
+        GuildMemberStore: {getMember: () => ({roles: ["1005"]})}
+    };
+    const preferences = {roleId: "1005", favoriteRoleIds: [], excluded: {}, excludedCategories: {}};
+    const handlers = {activeView: "tracked"};
+    const {render} = mountPanel(stores, preferences, undefined, handlers);
+    assert.equal(reads, 0);
+    handlers.activeView = "channels";
+    assert.deepEqual(channelNames(render()), ["Voice"]);
+    assert.equal(reads, 1);
 });
 
 test("role toggle keeps the selected role and combines independently with other filters", t => {
@@ -857,10 +937,13 @@ test("tracked names survive leaving voice or losing server/channel visibility", 
     const preferences = {roleId: "absent", favoriteRoleIds: [], excluded: {[id]: "Excluded"}, excludedCategories: {}, streamOnly: true};
     const {render, runEffects, flushFrames} = mountPanel(stores, preferences, null, handlers);
     render();
-    const cleanups = runEffects();
-    t.after(() => cleanups.forEach(cleanup => cleanup?.()));
+    const initialCleanups = runEffects();
     assert.equal(queries, 0);
     find(render(), node => node.type === "button" && text(node) === "Отслеживаемые").props.onClick();
+    initialCleanups.forEach(cleanup => cleanup?.());
+    render();
+    const cleanups = runEffects();
+    t.after(() => cleanups.forEach(cleanup => cleanup?.()));
     const watched = () => find(render(), node => node.props?.id === "bomzhikhi-tracked-view");
     assert.match(text(watched()), /Current nameSecond server \/ Green room/);
     assert.equal(findAll(watched(), node => node.type === "a").length, 2);
@@ -873,20 +956,86 @@ test("tracked names survive leaving voice or losing server/channel visibility", 
     for (const state of [{channelId: "dm"}, {channelId: "voice", discoverable: false}, undefined]) {
         underTest = state;
         await refresh();
-        assert.match(text(watched()), /Current nameНе виден в голосовых каналах/);
+        assert.match(text(watched()), /Current nameНе найден в доступных голосовых данных/);
     }
     underTest = {channelId: "stage"};
     await refresh();
     assert.match(text(watched()), /Second server \/ Stage/);
     allowed = false;
     await refresh();
-    assert.match(text(watched()), /Current nameНе виден в голосовых каналах/);
+    assert.match(text(watched()), /Current nameНе найден в доступных голосовых данных/);
     allowed = true;
     guildPresent = false;
     await refresh();
-    assert.match(text(watched()), /Current nameНе виден в голосовых каналах/);
+    assert.match(text(watched()), /Current nameНе найден в доступных голосовых данных/);
     action(watched(), "Перестать отслеживать: Current name").props.onClick();
     assert.deepEqual(removed, [id]);
+});
+
+test("tracking reads the cold local voice index and validates cross-server actions again on click", () => {
+    const id = "1152889909363875900";
+    const guilds = {
+        first: {id: "first", name: "Home"},
+        second: {id: "second", name: "Remote"},
+        third: {id: "third", name: "Unloaded"}
+    };
+    const channels = {
+        hidden: {id: "hidden", guild_id: "first", type: 2, name: "Hidden"},
+        stage: {id: "stage", guild_id: "second", type: 13, name: "Stage", userLimit: 2}
+    };
+    let location = {userId: id, channelId: "stage", discoverable: true};
+    let connect = true;
+    let visible = true;
+    let occupants = {[id]: location};
+    const hidden = {userId: id, channelId: "hidden", discoverable: true};
+    const calls = [];
+    const stores = {
+        SelectedGuildStore: {getGuildId: () => "first"},
+        ChannelStore: {getChannel: channelId => channels[channelId]},
+        GuildStore: {getGuilds: () => guilds},
+        VoiceStateStore: {
+            getAllVoiceStates: () => ({first: {[id]: hidden}, second: {[id]: location}, third: {},
+                stranger: {[id]: {channelId: "missing"}}}),
+            getDiscoverableVoiceStateForUser: () => hidden,
+            getDiscoverableVoiceState: (guildId) => guildId === "second" ? location : hidden,
+            getVoiceStatesForChannel: () => occupants
+        },
+        PermissionStore: {can: (permission, channel) => channel.id !== "hidden" &&
+            (permission === 1n << 10n ? visible : permission === 1n << 20n && connect)}
+    };
+    const preferences = {roleId: null, favoriteRoleIds: [], excluded: {}, excludedCategories: {}};
+    const {adapter, render, timerCount} = mountPanel(stores, preferences, {
+        handleVoiceConnect: ({channel}) => calls.push(channel.id)
+    }, {activeView: "tracked", trackedUsers: {[id]: "Tracked"}}, needle => {
+        assert.equal(needle, "transitionTo -");
+        return pathname => calls.push(pathname);
+    });
+    const watched = () => find(render(), node => node.props?.id === "bomzhikhi-tracked-view");
+    assert.match(text(watched()), /Серверы с голосовыми данными Discord — 2 из 3Home, Remote/);
+    assert.match(text(watched()), /Remote \/ Stage/);
+    assert.doesNotMatch(text(watched()), /Unloaded|Hidden/);
+    assert.equal(timerCount(), 0);
+    const open = action(watched(), "Открыть канал «Stage» на сервере «Remote»");
+    const enter = action(watched(), "Войти в канал «Stage» на сервере «Remote»");
+    assert.equal(enter.props.disabled, false);
+    open.props.onClick();
+    enter.props.onClick();
+    assert.deepEqual(calls, ["/channels/second/stage", "stage"]);
+
+    connect = false;
+    assert.equal(adapter.joinTrackedChannel(id, "second", "stage"), false);
+    connect = true;
+    occupants = {...occupants, other: {userId: "other"}};
+    assert.equal(adapter.joinTrackedChannel(id, "second", "stage"), false);
+    visible = false;
+    open.props.onClick();
+    assert.match(text(watched()), /Не удалось открыть канал/);
+    assert.doesNotMatch(text(watched()), /Remote \/ Stage/);
+    visible = true;
+    location = undefined;
+    assert.equal(adapter.openTrackedChannel(id, "second", "stage"), false);
+    assert.equal(adapter.joinTrackedChannel(id, "second", "stage"), false);
+    assert.deepEqual(calls, ["/channels/second/stage", "stage"]);
 });
 
 test("the watchlist saves only unique IDs and fallback names, and compact mode is a global setting", () => {
@@ -967,7 +1116,7 @@ test("pausing channel refresh keeps rows and rosters in place while tracking sta
         cleanups.forEach(cleanup => cleanup?.());
         render();
         cleanups = runEffects();
-        assert.equal(flushFrames(), 1);
+        flushFrames();
     };
     const change = async (subscriptions, frames) => {
         for (const notify of subscriptions) notify();
@@ -1172,6 +1321,19 @@ test("timed channel refresh coalesces events, keeps access live and cancels sche
     assert.equal(handlers.channelRefreshSeconds, 12);
     occupants.push("two");
     await emit();
+    assert.equal(timerCount(), 1);
+    handlers.activeView = "tracked";
+    restart();
+    assert.equal(timerCount(), 0);
+    const readsBeforeTracking = reads;
+    occupants.push("three");
+    await emit();
+    advanceTime(24000);
+    assert.equal(flushFrames(), 0);
+    assert.equal(reads, readsBeforeTracking);
+    handlers.activeView = "channels";
+    restart();
+    assert.deepEqual(counts(), ["1"]);
     assert.equal(timerCount(), 1);
     cleanup.forEach(callback => callback?.());
     cleanup = [];
@@ -1387,7 +1549,11 @@ test("the guild picker follows Discord's sidebar order within favorites and sear
     };
     const {adapter, render} = mountPanel(stores, preferences, undefined, handlers);
     handlers.guildChoices = adapter.getGuildChoices();
-    const unsubscribe = adapter.subscribeGuild(() => { handlers.guildChoices = adapter.getGuildChoices(); });
+    let guildUpdates = 0;
+    const unsubscribe = adapter.subscribeGuild(() => {
+        guildUpdates++;
+        handlers.guildChoices = adapter.getGuildChoices();
+    });
     t.after(unsubscribe);
     find(render(), node => hasClass(node, "bomzhikhi-guild-button")).props.onClick();
     const ordered = () => findAll(render(), node => hasClass(node, "bomzhikhi-guild-option"))
@@ -1402,6 +1568,10 @@ test("the guild picker follows Discord's sidebar order within favorites and sear
     const search = () => find(render(), node => node.props?.["aria-label"] === "Поиск сервера");
     search().props.onChange({target: {value: "a"}});
     assert.deepEqual(ordered(), ["Beta", "Yankee", "Alpha"]);
+
+    for (const notify of listeners) notify();
+    await Promise.resolve();
+    assert.equal(guildUpdates, 0);
 
     flatIds = undefined;
     for (const notify of listeners) notify();
@@ -1587,6 +1757,75 @@ test("sidebar reveal waits for the target route and centers only the voice headi
     assert.equal(unsubscribeCount, 1);
     cancel();
     assert.equal(unsubscribeCount, 1);
+});
+
+test("the launcher floats when a banner covers it and stays in the sidebar behind a dialog", () => {
+    const banner = {};
+    const panelContent = {};
+    let hit = banner;
+    let modalOpen = false;
+    const app = {
+        append(element) {
+            element.parentNode = this;
+            element.nextElementSibling = null;
+        },
+        contains: element => element === channels,
+        querySelector: selector => selector === "#channels" ? channels : null
+    };
+    const sidebar = {parentElement: app};
+    const channels = {
+        parentElement: sidebar,
+        getClientRects: () => [{}],
+        closest: () => null,
+        before(element) {
+            element.parentNode = sidebar;
+            element.nextElementSibling = this;
+        }
+    };
+    const classes = new Set();
+    const launcher = {
+        classList: {
+            contains: name => classes.has(name),
+            toggle: (name, add) => add ? classes.add(name) : classes.delete(name)
+        },
+        contains: element => launcher === element,
+        getBoundingClientRect: () => ({left: 10, top: 20, width: 80, height: 40})
+    };
+    const document = {
+        getElementById: () => app,
+        querySelector: () => modalOpen ? {} : null,
+        elementFromPoint(x, y) {
+            assert.deepEqual([x, y], [50, 40]);
+            return hit;
+        }
+    };
+    const Plugin = vm.runInNewContext(fs.readFileSync(filename, "utf8") + "\nmodule.exports", {module: {}, document});
+    const plugin = Object.assign(new Plugin(), {
+        guildId: "guild", launcher, panelHost: {contains: element => element === panelContent}
+    });
+
+    plugin.placeElements();
+    assert.ok(classes.has("bomzhikhi-launcher-floating"));
+    assert.equal(launcher.parentNode, app);
+
+    modalOpen = true;
+    plugin.placeElements();
+    assert.ok(classes.has("bomzhikhi-launcher-floating"));
+
+    modalOpen = false;
+    hit = launcher;
+    plugin.placeElements();
+    assert.equal(launcher.nextElementSibling, channels);
+    assert.equal(classes.size, 0);
+
+    hit = panelContent;
+    plugin.placeElements();
+    assert.equal(classes.size, 0);
+
+    modalOpen = true;
+    hit = banner;
+    plugin.placeElements();
+    assert.equal(classes.size, 0);
 });
 
 test("an open panel keeps its host through empty guild state and app mount replacement", () => {
