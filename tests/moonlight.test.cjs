@@ -167,7 +167,7 @@ test("Moonlight loads the built extension, preserves its update setting and clea
 
     const controls = dialog.children[1].children;
     assert.equal(controls.filter(node => node.tagName === "label").length, 3);
-    const check = controls.find(node => node.tagName === "button");
+    const [check] = dialog.children[2].children;
     assert.equal(check.textContent, "Проверить при следующем запуске");
     assert.ok(controls.some(node => node.children[0]?.includes?.(manifest.version)));
     const [updateCheckbox] = controls[2].children;
@@ -201,7 +201,8 @@ test("Moonlight loads the built extension, preserves its update setting and clea
     rendered.props.onOpenSettings({currentTarget: launcher});
     const unmanaged = document.body.children.find(element => element.tagName === "dialog");
     assert.equal(unmanaged.children[1].children.filter(node => node.tagName === "label").length, 2);
-    assert.equal(unmanaged.children[1].children.some(node => node.tagName === "button"), false);
+    assert.equal(unmanaged.children[2].children.length, 1);
+    assert.equal(unmanaged.children[2].children[0].textContent, "Готово");
     const legacyControls = unmanaged.children[1].children.find(node => node.tagName === "details");
     assert.match(legacyControls.children[0].textContent, /ярлык Discord PTB/);
     assert.equal(legacyControls.children[1].children[0].checked, false);

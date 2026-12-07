@@ -139,6 +139,48 @@ function hasClass(node, value) {
     return node.props?.className?.split(" ").includes(value);
 }
 
+test("the empty tracking tab accepts a manual query only when the add form is submitted", () => {
+    const submitted = [];
+    const handlers = {
+        activeView: "tracked", trackedUsers: {},
+        onTrackByQuery(query) {
+            submitted.push(query);
+            if (query === "@anna") {
+                handlers.trackedUsers = {"1152889909363875900": "Анна"};
+                return {status: "added", name: "Анна"};
+            }
+            return {status: "not-found"};
+        },
+        onClose: () => assert.fail("Escape should close the form first")
+    };
+    const {render, runEffects} = mountPanel({}, {roleId: null, favoriteRoleIds: [], excluded: {}, excludedCategories: {}},
+        undefined, handlers);
+    const trigger = () => action(render(), "Добавить пользователя");
+    const form = () => find(render(), node => node.props?.id === "bomzhikhi-watch-add-form");
+    const input = () => find(form(), node => node.type === "input");
+    const type = value => input().props.onChange({target: {value}});
+    assert.equal(form().props.hidden, true);
+    trigger().props.onClick();
+    assert.equal(trigger().props["aria-expanded"], true);
+    type("@missing");
+    assert.deepEqual(submitted, []);
+    form().props.onSubmit({preventDefault() {}});
+    assert.equal(input().props["aria-invalid"], true);
+    assert.match(text(form()), /Имя не найдено/);
+    const dialog = find(render(), node => node.props?.role === "dialog");
+    dialog.props.onKeyDown({key: "Escape", nativeEvent: {}, preventDefault() {}, stopPropagation() {}});
+    assert.equal(form().props.hidden, true);
+    trigger().props.onClick();
+    assert.equal(input().props.value, "");
+    assert.equal(input().props["aria-invalid"], undefined);
+    type("@anna");
+    form().props.onSubmit({preventDefault() {}});
+    assert.deepEqual(submitted, ["@missing", "@anna"]);
+    assert.equal(form().props.hidden, true);
+    runEffects();
+    assert.match(text(render()), /Добавлено: Анна/);
+});
+
 function find(tree, predicate) {
     return findAll(tree, predicate)[0];
 }
@@ -916,9 +958,9 @@ test("tracked names survive leaving voice or losing server/channel visibility", 
         removeChangeListener: listener => listeners.delete(listener)
     };
     const channels = {
-        voice: {name: "Green room", type: 2, guild_id: "second"},
-        stage: {name: "Stage", type: 13, guild_id: "second"},
-        dm: {name: "Private", type: 3}
+        voice: {id: "voice", name: "Green room", type: 2, guild_id: "second"},
+        stage: {id: "stage", name: "Stage", type: 13, guild_id: "second"},
+        dm: {id: "dm", name: "Private", type: 3}
     };
     const stores = {
         SelectedGuildStore: {getGuildId: () => "guild"},
@@ -989,6 +1031,7 @@ test("tracking reads the cold local voice index and validates cross-server actio
     let occupants = {[id]: location};
     const hidden = {userId: id, channelId: "hidden", discoverable: true};
     const calls = [];
+    const reveals = [];
     const stores = {
         SelectedGuildStore: {getGuildId: () => "first"},
         ChannelStore: {getChannel: channelId => channels[channelId]},
@@ -1006,19 +1049,29 @@ test("tracking reads the cold local voice index and validates cross-server actio
     const preferences = {roleId: null, favoriteRoleIds: [], excluded: {}, excludedCategories: {}};
     const {adapter, render, timerCount} = mountPanel(stores, preferences, {
         handleVoiceConnect: ({channel}) => calls.push(channel.id)
-    }, {activeView: "tracked", trackedUsers: {[id]: "Tracked"}}, needle => {
+    }, {activeView: "tracked", trackedUsers: {[id]: "Tracked"},
+        onRevealSidebar: (channelId, previousPath, guildId) => reveals.push([guildId, channelId])}, needle => {
         assert.equal(needle, "transitionTo -");
         return pathname => calls.push(pathname);
     });
     const watched = () => find(render(), node => node.props?.id === "bomzhikhi-tracked-view");
-    assert.match(text(watched()), /Серверы с голосовыми данными Discord — 2 из 3Home, Remote/);
+    assert.equal(text(find(watched(), node => node.type === "summary")), "Данные серверов —/3");
     assert.match(text(watched()), /Remote \/ Stage/);
     assert.doesNotMatch(text(watched()), /Unloaded|Hidden/);
     assert.equal(timerCount(), 0);
     const open = action(watched(), "Открыть канал «Stage» на сервере «Remote»");
     const enter = action(watched(), "Войти в канал «Stage» на сервере «Remote»");
+    const remove = action(watched(), "Перестать отслеживать: Tracked");
+    for (const button of [open, enter, remove]) {
+        assert.equal(button.props.title, button.props["aria-label"]);
+        assert.equal(find(button, node => node.type === "svg")?.props["aria-hidden"], true);
+        assert.equal(text(button), "");
+    }
     assert.equal(enter.props.disabled, false);
     open.props.onClick();
+    assert.deepEqual(calls, ["/channels/second/stage"]);
+    assert.deepEqual(reveals, [["second", "stage"]]);
+    enter.props.onClick();
     enter.props.onClick();
     assert.deepEqual(calls, ["/channels/second/stage", "stage"]);
 
@@ -1036,6 +1089,92 @@ test("tracking reads the cold local voice index and validates cross-server actio
     assert.equal(adapter.openTrackedChannel(id, "second", "stage"), false);
     assert.equal(adapter.joinTrackedChannel(id, "second", "stage"), false);
     assert.deepEqual(calls, ["/channels/second/stage", "stage"]);
+    assert.deepEqual(reveals, [["second", "stage"]]);
+});
+
+test("server data checks include locally visible empty rooms and can find a tracked user from a room roster", () => {
+    const id = "1152889909363875900";
+    const guilds = Object.fromEntries(Array.from({length: 32}, (_, i) => [
+        `guild${i}`, {id: `guild${i}`, name: `Server ${i}`}
+    ]));
+    const rooms = Object.fromEntries(Object.keys(guilds).map((guildId, i) => [
+        `voice${i}`, {id: `voice${i}`, guild_id: guildId, name: `Room ${i}`, type: i === 29 ? 13 : 2}
+    ]));
+    const index = Object.fromEntries(Object.keys(guilds).map((guildId, i) => [
+        guildId, i < 10 ? {other: {channelId: `voice${i}`, discoverable: true}} : {}
+    ]));
+    const stageLocation = {userId: id, channelId: "voice29", discoverable: true};
+    const rosterReads = [];
+    const calls = [];
+    let newlyLoaded = false;
+    let stageRoster = {};
+    let rosterUnavailable = false;
+    const stores = {
+        GuildStore: {getGuilds: () => guilds},
+        ChannelStore: {
+            getChannel: channelId => rooms[channelId],
+            getMutableGuildChannelsForGuild: guildId => {
+                const i = Number(guildId.slice(5));
+                if (i === 30 && !newlyLoaded) return {};
+                return {[`voice${i}`]: rooms[`voice${i}`]};
+            }
+        },
+        PermissionStore: {can: (_, room) => room.id !== "voice31"},
+        VoiceStateStore: {
+            getAllVoiceStates: () => index,
+            getVoiceStatesForChannel(channelId) {
+                if (rosterUnavailable) throw Error("Roster temporarily unavailable");
+                rosterReads.push(channelId);
+                return channelId === "voice29" ? stageRoster : {};
+            }
+        }
+    };
+    const preferences = {roleId: null, favoriteRoleIds: [], excluded: {}, excludedCategories: {}};
+    const {adapter, render, runEffects, flushFrames} = mountPanel(stores, preferences, null,
+        {activeView: "tracked", trackedUsers: {[id]: "Tracked"}}, () => path => calls.push(path));
+    const coverage = () => text(find(render(), node => node.type === "summary"));
+    const refresh = () => action(render(), "Обновить данные серверов");
+    const status = () => text(find(render(), node => hasClass(node, "bomzhikhi-refresh-feedback")));
+    assert.equal(coverage(), "Данные серверов —/32");
+    assert.equal(rosterReads.length, 0);
+    runEffects();
+    while (flushFrames()) {}
+    assert.equal(coverage(), "Данные серверов 30/32");
+    assert.match(text(render()), /Не найден в доступных голосовых данных/);
+    assert.equal(rosterReads.length, 30);
+
+    stageRoster = {[id]: stageLocation};
+    newlyLoaded = true;
+    refresh().props.onClick();
+    refresh().props.onClick();
+    assert.match(status(), /Проверяем/);
+    while (flushFrames()) {}
+    assert.equal(coverage(), "Данные серверов 31/32");
+    assert.match(status(), /Данные клиента проверены/);
+    assert.match(text(render()), /Server 29 \/ Room 29/);
+    assert.equal(rosterReads.includes("voice31"), false);
+    const open = action(render(), "Открыть канал «Room 29» на сервере «Server 29»");
+    open.props.onClick();
+    assert.deepEqual(calls, ["/channels/guild29/voice29"]);
+
+    index.guild29[id] = {...stageLocation, discoverable: false};
+    assert.equal(adapter.openTrackedChannel(id, "guild29", "voice29"), false);
+    refresh().props.onClick();
+    assert.match(status(), /Проверяем/);
+    while (flushFrames()) {}
+    assert.equal(coverage(), "Данные серверов 31/32");
+    assert.match(status(), /Данные клиента проверены/);
+    assert.match(text(render()), /Не найден в доступных голосовых данных/);
+    assert.doesNotMatch(text(render()), /Room 29/);
+
+    rosterUnavailable = true;
+    refresh().props.onClick();
+    while (flushFrames()) {}
+    assert.match(status(), /Не удалось завершить проверку/);
+    rosterUnavailable = false;
+    refresh().props.onClick();
+    while (flushFrames()) {}
+    assert.match(status(), /Данные клиента проверены/);
 });
 
 test("the watchlist saves only unique IDs and fallback names, and compact mode is a global setting", () => {
@@ -1764,6 +1903,7 @@ test("the launcher floats when a banner covers it and stays in the sidebar behin
     const panelContent = {};
     let hit = banner;
     let modalOpen = false;
+    let sidebarMeasurements = 0;
     const app = {
         append(element) {
             element.parentNode = this;
@@ -1775,7 +1915,7 @@ test("the launcher floats when a banner covers it and stays in the sidebar behin
     const sidebar = {parentElement: app};
     const channels = {
         parentElement: sidebar,
-        getClientRects: () => [{}],
+        getClientRects() { sidebarMeasurements++; return [{}]; },
         closest: () => null,
         before(element) {
             element.parentNode = sidebar;
@@ -1784,6 +1924,7 @@ test("the launcher floats when a banner covers it and stays in the sidebar behin
     };
     const classes = new Set();
     const launcher = {
+        get isConnected() { return Boolean(this.parentNode); },
         classList: {
             contains: name => classes.has(name),
             toggle: (name, add) => add ? classes.add(name) : classes.delete(name)
@@ -1823,9 +1964,11 @@ test("the launcher floats when a banner covers it and stays in the sidebar behin
     assert.equal(classes.size, 0);
 
     modalOpen = true;
+    const sidebarMeasurementsBeforeModal = sidebarMeasurements;
     hit = banner;
     plugin.placeElements();
     assert.equal(classes.size, 0);
+    assert.equal(sidebarMeasurements, sidebarMeasurementsBeforeModal);
 });
 
 test("an open panel keeps its host through empty guild state and app mount replacement", () => {
@@ -1956,4 +2099,48 @@ test("Discord profile buttons use participant context and restore focus without 
 
     const unavailable = mountPanel(stores, preferences);
     assert.equal(await unavailable.adapter.openMemberProfile(member), false);
+});
+
+test("profile cache updates only refresh tracking when a watched display name changes", async t => {
+    const id = "1152889909363875900";
+    const userListeners = new Set();
+    let cachedUser = {username: "Участник"};
+    let indexReads = 0;
+    const stores = {
+        SelectedGuildStore: {getGuildId: () => "guild"},
+        GuildStore: {getGuilds: () => ({guild: {id: "guild", name: "Server"}})},
+        UserStore: {
+            getCurrentUser: () => ({id: "self"}),
+            getUser: key => key === id ? cachedUser : null,
+            addChangeListener: listener => userListeners.add(listener),
+            removeChangeListener: listener => userListeners.delete(listener)
+        },
+        VoiceStateStore: {getAllVoiceStates: () => (++indexReads, {})}
+    };
+    const preferences = {roleId: null, favoriteRoleIds: [], excluded: {}, excludedCategories: {}};
+    const emitProfileUpdate = () => {
+        for (const notify of userListeners) notify();
+    };
+    const {render, runEffects, flushFrames} = mountPanel(
+        stores, preferences, {openUserProfileModal: emitProfileUpdate},
+        {activeView: "tracked", trackedUsers: {[id]: "Участник"}}
+    );
+    let cleanups = runEffects();
+    t.after(() => cleanups.forEach(cleanup => cleanup?.()));
+
+    flushFrames();
+    cleanups.forEach(cleanup => cleanup?.());
+    const profile = action(render(), "Открыть профиль Discord: Участник");
+    cleanups = runEffects();
+    const initialReads = indexReads;
+    cachedUser = {...cachedUser, avatar: "new-avatar"};
+    await profile.props.onClick({stopPropagation() {}, currentTarget: {}});
+    assert.equal(flushFrames(), 0);
+    assert.equal(indexReads, initialReads);
+
+    cachedUser = {...cachedUser, globalName: "Новое имя"};
+    emitProfileUpdate();
+    await Promise.resolve();
+    assert.equal(flushFrames(), 1);
+    assert.ok(action(render(), "Открыть профиль Discord: Новое имя"));
 });

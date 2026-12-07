@@ -117,11 +117,17 @@ try {
         Assert-QA ($manifest.settings.automaticPluginUpdates.default -eq $true) 'bundled extension does not expose update preferences'
         $upgradedConfig = Get-Content -Raw -LiteralPath $configPath | ConvertFrom-Json
         Assert-QA ($upgradedConfig.extensions.bomzhikhi.config.ptbLauncherUpdates -eq $true) 'upgrade did not expose launcher-managed updates'
-        $upgradedOptions = $upgradedConfig.extensions.bomzhikhi.config
-        $upgradedOptions.PSObject.Properties.Remove('ptbLauncherUpdates')
         if ($config.extensions.bomzhikhi -is [bool]) {
-            Assert-QA (-not @($upgradedOptions.PSObject.Properties).Count) 'upgrade added unexpected extension options'
-            $upgradedConfig.extensions.bomzhikhi = $upgradedConfig.extensions.bomzhikhi.enabled
+            $config.extensions.bomzhikhi = [pscustomobject]@{enabled=$config.extensions.bomzhikhi}
+        }
+        $expectedExtension = $config.extensions.bomzhikhi
+        if (-not $expectedExtension.PSObject.Properties['config']) {
+            $expectedExtension | Add-Member -NotePropertyName config -NotePropertyValue ([pscustomobject]@{})
+        }
+        if ($expectedExtension.config.PSObject.Properties['ptbLauncherUpdates']) {
+            $expectedExtension.config.ptbLauncherUpdates = $true
+        } else {
+            $expectedExtension.config | Add-Member -NotePropertyName ptbLauncherUpdates -NotePropertyValue $true
         }
         Assert-QA ((ConvertTo-Json -Depth 10 -InputObject $upgradedConfig) -ceq (ConvertTo-Json -Depth 10 -InputObject $config)) 'upgrade changed settings beyond the launcher marker'
         Assert-QA ((Get-ManagedFingerprint $stockAndProfile) -ceq $beforeUpgrade) 'upgrading changed the PTB bootstrap or user data'

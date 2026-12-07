@@ -65,13 +65,26 @@ const css = `
         padding: 16px;
         font: 16px var(--font-primary, sans-serif);
     }
+    .bomzhikhi-moonlight-settings {
+        box-sizing: border-box;
+        width: fit-content;
+        max-width: min(380px, calc(100vw - 24px));
+        max-height: calc(100vh - 24px);
+        max-height: calc(100dvh - 24px);
+        overflow: auto;
+        overflow-wrap: anywhere;
+        font-size: 14px;
+        padding: 12px 14px;
+    }
     .bomzhikhi-moonlight-settings::backdrop { background: rgb(0 0 0 / 55%); }
-    .bomzhikhi-moonlight-settings h2 { font-size: 18px; margin: 0 0 14px; }
-    .bomzhikhi-moonlight-settings label { display: flex; gap: 8px; margin: 10px 0; }
-    .bomzhikhi-moonlight-settings p { margin: 0 0 10px 24px; color: var(--text-muted, #b5bac1); font-size: 13px; }
+    .bomzhikhi-moonlight-settings h2 { font-size: 18px; margin: 0 0 8px; }
+    .bomzhikhi-moonlight-settings label { display: flex; gap: 8px; margin: 6px 0; }
+    .bomzhikhi-moonlight-settings input { flex: none; }
+    .bomzhikhi-moonlight-settings p { margin: 0 0 6px 24px; color: var(--text-muted, #b5bac1); font-size: 13px; }
+    .bomzhikhi-moonlight-settings footer { display: flex; flex-wrap: wrap; justify-content: end; gap: 6px; margin-top: 8px; }
     .bomzhikhi-moonlight-settings button {
         background: var(--brand-500, #5865f2); border-radius: 5px; color: #fff;
-        cursor: pointer; display: block; margin: 16px 0 0 auto; padding: 6px 14px;
+        cursor: pointer; min-width: 0; padding: 6px 10px;
     }
     .bomzhikhi-moonlight-toast {
         position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%); z-index: 10000;
@@ -128,16 +141,16 @@ function buildSettingsPanel({settings, onChange}, showToast) {
     }, updateControls);
     const note = document.createElement("p");
     note.id = "bomzhikhi-ptb-update-note";
-    note.textContent = "Проверка выполняется, когда вы открываете закрытый клиент через ярлык «Discord PTB с Бомжихами». Discord обновляется отдельно.";
+    note.textContent = "После полного выхода из PTB откройте ярлык «Discord PTB с Бомжихами».";
     updates.setAttribute("aria-describedby", note.id);
     updateControls.append(note);
     panel.append(version);
     if (!hasLauncher) {
         const upgrade = document.createElement("p");
-        upgrade.textContent = "Эта настройка действует для комплекта Бомжих для Windows. Чтобы добавить разовую проверку, обновите ярлык из последнего комплекта PTB.";
+        upgrade.textContent = "Для разовой проверки обновите ярлык из последнего комплекта PTB.";
         updateControls.append(upgrade);
         panel.append(updateControls);
-        return panel;
+        return {panel};
     }
     const check = document.createElement("button");
     check.type = "button";
@@ -155,8 +168,7 @@ function buildSettingsPanel({settings, onChange}, showToast) {
         }
     };
     check.setAttribute("aria-describedby", note.id);
-    panel.append(check);
-    return panel;
+    return {panel, check};
 }
 
 function createBdApi(ReactDOM) {
@@ -166,7 +178,7 @@ function createBdApi(ReactDOM) {
     let toastTimer;
     const UI = {
         buildSettingsPanel: config => buildSettingsPanel(config, UI.showToast),
-        showConfirmationModal(title, content, {confirmText}) {
+        showConfirmationModal(title, {panel, check}, {confirmText}) {
             settingsModal?.close();
             const dialog = document.createElement("dialog");
             dialog.className = "bomzhikhi-moonlight-settings";
@@ -178,7 +190,10 @@ function createBdApi(ReactDOM) {
             button.type = "button";
             button.textContent = confirmText;
             button.onclick = () => dialog.close();
-            dialog.append(heading, content, button);
+            const footer = document.createElement("footer");
+            if (check) footer.append(check);
+            footer.append(button);
+            dialog.append(heading, panel, footer);
             dialog.addEventListener("close", () => {
                 dialog.remove();
                 if (settingsModal === dialog) settingsModal = null;
