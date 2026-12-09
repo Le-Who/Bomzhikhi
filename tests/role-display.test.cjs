@@ -2510,3 +2510,72 @@ test("category labels follow in-place store edits, checkbox changes and lost acc
     } finally {cleanup.forEach(cb=>cb?.());}
     toggle(false);const before=reads;assert.equal(options().size,0);render();assert.equal(reads,before);
 });
+
+test("role changed between render and subscription is shown without waiting for another edit", async () => {
+    let name = "Before";
+    const listeners = new Set();
+    const roleStore = {getSortedRoles: () => [{id: "r", name}],
+        addChangeListener: fn => listeners.add(fn), removeChangeListener: fn => listeners.delete(fn)};
+    const {render, runEffects, flushFrames} = mountPanel(
+        {SelectedGuildStore: {getGuildId: () => "guild"}, GuildRoleStore: roleStore},
+        {roleId: "r", favoriteRoleIds: [], excluded: {}, excludedCategories: {}});
+    const selectedName = () => text(find(render(), node => node.props?.id === "bomzhikhi-role-selection"));
+    assert.equal(selectedName(), "Before");
+    name = "After";
+    const cleanup = runEffects();
+    listeners.forEach(fn => fn()); // same new payload, already observed while subscribing
+    await Promise.resolve();
+    assert.equal(flushFrames(), 1);
+    assert.equal(selectedName(), "After");
+    listeners.forEach(fn => fn());
+    await Promise.resolve();
+    assert.equal(flushFrames(), 0);
+    cleanup.forEach(stop => stop?.());
+});
+
+test("the custom interval confirms ordinary Enter, not invalid input or IME composition", () => {
+    const writes = [];
+    const {render} = mountPanel({}, {excluded: {}, excludedCategories: {}, favoriteRoleIds: []}, null, {
+        channelRefreshSeconds: 5, onChannelRefreshSeconds: value => writes.push(value)
+    });
+    const control = label => find(render(), n => n.props?.["aria-label"] === label);
+    const field = () => control("Интервал в секундах");
+    const open = () => control("Интервал автообновления списка").props.onChange({target: {value: "custom"}});
+    open();
+    const events = [];
+    const target = {value: "2.5",
+        reportValidity() { events.push("validate"); return this.value === "12"; },
+        blur() { events.push("blur"); field().props.onBlur({target: this}); }};
+    const enter = isComposing => field().props.onKeyDown({key: "Enter", nativeEvent: {isComposing},
+        currentTarget: target, preventDefault: () => events.push("prevent")});
+    enter(false);
+    assert.deepEqual(events.splice(0), ["prevent", "validate"]);
+    target.value = "12";
+    enter(true);
+    assert.deepEqual(events, []);
+    enter(false);
+    assert.deepEqual(writes, [12]);
+    assert.deepEqual(events, ["prevent", "validate", "blur"]);
+    open();
+    field().props.onBlur({target: {value: "2.0000000000000001"}});
+    assert.deepEqual(writes, [12], "a fractional decimal must not be rounded to a different saved interval");
+});
+
+test("category changed before the filter subscribed is corrected, but unchanged controls stay still", () => {
+    for (const mutate of [false, true]) {
+        let name = "Original";
+        const {render, runEffects, stateWrites} = mountPanel({
+            SelectedGuildStore: {getGuildId: () => "guild"},
+            GuildChannelStore: {getChannels: () => ({4: [{channel: {id: "4", type: 4, name, guild_id: "guild"}}]})},
+            PermissionStore: {can: () => true}
+        }, {favoriteRoleIds: [], excluded: {}, excludedCategories: {}});
+        find(render(), n => hasClass(n, "bomzhikhi-category-exclusions")).props.onToggle({currentTarget: {open: true}});
+        const label = () => text(find(render(), n => hasClass(n, "bomzhikhi-category-label")));
+        assert.equal(label(), "Original");
+        if (mutate) name = "Renamed";
+        const writes = stateWrites(), cleanup = runEffects();
+        assert.equal(stateWrites() - writes, Number(mutate));
+        assert.equal(label(), name);
+        cleanup.forEach(cancel => cancel?.());
+    }
+});

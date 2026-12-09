@@ -31,6 +31,16 @@ const MAX_CHANNEL_REFRESH_SECONDS = Math.floor(2147483647 / 1000);
 function isChannelRefreshInterval(value) {
     return Number.isInteger(value) && value >= 0 && value <= MAX_CHANNEL_REFRESH_SECONDS;
 }
+function customRefreshSeconds(text) {
+    const seconds = Number(text);
+    if (seconds <= 0 || !isChannelRefreshInterval(seconds)) return;
+    const parts = /^(\d*)(?:\.(\d*))?(?:e([+-]?\d+))?$/i.exec(text);
+    if (!parts) return;
+    const [, whole, fraction = "", exponent = "0"] = parts;
+    // A rounded Number can look integral. In decimal notation only trailing zeroes may cross the point.
+    const fractionalDigits = fraction.length - Number(exponent);
+    if (fractionalDigits <= 0 || !/[1-9]/.test((whole + fraction).slice(-fractionalDigits))) return seconds;
+}
 const normalizeChannelSort = value =>
     typeof value === "string" && Object.hasOwn(CHANNEL_SORTS, value) ? value : "availability";
 // The embedded build omits @addon-only blocks used by BetterDiscord and Moonlight.
@@ -407,10 +417,8 @@ function createDiscordAdapter(api) {
         }
         if (!knownCounts.size) return roles;
 
-        return [...roles].sort((a, b) => {
-            if (a.id === guildId || b.id === guildId) return Number(b.id === guildId) - Number(a.id === guildId);
-            return (knownCounts.get(b.id) ?? -1) - (knownCounts.get(a.id) ?? -1);
-        });
+        const ranked = roles.map(role => [role.id === guildId ? Infinity : knownCounts.get(role.id) ?? -1, role]);
+        return ranked.sort((a, b) => b[0] - a[0]).map(([, role]) => role);
     }
 
     async function requestRoleMemberCounts(guildId) {
@@ -774,14 +782,20 @@ function createDiscordAdapter(api) {
         };
     }
 
-    function subscribeDistinct(stores, read, listener) {
-        let previous = read();
-        return subscribe(stores, () => {
+    function subscribeDistinct(stores, read, listener, rendered) {
+        let previous = rendered ?? read();
+        const check = () => {
             const next = read();
             if (next === previous) return;
             previous = next;
             listener();
-        });
+        };
+        const unsubscribe = subscribe(stores, check);
+        if (rendered !== undefined) {
+            // A store may change while registering the listener; compare once it is attached.
+            try { check(); } catch (error) { unsubscribe(); throw error; }
+        }
+        return unsubscribe;
     }
 
     return {
@@ -852,8 +866,8 @@ function createDiscordAdapter(api) {
         subscribeChannelAccess(listener) {
             return subscribe([permissions, channels, guildChannels], listener);
         },
-        subscribeRoles(listener) {
-            return subscribeDistinct([guildRoles], () => JSON.stringify(getRoles(getGuildId())), listener);
+        subscribeRoles(listener, rendered) {
+            return subscribeDistinct([guildRoles], () => JSON.stringify(getRoles(getGuildId())), listener, rendered);
         },
         subscribeRoleCounts(listener) {
             return subscribe([guildRoleMemberCounts], listener);
@@ -1998,9 +2012,10 @@ function createPanel(api, adapter, React = api.React) {
         const excludedIds = useMemo(() => new Set(JSON.parse(excludedKey)), [excludedKey]);
         const excludedCategoryIds = useMemo(() => new Set(JSON.parse(excludedCategoryKey)), [excludedCategoryKey]);
         const pickerOpen = roleQuery !== null;
-        const roles = useMemo(() => {
+        const [roles, renderedRoles] = useMemo(() => {
+            const rawRoles = adapter.getRoles(guildId);
             const names = new Map();
-            const items = adapter.getRoles(guildId).map(role => {
+            const items = rawRoles.map(role => {
                 const searchName = normalizeRoleName(role.name);
                 const searchEmoji = normalizeRoleName(role.unicodeEmoji);
                 const name = searchName ? trimRolePadding(role.name) : "";
@@ -2013,10 +2028,11 @@ function createPanel(api, adapter, React = api.React) {
                 names.set(nameKey, (names.get(nameKey) ?? 0) + 1);
                 return { ...role, searchName, searchEmoji, nameKey, label, iconUrl };
             });
-            return items.map(role => ({
+            const choices = items.map(role => ({
                 ...role,
                 showId: !role.nameKey || names.get(role.nameKey) > 1
             }));
+            return [choices, JSON.stringify(rawRoles)];
         }, [guildId, roleRevision, manualRefresh]);
         const selectedRole = roles.find(role => role.id === roleId);
         const searchRoleId = browseOccupied ? null : selectedRole?.id ?? null;
@@ -2150,7 +2166,8 @@ function createPanel(api, adapter, React = api.React) {
                 !liveRefresh && visible.map(({id, categoryId, category}) => [id, categoryId, category]),
                 categoriesOpen && categories
             ]);
-            let accessProjection = projectAccess(matchingChannels, categories.filter(category => !category.unavailable));
+            let latestCategories = categories.filter(category => !category.unavailable);
+            let accessProjection = projectAccess(matchingChannels, latestCategories);
             const queueFrame = () => {
                 if (frame !== null) return;
                 frame = window.requestAnimationFrame(() => {
@@ -2166,15 +2183,15 @@ function createPanel(api, adapter, React = api.React) {
                             latestChannelResults = results;
                             setChannelUpdate({read: readChannels, results});
                             if (timedRefresh && !refreshAccess) {
-                                accessProjection = projectAccess(results, categories.filter(category => !category.unavailable));
+                                accessProjection = projectAccess(results, latestCategories);
                             }
                         }
                     }
                     if (refreshAccess) {
                         refreshAccess = false;
                         const visible = liveRefresh ? [] : adapter.keepVisibleChannels(guildId, latestChannelResults);
-                        const available = categoriesOpen ? adapter.getCategories(guildId) : [];
-                        const next = projectAccess(visible, available);
+                        latestCategories = categoriesOpen ? adapter.getCategories(guildId) : [];
+                        const next = projectAccess(visible, latestCategories);
                         if (next !== accessProjection) {
                             captureScroll();
                             accessProjection = next;
@@ -2211,10 +2228,20 @@ function createPanel(api, adapter, React = api.React) {
                     queueFrame();
                 }
             }) : null;
+            if (categoriesOpen) {
+                // The visible catalog may have changed between rendering the controls and subscribing.
+                const current = adapter.getCategories(guildId);
+                if (current.length !== latestCategories.length || current.some(({id, name}, i) =>
+                    id !== latestCategories[i].id || name !== latestCategories[i].name)) {
+                    latestCategories = current;
+                    accessProjection = projectAccess(matchingChannels, current);
+                    setAccessRevision(value => value + 1);
+                }
+            }
             const unsubscribeRoles = adapter.subscribeRoles(() => {
                 refreshRoles = true;
                 queueFrame();
-            });
+            }, renderedRoles);
             if (rolesChangedWhileHidden.current) {
                 rolesChangedWhileHidden.current = false;
                 refreshRoles = true;
@@ -2417,10 +2444,14 @@ function createPanel(api, adapter, React = api.React) {
             setManualRefresh(current => current + 1);
         };
 
-        const saveCustomRefreshInterval = value => {
-            const seconds = Number(value);
+        const saveCustomRefreshInterval = field => {
+            const seconds = customRefreshSeconds(field.value);
             setRefreshIntervalDraft(null);
-            if (seconds > 0 && isChannelRefreshInterval(seconds)) onChannelRefreshSeconds(seconds);
+            if (seconds !== undefined) onChannelRefreshSeconds(seconds);
+            else if (field.value || field.validity?.badInput) api.UI?.showToast?.(
+                `Интервал не изменён. Введите целое число секунд от 1 до ${MAX_CHANNEL_REFRESH_SECONDS} или выберите «Сразу».`,
+                {type: "error"}
+            );
         };
 
         const handlePickerKeys = event => pickerKeys(event, searchRef, rolePickerRef,
@@ -2885,11 +2916,11 @@ function createPanel(api, adapter, React = api.React) {
                         autoFocus: refreshIntervalDraft !== null,
                         value: refreshIntervalDraft ?? String(channelRefreshSeconds),
                         onChange: event => setRefreshIntervalDraft(event.target.value),
-                        onBlur: event => saveCustomRefreshInterval(event.target.value),
+                        onBlur: event => saveCustomRefreshInterval(event.target),
                         onKeyDown: event => {
-                            if (event.key === "Enter") {
+                            if (event.key === "Enter" && !event.nativeEvent?.isComposing) {
                                 event.preventDefault();
-                                event.currentTarget.blur();
+                                if (event.currentTarget.reportValidity()) event.currentTarget.blur();
                             }
                         }
                     })),

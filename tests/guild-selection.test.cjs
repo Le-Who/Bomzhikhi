@@ -66,3 +66,18 @@ test("shared store bursts stay distinct; stopping one subscription cancels its q
     role = "Retired"; burst(); roleOff(); assert.equal(listeners.size, 0);
     await Promise.resolve(); assert.deepEqual(calls, [[]]);
 });
+
+test("role count ordering keeps equal and unknown roles stable; unusable counts return the original array", () => {
+    const reads = [], roles = ["x", "u", "g", "z", "x", "g", "y"].map((id, i) => ({id, i}));
+    let values = [undefined, undefined, 9, -1, undefined, 0, "1"];
+    const counts = new Proxy({}, {get(_, id) { reads.push(id); return values.shift(); }});
+    const adapter = make({Webpack: {getStore: name => name === "GuildRoleMemberCountStore"
+        ? {getRoleMemberCount: () => counts} : undefined, getByKeys: () => undefined}});
+    assert.equal(adapter.sortRolesByMembership("g", roles), roles);
+    reads.length = 0;
+    values = [0, null, 0, 5, 5, null, 0];
+    const sorted = adapter.sortRolesByMembership("g", roles);
+    assert.notEqual(sorted, roles);
+    assert.deepEqual(reads, roles.map(r => r.id), "one count read per input role, even for duplicate IDs");
+    [2, 5, 0, 3, 4, 6, 1].forEach((source, i) => assert.equal(sorted[i], roles[source]));
+});
