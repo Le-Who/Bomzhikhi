@@ -263,3 +263,31 @@ test("the selectable role is verified afresh without building unrelated presenta
     assert.equal(session.disk.get("guildPreferences").alpha.roleId, "1002");
     assert.deepEqual(session.messages, []);
 });
+
+test("retired panel controls do not affect a replacement window or a later visit to the same guild", () => {
+    const s = userSession(), c = s.open(), p = c.plugin, effects = [];
+    p.placeElements = () => {};
+    p.closePanel = () => effects.push("close");
+    p.openSettings = () => effects.push("settings");
+    p.revealSidebar = guild => { effects.push("reveal:" + guild); };
+    p.activeView = "channels";
+    p.renderPanel();
+    const original = c.props();
+    p.panelMount = {...p.panelMount};
+    p.renderPanel();
+    original.onClose();
+    original.onOpenSettings({});
+    original.onViewChange("tracked");
+    original.onRevealSidebar("channel", "old path", "alpha");
+    assert.equal(original.onBrowseGuild("alpha"), false);
+    assert.deepEqual(effects, []);
+    assert.equal(p.activeView, "channels");
+    const firstVisit = c.props();
+    s.guild("beta"); p.updateGuild();
+    firstVisit.onRevealSidebar("channel", "original path", "beta"); // navigation completed in the same window
+    s.guild("alpha"); p.updateGuild();
+    firstVisit.onClose(); firstVisit.onOpenSettings({});
+    assert.deepEqual(effects, ["reveal:beta"]);
+    c.props().onOpenSettings({}); c.props().onClose();
+    assert.deepEqual(effects, ["reveal:beta", "settings", "close"]);
+});

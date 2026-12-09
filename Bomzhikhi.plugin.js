@@ -721,14 +721,14 @@ function createDiscordAdapter(api) {
         return request !== false;
     }
 
-    function navigateToChannel(guildId, channelId) {
+    function navigateToChannel(guildId, channelId, canAct) {
         if (!isFunction(transitionToChannelPath)) {
             const navigation = webpack.getByKeys?.("transitionTo", "replaceWith", "getHistory", {searchExports: true});
             transitionToChannelPath = isFunction(navigation?.transitionTo)
                 ? navigation.transitionTo.bind(navigation)
                 : webpack.getByStrings?.("transitionTo -", {searchExports: true});
         }
-        if (!isFunction(transitionToChannelPath)) return false;
+        if (!isFunction(transitionToChannelPath) || (canAct && !canAct())) return false;
         return transitionToChannelPath(`/channels/${encodeURIComponent(guildId)}/${encodeURIComponent(channelId)}`) !== false;
     }
 
@@ -835,6 +835,7 @@ function createDiscordAdapter(api) {
         getGuildChoices,
         getCurrentUserId,
         getRoomSession,
+        isCurrentRoomSession: owner => Boolean(owner && owner === ordinaryOwner),
         browseGuild,
         resetBrowsedGuild() { browsedGuildId = null; },
         getProblem,
@@ -950,24 +951,24 @@ function createDiscordAdapter(api) {
                 return false;
             }
         },
-        openTrackedChannel(userId, guildId, channelId) {
+        openTrackedChannel(userId, guildId, channelId, canAct) {
             try {
-                return Boolean(getCurrentTrackedChannel(userId, guildId, channelId)) && navigateToChannel(guildId, channelId);
+                return Boolean(getCurrentTrackedChannel(userId, guildId, channelId)) && navigateToChannel(guildId, channelId, canAct);
             } catch {
                 return false;
             }
         },
-        joinTrackedChannel(userId, guildId, channelId) {
+        joinTrackedChannel(userId, guildId, channelId, canAct) {
             try {
                 const channel = getCurrentTrackedChannel(userId, guildId, channelId);
                 if (!channel || selectedChannel?.getVoiceChannelId?.() === channelId ||
-                    !canJoinTrackedChannel(channel, channelId)) return false;
-                return connectToVoice(channel);
+                    !canJoinTrackedChannel(channel, channelId) || (canAct && !canAct())) return false;
+                return connectToVoice(channel, canAct);
             } catch {
                 return false;
             }
         },
-        async openMemberProfile(userId, {guildId, channelId, onModalClose} = {}) {
+        async openMemberProfile(userId, {guildId, channelId, onModalClose, canAct} = {}) {
             if (!isDiscordUserId(userId)) return false;
             try {
                 const membership = guilds?.getGuilds?.();
@@ -988,7 +989,7 @@ function createDiscordAdapter(api) {
                         ? profiles.openUserProfileModal.bind(profiles)
                         : webpack.getByStrings?.('type:"USER_PROFILE_MODAL_OPEN"', {searchExports: true});
                 }
-                if (!isFunction(openUserProfileModal)) return false;
+                if (!isFunction(openUserProfileModal) || (canAct && !canAct())) return false;
                 return await openUserProfileModal({userId, guildId, channelId, onModalClose}) !== false;
             } catch {
                 return false;
@@ -1812,25 +1813,29 @@ function createPanel(api, adapter, React = api.React) {
         slot.current = {token, inScope};
         return () => slot.current?.token === token && slot.current.inScope();
     }
+    const profileNode = (node, scoped) => node && (scoped && typeof WeakRef === "function" ? new WeakRef(node) : {deref: () => node});
+    async function showMemberProfile(id, guildId, channelId, button, panel, canAct, current) {
+        const opened = await adapter.openMemberProfile(id, {
+            guildId, channelId, canAct, onModalClose: () => window.requestAnimationFrame(() => {
+                const target = button.deref();
+                if (target?.isConnected && (!current || current())) target.focus({preventScroll: true});
+            })
+        });
+        if (!opened && panel?.deref()?.isConnected && (!current || current())) api.UI?.showToast?.("Не удалось открыть профиль в Discord.", {type: "error"});
+    }
     const renderMemberIdentity = ({id, name, self, camera, stream, mute, deaf}, contextGuildId, contextChannelId, canAct, profileFeedback) =>
         h("span", {className: "bomzhikhi-member-identity"},
         isDiscordUserId(id) ? h("button", {
             type: "button", className: "bomzhikhi-member-name bomzhikhi-member-open",
             "aria-label": `Открыть профиль Discord: ${name}`, "aria-haspopup": "dialog",
             title: "Открыть профиль в Discord",
-            onClick: async event => {
+            onClick: event => {
                 event.stopPropagation();
                 if (canAct && !canAct()) return;
                 const current = profileFeedback ? beginFeedback(profileFeedback, canAct) : canAct;
                 const button = event.currentTarget;
-                const panel = button.closest(".bomzhikhi-panel");
-                const opened = await adapter.openMemberProfile(id, {
-                    guildId: contextGuildId, channelId: contextChannelId,
-                    onModalClose: () => window.requestAnimationFrame(() => {
-                        if (button.isConnected && (!current || current())) button.focus({preventScroll: true});
-                    })
-                });
-                if (!opened && panel?.isConnected && (!current || current())) api.UI?.showToast?.("Не удалось открыть профиль в Discord.", {type: "error"});
+                return showMemberProfile(id, contextGuildId, contextChannelId, profileNode(button, profileFeedback),
+                    profileNode(button.closest(".bomzhikhi-panel"), profileFeedback), canAct, current);
             }
         }, name) : h("span", {className: "bomzhikhi-member-name"}, name),
         (camera || stream || mute || deaf) && h("span", {className: "bomzhikhi-member-media"},
@@ -1967,13 +1972,19 @@ function createPanel(api, adapter, React = api.React) {
         const roomOwner = adapter.getRoomSession?.(watchAccountId);
         const sameRoomScope = () => adapter.getRoomSession?.() === roomOwner && (!isRoomPanelCurrent || isRoomPanelCurrent());
         const ownsRoom = () => Boolean(roomOwner && sameRoomScope());
-        const activeWatchCheck = watchCheck?.trackedUsers === trackedUsers && watchCheck?.accountId === watchAccountId
+        // A completed callback belongs to the render that scheduled it, not just the same account ID.
+        const watchWork = useMemo(() => ({active:watching}), [watching, trackedUsers, roomOwner]);
+        useLayoutEffect(() => { watchWork.active = watching; return () => { watchWork.active = false; }; }, [watchWork]);
+        const acceptsWork = () => watchWork.active && adapter.isCurrentRoomSession?.(roomOwner)
+            && (!isRoomPanelCurrent || isRoomPanelCurrent());
+        const activeWatchCheck = watchCheck?.trackedUsers === trackedUsers && watchCheck?.owner === roomOwner
             ? watchCheck : null;
         const watchMatches = activeWatchCheck?.result?.matches;
         const watchSeed = useMemo(() => {
-            if (!watching || !hasTrackedUsers) return null;
-            return adapter.getTrackingSnapshot(trackedUsers, watchMatches);
-        }, [watching, hasTrackedUsers, trackedUsers, watchRevision, watchMatches, watchAccountId]);
+            if (!hasTrackedUsers || !acceptsWork()) return null;
+            const snapshot = adapter.getTrackingSnapshot(trackedUsers, watchMatches);
+            return acceptsWork() ? snapshot : null;
+        }, [watching, hasTrackedUsers, trackedUsers, watchRevision, watchMatches, roomOwner]);
         const watchSnapshot = watchUpdate?.seed === watchSeed ? watchUpdate.snapshot : watchSeed;
         const watchEntries = useMemo(() => watchSnapshot ? [...watchSnapshot.entries].sort(compareByName) : [],
             [watchSnapshot]);
@@ -1984,10 +1995,12 @@ function createPanel(api, adapter, React = api.React) {
             const trackingKey = ({entries, guildCount}) => JSON.stringify([entries, guildCount]);
             let previous = trackingKey(watchSeed);
             const schedule = () => {
-                if (frame !== null) return;
+                if (frame !== null || !acceptsWork()) return;
                 frame = window.requestAnimationFrame(() => {
                     frame = null;
+                    if (!acceptsWork()) return;
                     const snapshot = adapter.getTrackingSnapshot(trackedUsers, watchMatches);
+                    if (!acceptsWork()) return;
                     const next = trackingKey(snapshot);
                     if (next === previous) return;
                     previous = next;
@@ -2007,30 +2020,32 @@ function createPanel(api, adapter, React = api.React) {
                 watchScanFrame.current = null;
                 setWatchCheck(previous => previous?.pending ? {...previous, pending: false} : previous);
             }
-        }, [watching, trackedUsers, watchAccountId]);
+        }, [watching, trackedUsers, roomOwner]);
 
         const refreshWatch = (automatic = false) => {
-            if (watchScanFrame.current !== null) return;
+            if (watchScanFrame.current !== null || !acceptsWork()) return;
             if (!automatic) adapter.refresh();
             const scan = adapter.scanTrackingRosters?.(trackedUsers);
             if (automatic && !scan) return;
             if (!automatic) setWatchStatus("");
-            const context = {trackedUsers, accountId: watchAccountId};
+            const context = {trackedUsers, owner:roomOwner};
             setWatchCheck({...context, pending: true, result: activeWatchCheck?.result});
             const scanFrame = () => {
                 watchScanFrame.current = null;
-                if (adapter.getCurrentUserId?.() !== watchAccountId) return;
+                if (!acceptsWork() || adapter.getRoomSession?.() !== roomOwner) return;
                 let step = {done: true};
                 try {
                     if (scan) {
                         const start = window.performance?.now?.();
                         for (let i = 0; i < 48; i++) {
                             step = scan.next();
+                            if (!acceptsWork()) return;
                             if (step.done || window.performance?.now?.() - start >= 4) break;
                         }
                     }
                 }
                 catch {
+                    if (!acceptsWork()) return;
                     setWatchCheck({...context, failed: true, result: activeWatchCheck?.result, checkedAt: new Date()});
                     return;
                 }
@@ -2046,7 +2061,7 @@ function createPanel(api, adapter, React = api.React) {
 
         useEffect(() => {
             if (watchSeed && !activeWatchCheck?.checkedAt) refreshWatch(true);
-        }, [watching, trackedUsers, watchAccountId]);
+        }, [watching, trackedUsers, roomOwner]);
 
         const checkedGuildNames = activeWatchCheck?.result?.checkedGuilds?.map(guild => guild.name);
         const watchCheckedCount = checkedGuildNames?.length ?? "—";
@@ -2057,6 +2072,7 @@ function createPanel(api, adapter, React = api.React) {
                 !activeWatchCheck.result && adapter.scanTrackingRosters ? "Проверены доступные голосовые состояния. Списки каналов пока недоступны."
                 : `Данные клиента проверены в ${activeWatchCheck.checkedAt.toLocaleTimeString("ru-RU")}.`);
         const finishTrackedAction = (succeeded, failureMessage) => {
+            if (!acceptsWork()) return;
             setWatchStatus(succeeded ? "" : failureMessage);
             if (!succeeded) setWatchRevision(current => current + 1);
         };
@@ -2635,11 +2651,13 @@ function createPanel(api, adapter, React = api.React) {
                 (symbol === "enter" ? " bomzhikhi-channel-button" : ""),
             "aria-label": label, title: label, onClick, ...props
         }, icon(symbol));
-        const openChannelAction = (targetGuildId, channelId, label, open, onResult) =>
+        const openChannelAction = (targetGuildId, channelId, label, open, onResult, canAct) =>
             actionIcon("openChannel", label, event => {
                 event?.stopPropagation();
+                if (canAct && !canAct()) return;
                 const previousPath = window.location?.pathname;
                 const opened = open();
+                if (canAct && !canAct()) return;
                 if (opened) onRevealSidebar?.(channelId, previousPath, targetGuildId);
                 onResult(opened);
             });
@@ -2867,23 +2885,24 @@ function createPanel(api, adapter, React = api.React) {
             ? h("ul", {className: "bomzhikhi-members", "aria-label": "Отслеживаемые участники"}, watchEntries.map(entry =>
                 h("li", {className: "bomzhikhi-member", key: entry.id},
                     h("div", {className: "bomzhikhi-watch-identity"},
-                        renderMemberIdentity(entry, entry.guildId, entry.channelId),
+                        renderMemberIdentity(entry, entry.guildId, entry.channelId, acceptsWork, profileFeedback),
                         h("span", {className: "bomzhikhi-watch-location bomzhikhi-muted"},
                             entry.channelId ? `${entry.guildName} / ${entry.channelName}` : "Не найден в доступных голосовых данных")),
                     h("div", {className: "bomzhikhi-watch-actions"},
                         entry.channelId && adapter.openTrackedChannel && openChannelAction(entry.guildId, entry.channelId,
                             `Открыть канал «${entry.channelName}» на сервере «${entry.guildName}»`,
-                            () => adapter.openTrackedChannel(entry.id, entry.guildId, entry.channelId),
-                            opened => finishTrackedAction(opened, "Не удалось открыть канал. Местоположение или доступ могли измениться.")),
+                            () => adapter.openTrackedChannel(entry.id, entry.guildId, entry.channelId, acceptsWork),
+                            opened => finishTrackedAction(opened, "Не удалось открыть канал. Местоположение или доступ могли измениться."), acceptsWork),
                         entry.channelId && adapter.joinTrackedChannel && joinChannelAction(
                             entry.connected ? `Вы в канале «${entry.channelName}» на сервере «${entry.guildName}»`
                                 : `Войти в канал «${entry.channelName}» на сервере «${entry.guildName}»`,
-                            () => joinChannel({guildId: entry.guildId, channelId: entry.channelId},
-                                () => adapter.joinTrackedChannel(entry.id, entry.guildId, entry.channelId),
+                            () => acceptsWork() && joinChannel({guildId: entry.guildId, channelId: entry.channelId},
+                                () => adapter.joinTrackedChannel(entry.id, entry.guildId, entry.channelId, acceptsWork),
                                 joined => finishTrackedAction(joined,
                                     "Не удалось войти в канал. Местоположение, доступ или заполненность могли измениться.")),
                             !entry.joinable),
                         actionIcon("exclude", `Перестать отслеживать: ${entry.name}`, () => {
+                            if (!acceptsWork()) return;
                             watchedTabRef.current?.focus();
                             onUntrack?.(entry.id);
                         })))))
@@ -3451,6 +3470,7 @@ class BomzhikhiPanel {
             return;
         }
 
+        this.panelGuildScope = {}; // A -> B -> A remounts the keyed panel within the same React root.
         this.guildId = guildId;
         if (!guildId) {
             this.launcher.remove();
@@ -3565,7 +3585,9 @@ class BomzhikhiPanel {
         this.roomPanelOwner = this.activeView === "tracked" ? null : this.adapter?.getRoomSession?.(userId);
         const favoriteGuildIds = this.getFavoriteGuildIds(userId);
         const mount = this.panelMount;
-        const isCurrent = () => this.panelMount === mount && this.guildId === guildId &&
+        const guildScope = this.panelGuildScope;
+        const samePanel = () => this.panelMount === mount && this.panelGuildScope === guildScope && this.guildId === guildId;
+        const isCurrent = () => samePanel() &&
             (!this.adapter?.getGuildId || this.adapter.getGuildId() === guildId) &&
             this.adapter?.getCurrentUserId?.() === userId;
         const update = (change, unchanged) => {
@@ -3595,7 +3617,7 @@ class BomzhikhiPanel {
         });
         this.panelMount.render(this.api.React.createElement(this.Panel, {
             key: guildId,
-            isRoomPanelCurrent: () => this.panelMount === mount && this.guildId === guildId,
+            isRoomPanelCurrent: samePanel,
             guildId,
             guildChoices: this.adapter?.getGuildChoices(),
             favoriteGuildIds,
@@ -3608,7 +3630,7 @@ class BomzhikhiPanel {
             } : undefined,
             focusGuildButton: this.focusGuildButton,
             onBrowseGuild: id => {
-                if (!this.adapter.browseGuild(id)) return false;
+                if (!samePanel() || !this.adapter.browseGuild(id)) return false;
                 this.focusGuildButton = id !== guildId;
                 this.updateGuild();
                 this.focusGuildButton = false;
@@ -3618,7 +3640,7 @@ class BomzhikhiPanel {
             trackedUsers: this.trackedUsers,
             activeView: this.activeView,
             onViewChange: activeView => {
-                if (this.activeView === activeView) return;
+                if (!samePanel() || this.activeView === activeView) return;
                 this.activeView = activeView;
                 this.renderPanel();
             },
@@ -3635,7 +3657,7 @@ class BomzhikhiPanel {
                 return this.savePanelPreference("channelRefreshSeconds", seconds);
             },
             onAutoRefreshChannels: enabled => isCurrent() && this.savePanelPreference("autoRefreshChannels", enabled),
-            onOpenSettings: event => this.openSettings(event.currentTarget),
+            onOpenSettings: event => samePanel() && this.openSettings(event.currentTarget),
             onRole: roleId => {
                 // The visible option may outlive its role until the next store-driven frame.
                 if (!isCurrent()) return false;
@@ -3665,11 +3687,13 @@ class BomzhikhiPanel {
             }),
             onSetCategoryExcluded: ({id, name}, excluded) => setNamedExclusion("excludedCategories", id, name, excluded),
             onRevealSidebar: this.revealSidebar && ((channelId, previousPath, targetGuildId) => {
+                // Navigation may already have switched guilds; only the originating open window may finish.
+                if (this.panelMount !== mount) return;
                 this.cancelSidebarReveal?.();
                 this.cancelSidebarReveal = this.revealSidebar(targetGuildId, channelId, previousPath);
             }),
             onClose: () => {
-                if (this.guildId === guildId) this.closePanel(true);
+                if (samePanel()) this.closePanel(true);
             }
         }));
     }

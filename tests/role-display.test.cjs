@@ -887,7 +887,7 @@ test("tracked names survive leaving voice or losing server/channel visibility", 
         VoiceStateStore: {...subscriptions, getDiscoverableVoiceStateForUser() { queries++; return underTest; },
             getVoiceStateForUser() { throw Error("must only use the discoverable API when supplied"); }},
         PermissionStore: {...subscriptions, can: () => allowed},
-        UserStore: {getUser: () => ({username: "Current name"})}
+        UserStore: {getCurrentUser: () => ({id: "self"}), getUser: () => ({username: "Current name"})}
     };
     const removed = [];
     const handlers = {activeView: "channels", trackedUsers: {[id]: "Saved name"},
@@ -945,12 +945,13 @@ test("tracking reads the cold local voice index and validates cross-server actio
     };
     let location = {userId: id, channelId: "stage", discoverable: true};
     let connect = true;
-    let visible = true;
+    let visible = true, mounted = true, closeOnPermissionRead = false;
     let occupants = {[id]: location};
     const hidden = {userId: id, channelId: "hidden", discoverable: true};
     const calls = [];
     const reveals = [];
     const stores = {
+        UserStore: {getCurrentUser: () => ({id: "self"})},
         SelectedGuildStore: {getGuildId: () => "first"},
         ChannelStore: {getChannel: channelId => channels[channelId]},
         GuildStore: {getGuilds: () => guilds},
@@ -961,14 +962,16 @@ test("tracking reads the cold local voice index and validates cross-server actio
             getDiscoverableVoiceState: (guildId) => guildId === "second" ? location : hidden,
             getVoiceStatesForChannel: () => occupants
         },
-        PermissionStore: {can: (permission, channel) => channel.id !== "hidden" &&
-            (permission === 1n << 10n ? visible : permission === 1n << 20n && connect)}
+        PermissionStore: {can(permission, channel) {
+            if (closeOnPermissionRead) mounted = false;
+            return channel.id !== "hidden" && (permission === 1n << 10n ? visible : permission === 1n << 20n && connect);
+        }}
     };
     const preferences = {roleId: null, favoriteRoleIds: [], excluded: {}, excludedCategories: {}};
     const {adapter, render, timerCount} = mountPanel(stores, preferences, {
         handleVoiceConnect: ({channel}) => calls.push(channel.id)
-    }, {activeView: "tracked", trackedUsers: {[id]: "Tracked"},
-        onRevealSidebar: (channelId, previousPath, guildId) => reveals.push([guildId, channelId])}, needle => {
+    }, {activeView: "tracked", trackedUsers: {[id]: "Tracked"}, isRoomPanelCurrent: () => mounted,
+        onUntrack: () => calls.push("removed"), onRevealSidebar: (channelId, previousPath, guildId) => reveals.push([guildId, channelId])}, needle => {
         assert.equal(needle, "transitionTo -");
         return pathname => calls.push(pathname);
     });
@@ -1008,6 +1011,14 @@ test("tracking reads the cold local voice index and validates cross-server actio
     assert.equal(adapter.joinTrackedChannel(id, "second", "stage"), false);
     assert.deepEqual(calls, ["/channels/second/stage", "stage"]);
     assert.deepEqual(reveals, [["second", "stage"]]);
+
+    // The surface can close inside a host getter, after the click's entry check.
+    location = {userId: id, channelId: "stage", discoverable: true};
+    closeOnPermissionRead = true;
+    open.props.onClick();
+    remove.props.onClick();
+    assert.deepEqual(calls, ["/channels/second/stage", "stage"], "late open and removal are both inert");
+    assert.deepEqual(reveals, [["second", "stage"]], "no reveal for an expired owner");
 });
 
 test("server data checks include locally visible empty rooms and can find a tracked user from a room roster", () => {
@@ -1028,6 +1039,7 @@ test("server data checks include locally visible empty rooms and can find a trac
     let stageRoster = {};
     let rosterUnavailable = false;
     const stores = {
+        UserStore: {getCurrentUser: () => ({id: "self"})},
         GuildStore: {getGuilds: () => guilds},
         ChannelStore: {
             getChannel: channelId => rooms[channelId],
@@ -2070,9 +2082,15 @@ test("Discord profile buttons use participant context and restore focus without 
     assert.equal(focuses, 0, "a later profile from the exclusions list supersedes room profiles");
     calls[2].onModalClose();
     flushFrames();
-    assert.equal(focuses, 1, "the latest ordinary profile still restores focus");
+    assert.equal(focuses, 0, "a newer profile opened from another view supersedes the ordinary one");
+    calls[3].onModalClose();
+    flushFrames();
+    assert.equal(focuses, 0, "the earlier profile in that view is stale too");
+    calls[4].onModalClose();
+    flushFrames();
+    assert.equal(focuses, 1, "only the last profile can restore focus");
     click.currentTarget.isConnected = false;
-    calls[2].onModalClose();
+    calls[4].onModalClose();
     flushFrames();
     assert.equal(focuses, 1);
 
@@ -2864,4 +2882,37 @@ test("the optional count predicate cannot admit a second request or release anot
     finally { resume(); await Promise.all([first,nested,repeat]); }
     await adapter.requestRoleMemberCounts("guild");
     assert.deepEqual([requests,seen],[2,2],"the owning request releases its slot");
+});
+
+test("queued view work commits only while its original mount and observed session still own it", () => {
+    for (const mode of ["current", "closed", "session-round-trip"]) {
+        let current = "A", mounted = true, queued, samples = 0, steps = 0, identityReads = 0;
+        const listeners = new Set();
+        const props = {activeView: "channels", trackedUsers: {item: "Fixture"}, isRoomPanelCurrent: () => mounted};
+        const f = mountPanel({UserStore: {
+            getCurrentUser: () => (++identityReads, {id: current}),
+            addChangeListener: cb => listeners.add(cb), removeChangeListener: cb => listeners.delete(cb)
+        }}, {excluded: {}, excludedCategories: {}, favoriteRoleIds: []}, null, props);
+        const stop = f.adapter.subscribeGuild(() => {});
+        f.adapter.getTrackingSnapshot = () => (++samples, {entries: [], guildCount: 0});
+        f.adapter.scanTrackingRosters = () => ({next: () => (++steps, {done: true, value: {checkedGuilds: []}})});
+        f.adapter.subscribeTracked = cb => { queued = cb; return () => {}; };
+        props.activeView = "tracked";
+        f.render(); f.runLayoutEffects();
+        const cleanups = f.runEffects();
+        queued();
+        if (mode === "closed") mounted = false;
+        if (mode === "session-round-trip") for (const id of ["B", "A"]) {
+            current = id;
+            for (const cb of listeners) cb();
+        }
+        samples = steps = identityReads = 0;
+        const before = f.stateWrites();
+        f.flushFrames();
+        const progressed = f.stateWrites() > before;
+        assert.deepEqual([samples, steps, identityReads, progressed],
+            mode === "current" ? [1, 1, 1, true] : [0, 0, 0, false], mode);
+        for (const dispose of cleanups) dispose?.();
+        stop();
+    }
 });
