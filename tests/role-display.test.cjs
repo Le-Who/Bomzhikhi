@@ -1412,17 +1412,26 @@ test("timed channel refresh coalesces events, keeps access live and cancels sche
     assert.equal(reads, initialReads);
     occupants = ["one", "two"];
     await emit();
+    const acceptModeChange = handlers.onAutoRefreshChannels;
+    handlers.onAutoRefreshChannels = () => false; // target refused to persist the pause
+    toggle(false);
+    handlers.onAutoRefreshChannels = acceptModeChange;
+    advanceTime(5000);
+    assert.equal(flushFrames(), 1, "a failed pause must not consume the pending roster update");
+    assert.deepEqual(counts(), ["2"]);
+    assert.equal(flushFrames(), 0);
+    await emit();
     advanceTime(3000);
     occupants.push("three");
     await emit();
     assert.equal(timerCount(), 1);
     advanceTime(1999);
     assert.equal(flushFrames(), 0);
-    assert.deepEqual(counts(), ["1"]);
+    assert.deepEqual(counts(), ["2"]);
     advanceTime(1);
     assert.equal(flushFrames(), 1);
     assert.deepEqual(counts(), ["3"]);
-    assert.equal(reads, initialReads + 1);
+    assert.equal(reads, initialReads + 2);
 
     occupants.pop();
     await emit();
@@ -1437,7 +1446,7 @@ test("timed channel refresh coalesces events, keeps access live and cancels sche
     flushFrames();
     assert.deepEqual(channelNames(render()), []);
     const readsAfterManual = reads;
-    assert.equal(readsAfterManual, initialReads + 2);
+    assert.equal(readsAfterManual, initialReads + 3);
     toggle(false);
     restart();
     assert.equal(timerCount(), 0);
@@ -2327,4 +2336,62 @@ test("excluded profile identities reuse unchanged content without reusing restor
     assert.notEqual(profile(tree, "Новое имя").props, identity);
     await clickProfile(tree, "Новое имя");
     assert.deepEqual(opened.at(-1), [second, "b"]);
+});
+
+test("guild search keeps the current choices and keyboard selection after a same-array rename, reorder or removal", () => {
+    const choices = [{id: "a", name: "Сосна"}, {id: "b", name: "Ёлка"}, {id: "c", name: "Ёж"}];
+    const selected = [], handlers = {guildChoices: choices, favoriteGuildIds: ["c"],
+        onBrowseGuild: id => {selected.push(id); return true;}};
+    const {render} = mountPanel({}, {roleId: null, favoriteRoleIds: [], excluded: {}, excludedCategories: {}}, undefined, handlers);
+    const button = tree => find(tree, node => hasClass(node, "bomzhikhi-guild-button"));
+    const input = tree => find(tree, node => node.props?.["aria-label"] === "Поиск сервера");
+    const ids = tree => findAll(tree, node => hasClass(node, "bomzhikhi-guild-row")).map(node => node.props.key);
+    const type = value => input(render()).props.onChange({target: {value}});
+    let focused = 0;
+    button(render()).props.ref.current = {focus() { focused++; }};
+    button(render()).props.onClick();
+    type("е\u0308"); // decomposed uppercase/lowercase variations share the existing normalizer
+    assert.deepEqual(ids(render()), ["c", "b"]);
+    choices[0].name = "Ёжик";
+    choices.splice(2, 1);
+    choices.reverse();
+    let tree = render(); // same query and same Array identity, but the old favorite is gone
+    assert.deepEqual(ids(tree), ["b", "a"]);
+    const search = input(tree), target = {};
+    search.props.ref.current = target;
+    find(tree, node => node.props?.id === "bomzhikhi-guild-picker").props.onKeyDown({
+        key: "Enter", target, nativeEvent: {}, preventDefault() {}
+    });
+    assert.deepEqual(selected, ["b"]);
+    assert.equal(input(render()), undefined);
+    assert.equal(focused, 1);
+    handlers.guildChoices = [{id: "new", name: "Ёлка"}];
+    button(render()).props.onClick();
+    type("ё");
+    assert.deepEqual(ids(render()), ["new"]);
+    type(" \u200b ");
+    assert.deepEqual(ids(render()), ["new"]);
+});
+
+test("outer display padding preserves exact role ID and mention lookup ahead of name matches", () => {
+    const roles = [
+        {id:"1001",name:"Команда"}, {id:"1002",name:"ID 1001"}, {id:"1003",name:"<@&9999>"},
+        {id:"1004",name:"<@&1001>"}, {id:"1005",name:"9999"}
+    ];
+    const {render} = mountPanel({
+        SelectedGuildStore:{getGuildId:()=>"guild"}, GuildRoleStore:{getSortedRoles:()=>roles}
+    }, {roleId:null,favoriteRoleIds:[],excluded:{},excludedCategories:{}});
+    find(render(), node=>hasClass(node,"bomzhikhi-role-button")).props.onClick();
+    const ids = value => {
+        find(render(),n=>n.props?.["aria-label"]==="Поиск по названию, эмодзи или ID роли").props.onChange({target:{value}});
+        return findAll(render(),node=>hasClass(node,"bomzhikhi-role-option")).map(n=>n.props.title);
+    };
+    for (const pad of ["\u200b","\u2060","\u2800"," \u200b \t"]) {
+        assert.deepEqual(ids(pad+"1001"+pad),["ID: 1001"]);
+        assert.deepEqual(ids(pad+"<@&1001>"+pad),["ID: 1001"]);
+        assert.deepEqual(ids(pad+"<@&9999>"+pad),[]);
+        assert.deepEqual(ids(pad+"9999"+pad),["ID: 1003","ID: 1005"]); // absent bare ID still searches names
+    }
+    assert.deepEqual(ids("<@&10\u200b01>"),["ID: 1004"]); // don't construct exact IDs from fragments
+    assert.deepEqual(ids("ID 1001"),["ID: 1002"]);
 });

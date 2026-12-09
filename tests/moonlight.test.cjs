@@ -103,6 +103,7 @@ test("Moonlight loads the built extension, preserves its update setting and clea
     const config = {extensions: {common: true, bomzhikhi: {enabled: true, config: {ptbLauncherUpdates: true}}}};
     let storedConfig = JSON.stringify(config);
     let refuseConfigSave = false;
+    let refusedLocalKey;
     let waitForConfigWrite;
     const events = new Map();
     const moonlightEvents = new Map();
@@ -197,7 +198,10 @@ test("Moonlight loads the built extension, preserves its update setting and clea
             },
             localStorage: {
                 getItem: key => preferences.get(key) ?? null,
-                setItem: (key, value) => preferences.set(key, value)
+                setItem(key, value) {
+                    if (key === refusedLocalKey) throw new Error("simulated storage quota");
+                    preferences.set(key, value);
+                }
             }
         }
     });
@@ -330,6 +334,73 @@ test("Moonlight loads the built extension, preserves its update setting and clea
     const legacyControls = unmanaged.children[1].children.find(node => node.tagName === "details");
     assert.match(legacyControls.children[0].textContent, /ярлык Discord PTB/);
     assert.equal(legacyControls.children[1].children[0].checked, false);
+
+    // An ordinary setting must reflect committed storage, including a late retry after reopening.
+    const compactKey = "bomzhikhi:compactRows";
+    const compactIn = modal => modal.children[1].children[1].children[0];
+    const tryCompact = (control, checked) => { control.checked = checked; control.onchange(); };
+    const beforeFailure = compactIn(unmanaged);
+    const feedback = statusIn(unmanaged);
+    const notices = [];
+    Object.defineProperty(feedback, "textContent", {
+        get: () => notices.at(-1),
+        set: value => { notices.push(value); }
+    });
+    refusedLocalKey = compactKey;
+    tryCompact(beforeFailure, false);
+    assert.equal(beforeFailure.checked, true, "refused compact setting must snap back");
+    assert.equal(rendered.props.compactRows, true);
+    assert.equal(preferences.get(compactKey), "true");
+    assert.equal(notices.length, 1, "exactly one user-facing failure for this action");
+    assert.match(notices[0], /не удалось сохранить/i);
+
+    config.extensions.bomzhikhi.config.ptbLauncherUpdates = true;
+    rendered.props.onOpenSettings({currentTarget: launcher});
+    const retryModal = document.body.children.find(node => node.tagName === "dialog" && node.open);
+    const retryCompact = compactIn(retryModal);
+    assert.equal(retryCompact.checked, true);
+    refusedLocalKey = undefined;
+    tryCompact(retryCompact, false);
+    assert.equal(rendered.props.compactRows, false);
+    assert.equal(preferences.get(compactKey), "false");
+    refusedLocalKey = compactKey;
+    tryCompact(retryCompact, true);
+    assert.equal(retryCompact.checked, false, "rollback follows the latest successful value, not initial value");
+    assert.equal(preferences.get(compactKey), "false");
+    refusedLocalKey = undefined;
+
+    // A successful retry clears only this field's most recent failure in this dialog.
+    const retryStatus = statusIn(retryModal);
+    const failure = retryStatus.textContent;
+    assert.match(failure, /не удалось сохранить/i);
+    tryCompact(retryCompact, true);
+    assert.equal(retryStatus.textContent, "", "a saved retry must dismiss its own stale error");
+    assert.equal(preferences.get(compactKey), "true");
+
+    const expand = retryModal.children[1].children[0].children[0];
+    refusedLocalKey = compactKey;
+    tryCompact(retryCompact, false);
+    refusedLocalKey = "bomzhikhi:expandRoleMembersByDefault";
+    tryCompact(expand, true);
+    refusedLocalKey = undefined;
+    tryCompact(retryCompact, false);
+    assert.equal(retryStatus.textContent, failure, "the identical error now belongs to the other field");
+    tryCompact(expand, true);
+    assert.equal(retryStatus.textContent, "");
+
+    for (const [refuse, expected] of [[false, scheduledMessage], [true, /не удалось запланировать/i]]) {
+        refusedLocalKey = compactKey;
+        tryCompact(retryCompact, true);
+        refusedLocalKey = undefined;
+        refuseConfigSave = refuse;
+        await retryModal.children[2].children[0].onclick();
+        const notice = retryStatus.textContent;
+        assert.match(notice, expected);
+        tryCompact(retryCompact, true);
+        assert.equal(retryStatus.textContent, notice, "retry must preserve the newer action's feedback");
+        tryCompact(retryCompact, false);
+    }
+    refuseConfigSave = false;
 
     async function samePersonTrace() {
         // Drive the *built renderer*, its real panel and its store subscriptions.

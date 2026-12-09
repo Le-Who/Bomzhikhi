@@ -1865,11 +1865,13 @@ function createPanel(api, adapter, React = api.React) {
         const roleId = preferences.roleId;
         const displayedGuild = guildChoices.find(guild => guild.id === guildId);
         const guildPickerOpen = guildQuery !== null;
-        const matchingGuilds = useMemo(() => {
-            if (!guildPickerOpen) return [];
-            const query = normalizeRoleName(guildQuery);
-            return guildChoices.filter(guild => normalizeRoleName(guild.name).includes(query));
-        }, [guildChoices, guildPickerOpen, guildQuery]);
+        const guildSearch = guildPickerOpen ? normalizeRoleName(guildQuery) : "";
+        const guildSearchActive = Boolean(guildSearch);
+        const guildNames = useMemo(() => guildSearchActive
+            ? new Map(guildChoices.map(({name}) => [name, normalizeRoleName(name)])) : null,
+        [guildChoices, guildSearchActive]);
+        const matchingGuilds = !guildPickerOpen ? [] : !guildSearch ? guildChoices
+            : guildChoices.filter(({name}) => (guildNames.get(name) ?? normalizeRoleName(name)).includes(guildSearch));
         const favoriteGuildIdSet = new Set(favoriteGuildIds);
         const favoriteGuilds = matchingGuilds.filter(guild => favoriteGuildIdSet.has(guild.id));
         const otherGuilds = matchingGuilds.filter(guild => !favoriteGuildIdSet.has(guild.id));
@@ -2045,7 +2047,7 @@ function createPanel(api, adapter, React = api.React) {
             ? adapter.sortRolesByMembership(guildId, roles) : [], [guildId, roles, pickerOpen, watching, roleCountRevision]);
         const matchingRoles = useMemo(() => {
             if (roleQuery === null) return [];
-            const input = roleQuery.trim();
+            const input = trimRolePadding(roleQuery);
             const exactId = input.match(/^(?:<@&(\d+)>|(\d+))$/);
             if (exactId) {
                 const role = roles.find(role => role.id === (exactId[1] ?? exactId[2]));
@@ -2851,12 +2853,12 @@ function createPanel(api, adapter, React = api.React) {
                             type: "checkbox", checked: autoRefreshChannels,
                             onChange: event => {
                                 const enabled = event.target.checked;
+                                if (onAutoRefreshChannels(enabled) === false) return;
                                 channelRefreshPending.current = false;
                                 if (enabled) {
                                     captureScroll();
                                     setChannelRevision(current => current + 1);
                                 }
-                                onAutoRefreshChannels(enabled);
                             }
                         }),
                         "Автообновление списка"),
@@ -3186,6 +3188,15 @@ function normalizeSavedNames(value) {
         isPreferenceId(id) && typeof name === "string"));
 }
 
+// Data.save may return nothing on success. Only an explicit refusal or a thrown error signals failure.
+function saveUiPreference(api, key, value) {
+    try {
+        if (api.Data.save(key, value) !== false) return true;
+    } catch { /* Handled like a refused write below. */ }
+    api.UI?.showToast?.("Не удалось сохранить настройку. Попробуйте ещё раз.", {type: "error"});
+    return false;
+}
+
 class BomzhikhiPanel {
     start(api, React) {
         this.api = api;
@@ -3224,6 +3235,12 @@ class BomzhikhiPanel {
         }
     }
 
+    savePanelPreference(key, value, api = this.api) {
+        if (!saveUiPreference(api, key, value)) return false;
+        if (this.panelMount) this.renderPanel();
+        return true;
+    }
+
     getSettingsPanel() {
         const api = this.api ?? this.getHostApi();
         const appearance = [
@@ -3238,9 +3255,7 @@ class BomzhikhiPanel {
             onChange: (_category, id, enabled) => {
                 if (typeof enabled !== "boolean") return;
                 if (appearance.some(([key]) => key === id)) {
-                    api.Data.save(id, enabled);
-                    if (this.panelMount) this.renderPanel();
-                    return;
+                    return this.savePanelPreference(id, enabled, api);
                 }
                 if (id !== "automaticUpdates") return;
                 this.setAutomaticUpdates?.(api, enabled);
@@ -3332,14 +3347,16 @@ class BomzhikhiPanel {
     }
 
     updatePreferences(guildId, update) {
-        if (!this.panelMount || guildId !== this.guildId) return;
+        if (!this.panelMount || guildId !== this.guildId ||
+            (this.adapter?.getGuildId && this.adapter.getGuildId() !== guildId)) return false;
         const current = this.getPreferences(guildId);
         const next = update(current);
         if (next === current) return;
         const preferences = {...this.preferences, [guildId]: next};
-        this.api.Data.save("guildPreferences", preferences);
+        if (!saveUiPreference(this.api, "guildPreferences", preferences)) return false;
         this.preferences = preferences;
         this.renderPanel();
+        return true;
     }
 
     updateTrackedUsers(id, name) {
@@ -3413,8 +3430,7 @@ class BomzhikhiPanel {
                     !this.adapter.getGuildChoices().some(guild => guild.id === id)) return;
                 const current = this.getFavoriteGuildIds(userId);
                 const saved = current.includes(id) ? current.filter(guildId => guildId !== id) : [...current, id];
-                this.api.Data.save(`favoriteGuildIds-${userId}`, saved);
-                this.renderPanel();
+                return this.savePanelPreference(`favoriteGuildIds-${userId}`, saved);
             } : undefined,
             focusGuildButton: this.focusGuildButton,
             onBrowseGuild: id => {
@@ -3441,13 +3457,9 @@ class BomzhikhiPanel {
             channelRefreshSeconds: this.getChannelRefreshSeconds(),
             onChannelRefreshSeconds: seconds => {
                 if (!isChannelRefreshInterval(seconds) || this.getChannelRefreshSeconds() === seconds) return;
-                this.api.Data.save("channelRefreshSeconds", seconds);
-                this.renderPanel();
+                return this.savePanelPreference("channelRefreshSeconds", seconds);
             },
-            onAutoRefreshChannels: enabled => {
-                this.api.Data.save("autoRefreshChannels", enabled);
-                this.renderPanel();
-            },
+            onAutoRefreshChannels: enabled => this.savePanelPreference("autoRefreshChannels", enabled),
             onOpenSettings: event => this.openSettings(event.currentTarget),
             onRole: roleId => this.updatePreferences(guildId, prefs => ({...prefs, roleId, roleFilterEnabled: true})),
             onRoleFilter: roleFilterEnabled => this.updatePreferences(guildId, prefs => ({...prefs, roleFilterEnabled})),

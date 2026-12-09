@@ -50,8 +50,10 @@ const localData = {
     save(key, value) {
         try {
             moonlight.localStorage.setItem(`bomzhikhi:${key}`, JSON.stringify(value));
+            return true;
         } catch (error) {
             logger.warn("Не удалось сохранить настройки Бомжих.", error);
+            return false;
         }
     }
 };
@@ -92,7 +94,7 @@ const css = `
     }
 `;
 
-function buildSettingsPanel({settings, onChange}, showToast) {
+function buildSettingsPanel({settings, onChange}, showToast, setPreferenceStatus) {
     const panel = document.createElement("div");
     function addSwitch(name, checked, change, container = panel) {
         const label = document.createElement("label");
@@ -107,7 +109,14 @@ function buildSettingsPanel({settings, onChange}, showToast) {
 
     for (const {type, id, name, value} of settings) {
         if (type !== "switch" || id === "automaticUpdates") continue;
-        addSwitch(name, value, checkbox => onChange(null, id, checkbox.checked));
+        let committed = value;
+        addSwitch(name, value, checkbox => {
+            const requested = checkbox.checked;
+            const failed = onChange(null, id, requested) === false;
+            if (failed) checkbox.checked = committed;
+            else committed = requested;
+            setPreferenceStatus(panel, id, failed);
+        });
     }
 
     const version = document.createElement("p");
@@ -179,7 +188,15 @@ function createBdApi(ReactDOM) {
     let toast;
     let toastTimer;
     const UI = {
-        buildSettingsPanel: config => buildSettingsPanel(config, UI.showToast),
+        buildSettingsPanel: config => buildSettingsPanel(config, UI.showToast, (panel, id, failed) => {
+            const modal = settingsModal;
+            if (modal?.panel !== panel || !modal.dialog.open) return;
+            if (failed) modal.failedPreference = id;
+            else if (modal.failedPreference === id) {
+                modal.failedPreference = null;
+                modal.status.textContent = "";
+            }
+        }),
         showConfirmationModal(title, {panel, check}, {confirmText}) {
             settingsModal?.dialog.close();
             const dialog = document.createElement("dialog");
@@ -202,7 +219,7 @@ function createBdApi(ReactDOM) {
                 dialog.remove();
                 if (settingsModal?.dialog === dialog) settingsModal = null;
             }, {once: true});
-            settingsModal = {dialog, status};
+            settingsModal = {dialog, panel, status};
             document.body.append(dialog);
             dialog.showModal();
         },
@@ -210,6 +227,7 @@ function createBdApi(ReactDOM) {
             if (!style) return; // An asynchronous settings write may finish after unload.
             // The rest of the document is inert while this native modal is open.
             if (settingsModal?.dialog.open) {
+                settingsModal.failedPreference = null;
                 settingsModal.status.textContent = message;
                 return;
             }
