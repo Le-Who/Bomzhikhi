@@ -5,6 +5,55 @@ const {join} = require("node:path");
 const test = require("node:test");
 const vm = require("node:vm");
 
+// Small synchronous component runner for this host test. No DOM layout or network.
+function panelProbe() {
+    let cursor, slots = [], effects = [], mounted = false, tree, writes = 0;
+    const changed = (old, deps) => !old || !deps || deps.length !== old.length || deps.some((v, i) => !Object.is(v, old[i]));
+    const React = {
+        createElement: (component, props, ...children) => ({component, props, children}),
+        useRef(current) { const i = cursor++; return slots[i] ??= {current}; },
+        useMemo(f, deps) { const i = cursor++; if (changed(slots[i]?.deps, deps)) slots[i] = {deps, value: f()}; return slots[i].value; },
+        useState(init) {
+            const slot = React.useRef(undefined);
+            if (!slot.initialized) { slot.current = typeof init === "function" ? init() : init; slot.initialized = true; }
+            return [slot.current, value => {
+                const next = typeof value === "function" ? value(slot.current) : value;
+                if (!Object.is(next, slot.current)) { slot.current = next; writes++; }
+            }];
+        },
+        useEffect(f, deps) {
+            const i = cursor++;
+            if (!changed(slots[i]?.deps, deps)) return;
+            effects.push(() => { slots[i]?.clean?.(); slots[i] = {deps, clean: f()}; });
+        }
+    };
+    React.useLayoutEffect = React.useEffect;
+    return {
+        React,
+        render({component, props}) {
+            mounted = true;
+            let previous, passes = 0;
+            do {
+                if (++passes > 10) throw new Error("component did not settle");
+                previous = writes; cursor = 0; tree = component(props);
+                effects.splice(0).forEach(f => f());
+            } while (writes !== previous);
+        },
+        unmount() { mounted = false; slots.forEach(slot => slot?.clean?.()); slots = []; tree = undefined; },
+        writes: () => writes,
+        rows() {
+            const ids = [];
+            function visit(node) {
+                if (Array.isArray(node)) return node.forEach(visit);
+                if (node?.props?.["data-channel-id"]) ids.push(node.props["data-channel-id"]);
+                if (node?.children) visit(node.children);
+            }
+            if (mounted) visit(tree);
+            return ids;
+        }
+    };
+}
+
 test("Moonlight loads the built extension, preserves its update setting and cleans up on unload", async () => {
     const root = join(__dirname, "..");
     execFileSync(process.execPath, [join(root, "moonlight", "build.cjs")]);
@@ -61,7 +110,26 @@ test("Moonlight loads the built extension, preserves its update setting and clea
     let nextTimer = 0;
     let reactDomReady = false;
     const errors = [];
+    const probe = panelProbe(), frames = new Map();
+    const room = {id: "room", guild_id: "1001", name: "Fixture room", type: 2};
+    let canView = true, cameraA = false, reads = 0;
+    function store(methods) {
+        const listeners = new Set();
+        return {...methods, addChangeListener: f => listeners.add(f), removeChangeListener: f => listeners.delete(f),
+            emit: () => listeners.forEach(f => f()), listenerCount: () => listeners.size};
+    }
     const stores = {
+        SelectedChannelStore: {getVoiceChannelId: () => null},
+        GuildRoleStore: {getSortedRoles: () => [{id: "role", name: "Role"}]},
+        GuildChannelStore: {getChannels: () => ({VOCAL: [{channel: room}]})},
+        GuildMemberStore: {getMember: (_, id) => ({roles: id === "A" ? ["role"] : [], nick: id})},
+        ChannelStore: {getChannel: id => id === "room" ? room : undefined},
+        PermissionStore: store({can: permission => permission === 1024n ? canView : true}),
+        VoiceStateStore: store({getVoiceStatesForChannel: id => {
+            assert.equal(id, "room"); assert.ok(canView, "must not read a room after access was withdrawn");
+            reads++;
+            return {A: {userId: "A", selfVideo: cameraA}, B: {userId: "B", selfVideo: true}};
+        }}),
         GuildStore: {getGuilds: () => ({1001: {id: "1001", name: "Example"}})},
         SelectedGuildStore: {getGuildId: () => "1001"},
         UserStore: {getCurrentUser: () => ({id: "1002"})}
@@ -69,13 +137,13 @@ test("Moonlight loads the built extension, preserves its update setting and clea
     const ReactDOM = {
         createRoot() {
             return {
-                render(element) { rendered = element; },
-                unmount() { rendered = undefined; }
+                render(element) { rendered = element; probe.render(element); },
+                unmount() { probe.unmount(); rendered = undefined; }
             };
         }
     };
     const dependencies = {
-        react: {createElement: (component, props) => ({component, props})},
+        react: probe.React,
         common_stores: stores,
         spacepack_spacepack: {spacepack: {
             findByExports: (...keys) => reactDomReady && keys.every(key => key in ReactDOM)
@@ -90,6 +158,8 @@ test("Moonlight loads the built extension, preserves its update setting and clea
         getElementById: id => elements.find(node => node.id === id)
     };
     const window = {
+        requestAnimationFrame(cb) {const id = ++nextTimer; frames.set(id, cb); return id;},
+        cancelAnimationFrame(id) {frames.delete(id);},
         addEventListener(name, callback) { events.set(name, callback); },
         removeEventListener(name) { events.delete(name); },
         setTimeout(callback, delay) {
@@ -104,6 +174,7 @@ test("Moonlight loads the built extension, preserves its update setting and clea
             assert.ok(Object.hasOwn(dependencies, id), `Unexpected runtime dependency ${id}`);
             return dependencies[id];
         },
+        queueMicrotask,
         MutationObserver: class {observe() {} disconnect() {}},
         document,
         window,
@@ -209,6 +280,40 @@ test("Moonlight loads the built extension, preserves its update setting and clea
     assert.match(legacyControls.children[0].textContent, /ярлык Discord PTB/);
     assert.equal(legacyControls.children[1].children[0].checked, false);
 
+    async function samePersonTrace() {
+        // Drive the *built renderer*, its real panel and its store subscriptions.
+        const flushFrames = () => {
+            for (const [id, f] of [...frames]) { frames.delete(id); f(); }
+            if (rendered) probe.render(rendered);
+        };
+        const flushDelay = delay => {
+            const matching = [...scheduled].filter(([, x]) => x.delay === delay);
+            assert.equal(matching.length, 1);
+            for (const [id, {callback}] of matching) { scheduled.delete(id); callback(); }
+        };
+        rendered.props.onRole("role");
+        rendered.props.onCameraOnly(true);
+        rendered.props.onChannelRefreshSeconds(5);
+        assert.deepEqual(probe.rows(), [], "role A plus only camera B must not match");
+        cameraA = true;
+        stores.VoiceStateStore.emit();
+        await Promise.resolve();
+        assert.equal(frames.size, 0);
+        flushDelay(5000); flushFrames();
+        assert.deepEqual(probe.rows(), ["room"], "one person has both role and camera");
+        canView = false;
+        const readsAtRevocation = reads;
+        stores.PermissionStore.emit();
+        await Promise.resolve();
+        assert.ok([...scheduled.values()].some(x => x.delay === 5000));
+        flushFrames(); // permission change is not delayed to the roster refresh
+        assert.deepEqual(probe.rows(), []);
+        assert.equal(reads, readsAtRevocation);
+        stores.PermissionStore.emit();
+        await Promise.resolve();
+        assert.ok(frames.size > 0, "frame genuinely pending at unload");
+    }
+    await samePersonTrace();
     // Unload while two genuine UI actions are waiting on independent writes.
     config.extensions.bomzhikhi.config.ptbLauncherUpdates = true;
     rendered.props.onOpenSettings({currentTarget: launcher});
@@ -223,6 +328,18 @@ test("Moonlight loads the built extension, preserves its update setting and clea
     const checking = pendingCheck.onclick();
     assert.equal(deferred.size, 2);
     events.get("pagehide")();
+    async function assertUnmounted() {
+        const writesAfterUnload = probe.writes();
+        assert.equal(frames.size, 0);
+        assert.ok(![...scheduled.values()].some(x => x.delay === 5000));
+        stores.VoiceStateStore.emit(); stores.PermissionStore.emit();
+        await Promise.resolve();
+        assert.equal(stores.VoiceStateStore.listenerCount(), 0);
+        assert.equal(stores.PermissionStore.listenerCount(), 0);
+        assert.equal(probe.writes(), writesAfterUnload);
+        assert.deepEqual(probe.rows(), []);
+    }
+    await assertUnmounted();
     for (const [settle, completion] of [
         [() => deferred.get("automaticPluginUpdates").reject(new Error("write failed")), saving],
         [() => deferred.get("ptbUpdateRequestedAt").resolve(), checking]
@@ -242,4 +359,31 @@ test("Moonlight loads the built extension, preserves its update setting and clea
     assert.equal(reopened.open, false);
     assert.equal(reopened.parentNode, null);
     assert.equal(unmanaged.parentNode, null);
+
+    // Replay the identical trace against the as-shipped BetterDiscord entrypoint.
+    // Neither harness exposes a native client, network, updater or real account.
+    cameraA = false; canView = true;
+    const saved = new Map([["automaticUpdates", false]]);
+    class FixtureBdApi {
+        static React = probe.React;
+        static Data = {load() {}};
+        React = probe.React;
+        ReactDOM = ReactDOM;
+        Data = {load: k => saved.get(k), save: (k, v) => saved.set(k, v)};
+        DOM = {addStyle() {}, removeStyle() {}};
+        Webpack = {getStore: k => stores[k], getByKeys: () => undefined};
+    }
+    const module = {exports: {}};
+    vm.runInNewContext(readFileSync(join(root, "Bomzhikhi.plugin.js"), "utf8"), {
+        module, BdApi: FixtureBdApi, document, window, queueMicrotask,
+        MutationObserver: class {observe() {} disconnect() {}}
+    });
+    const stock = new module.exports();
+    stock.start();
+    stock.launcher.onclick();
+    await samePersonTrace();
+    stock.stop();
+    await assertUnmounted();
+    assert.equal(rendered, undefined);
+
 });

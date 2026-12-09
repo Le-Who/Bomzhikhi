@@ -956,11 +956,15 @@ function createDiscordAdapter(api) {
                 const channel = channels?.getChannel?.(channelId);
                 if (isExcludedCategory(channel, excludedCategoryIds) || !isVisibleVoice(channel, guildId)) return false;
                 if (selectedChannel?.getVoiceChannelId?.() === channelId) return false;
+                const userLimit = getUserLimit(channel);
+                const selfId = getCurrentUserId();
+                if (!selfId) return false;
                 const occupants = getVoiceOccupants(channelId);
-                if (!canJoin(channel, occupants.size, getUserLimit(channel))) return false;
+                // Without capacity data, only accept a limited room if the usual full-room rules allow it.
+                const countForJoin = isFunction(voiceStates?.getVoiceStatesForChannel) ? occupants.size : userLimit;
+                if (!canJoin(channel, countForJoin, userLimit)) return false;
                 if (roleId != null || filters.cameraOnly || filters.streamOnly || (filters.browseOccupied && !filters.joinableOnly)) {
-                    const selfId = users?.getCurrentUser?.()?.id;
-                    if (!selfId || !getMatchingOccupants(guildId, roleId, occupants, selfId, excludedIds, filters).visibleMatchCount) {
+                    if (!getMatchingOccupants(guildId, roleId, occupants, selfId, excludedIds, filters).visibleMatchCount) {
                         return false;
                     }
                 }

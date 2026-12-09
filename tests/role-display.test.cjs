@@ -2144,3 +2144,58 @@ test("profile cache updates only refresh tracking when a watched display name ch
     assert.equal(flushFrames(), 1);
     assert.ok(action(render(), "Открыть профиль Discord: Новое имя"));
 });
+
+test("cached Join control rechecks the current voice facts before requesting a native join", async () => {
+    const cases = [
+        ["unchanged", s => {}, true],
+        ["guild left", s => { s.member = false; }, false],
+        ["view withdrawn", s => { s.view = false; }, false],
+        ["connect withdrawn", s => { s.connect = false; }, false],
+        ["role removed", s => { s.role = false; }, false],
+        ["matching peer left", s => { s.occupants = []; }, false],
+        ["matching camera off", s => { s.camera = false; }, false],
+        ["already joined", s => { s.current = "room"; }, false],
+        ["last slot taken", s => { s.occupants.push("second"); }, false],
+        ["session ended before an unfiltered join", s => { s.user = null; }, false, true],
+        ["limited room's occupancy source disappeared", (s, stores) => { delete stores.VoiceStateStore.getVoiceStatesForChannel; }, false, true],
+        ["full limited room explicitly allows MOVE with CONNECT", s => { s.move = true; s.occupants.push("second"); }, true, true],
+        ["missing capacity does not veto a known MOVE with CONNECT", (s, stores) => { s.move = true; delete stores.VoiceStateStore.getVoiceStatesForChannel; }, true, true],
+        ["MOVE never replaces VIEW", s => { s.move = true; s.view = false; s.occupants.push("second"); }, false, true],
+        ["MOVE never replaces CONNECT", s => { s.move = true; s.connect = false; s.occupants.push("second"); }, false, true],
+        ["MOVE cannot establish a required participant match when the source is missing", (s, stores) => { s.move = true; delete stores.VoiceStateStore.getVoiceStatesForChannel; }, false],
+        ["limited room returns a valid empty roster", (s, stores) => { stores.VoiceStateStore.getVoiceStatesForChannel = () => ({}); }, true, true],
+        ["unlimited room does not require an occupancy source", (s, stores, room) => { room.userLimit = 0; delete stores.VoiceStateStore.getVoiceStatesForChannel; }, true, true],
+        ["an occupied room frees a seat before a second click", s => { s.occupants.push("second"); }, true, true]
+    ];
+    const outcomes = [];
+    for (const [label, change, shouldJoin, onlyJoinable] of cases) {
+        const s = {member: true, view: true, connect: true, role: true, camera: true, user: "self", current: null, occupants: ["peer"]};
+        const room = {id:"room", type:2, guild_id:"guild", name:"Room", userLimit:2};
+        const stores = {
+            SelectedGuildStore:{getGuildId:()=>"guild"}, SelectedChannelStore:{getVoiceChannelId:()=>s.current},
+            GuildStore:{getGuilds:()=>s.member?{guild:{id:"guild",name:"G"}}:{}},
+            GuildChannelStore:{getChannels:()=>({VOCAL:[{channel:room}]})},
+            ChannelStore:{getChannel:id=>id===room.id?room:undefined},
+            GuildRoleStore:{getSortedRoles:()=>[{id:"1005",name:"Member"}]},
+            GuildMemberStore:{getMember:()=>({roles:s.role?["1005"]:[]})},
+            UserStore:{getCurrentUser:()=>s.user?{id:s.user}:null, getUser:id=>({username:id})},
+            VoiceStateStore:{getVoiceStatesForChannel:()=>s.occupants.map(userId=>({userId,selfVideo:s.camera}))},
+            PermissionStore:{can:p=>p===(1n<<10n)?s.view:p===(1n<<20n)?s.connect:p===(1n<<24n)&&s.move===true}
+        };
+        const calls = [];
+        const prefs = {roleId:onlyJoinable?null:"1005",joinableOnly:!!onlyJoinable,cameraOnly:!onlyJoinable,
+            excluded:{},excludedCategories:{},favoriteRoleIds:[]};
+        const {render} = mountPanel(stores, prefs, {handleVoiceConnect:({channel})=>calls.push(channel.id)});
+        const button = action(render(), "Подключиться к каналу «Room»");
+        assert.ok(button, label + ": fixture must start visibly joinable");
+        change(s, stores, room);
+        if (label === "an occupied room frees a seat before a second click") {
+            await button.props.onClick();
+            assert.deepEqual(calls, [], "the cached button must not request a join while full");
+            s.occupants.pop();
+        }
+        await button.props.onClick(); // saved action, no render or effects since the fixture changed
+        outcomes.push([label, calls.join(",")]);
+    }
+    assert.deepEqual(outcomes, cases.map(([label,,shouldJoin])=>[label,shouldJoin?"room":""]));
+});
