@@ -408,6 +408,27 @@ test("the card expands the full roster, with role matches first and self shown w
     assert.equal(button().props["aria-expanded"], false);
 });
 
+test("other room controls retain one heading type when joining or leaving another room", async t => {
+    const {connection, render, refresh} = mountVoiceSearch(t, {includeCurrent: true});
+    const heading = name => find(render(), node => hasClass(node, "bomzhikhi-channel-title") && text(node) === name);
+    const level = node => /^h[1-6]$/.test(node.type) ? Number(node.type[1]) :
+        node.props.role === "heading" ? node.props["aria-level"] : null;
+    const toggle = () => action(heading("Alpha"), "Состав канала «Alpha»");
+    openRoster(render, "Alpha");
+    const first = heading("Alpha");
+    const id = toggle().props["aria-controls"];
+    for (const current of ["current", null, "current"]) {
+        connection.id = current; await refresh();
+        const other = heading("Alpha");
+        assert.equal(other.type, first.type, "a different room changing cannot replace the button’s heading ancestor");
+        assert.equal(level(other), current ? 5 : 4);
+        assert.equal(level(heading("Zulu")), current ? 5 : 4);
+        assert.equal(toggle().type, "button");
+        assert.equal(toggle().props["aria-expanded"], true);
+        assert.equal(toggle().props["aria-controls"], id);
+    }
+});
+
 test("the enabled member default opens current and other voice channel disclosures", t => {
     const {render} = mountVoiceSearch(t, {expandRoleMembersByDefault: true});
     const memberLists = findAll(render(), node => hasClass(node, "bomzhikhi-channel-members"));
@@ -2915,4 +2936,22 @@ test("queued view work commits only while its original mount and observed sessio
         for (const dispose of cleanups) dispose?.();
         stop();
     }
+});
+
+test("guild favorite membership is inspected only when matching rows exist", () => {
+    let iterations = 0;
+    const favoriteGuildIds = ["g"], values = favoriteGuildIds[Symbol.iterator].bind(favoriteGuildIds);
+    favoriteGuildIds[Symbol.iterator] = () => { iterations++; return values(); };
+    const {render} = mountPanel({}, {favoriteRoleIds: [], excluded: {}, excludedCategories: {}}, null,
+        {guildChoices: [{id:"g", name:"Сервер"}], favoriteGuildIds});
+    const trigger = find(render(), node => node.props?.["aria-label"]?.startsWith("Выбрать сервер"));
+    assert.equal(iterations, 0);
+    trigger.props.onClick();
+    const input = find(render(), node => node.props?.["aria-label"] === "Поиск сервера");
+    assert.ok(iterations > 0);
+    iterations = 0;
+    input.props.onChange({target:{value:"нет совпадений"}});
+    const tree = render();
+    assert.ok(find(tree, node => node.props?.role === "status" && text(node) === "Серверы не найдены."));
+    assert.equal(iterations, 0);
 });

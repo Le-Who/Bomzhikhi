@@ -509,3 +509,77 @@ test("Moonlight loads the built extension, preserves its update setting and clea
     assert.equal(rendered, undefined);
 
 });
+
+function movablePanel(saveMode = "ok") {
+    const probe = panelProbe(), attempted = [], errors = [], observers = [], capture = new Set();
+    const viewport = {clientWidth: 400, clientHeight: 300}, bag = {panelPosition: {x: 20, y: 30}};
+    function target() {
+        const fns = new Map();
+        return {addEventListener(k, f, o) {
+            fns.set(k, f); o?.signal?.addEventListener("abort", () => fns.delete(k), {once: true});
+        }, fire(type, details = {}) { fns.get(type)?.({type, ...details}); }};
+    }
+    const window = {...target(), requestAnimationFrame: () => 1, cancelAnimationFrame() {}, setTimeout: () => 1, clearTimeout() {}};
+    const document = {documentElement: viewport}, api = {React: probe.React,
+        Data: {load: k => bag[k], save: (k, v) => {
+            attempted.push([k, v.x, v.y]); if (saveMode === "false") return false;
+            if (saveMode === "throw") throw Error("test detail"); bag[k] = {...v};
+        }}, UI: {showToast: (t, o) => errors.push([t, o?.type])}, Webpack: {getStore: () => undefined, getByKeys() {}, getByStrings() {}}};
+    class ResizeObserver { constructor(f) {this.f = f; observers.push(this)} observe() {} disconnect() {this.closed = true} }
+    const source = readFileSync(join(__dirname, "..", "Bomzhikhi.plugin.js"), "utf8");
+    let panel, title;
+    const create = probe.React.createElement;
+    // bind the two actual dialog/header refs before its layout effects, leaving unrelated DOM unmounted
+    probe.React.createElement = (c, p, ...children) => {
+        if (p?.className === "bomzhikhi-panel") p.ref.current = panel;
+        if (p?.className === "bomzhikhi-header-main") p.ref.current = title;
+        return create(c, p, ...children);
+    };
+    // Keep one factory across close/reopen, matching the shipped plugin lifecycle.
+    const Component = vm.runInNewContext(source + "\ncreatePanel(api, createDiscordAdapter(api))",
+        {module: {}, api, window, document, ResizeObserver, AbortController, queueMicrotask});
+    function open() {
+        const css = new Map(); panel = {offsetWidth: 160, offsetHeight: 100, classList:{add(){}}, style:{setProperty:(k,v)=>css.set(k,v)}, focus(){},
+            getBoundingClientRect:()=>({left:parseFloat(css.get("--bomzhikhi-left") || 20), top:parseFloat(css.get("--bomzhikhi-top") || 30)})};
+        title = {...target(), setPointerCapture: id => capture.add(id), hasPointerCapture:id=>capture.has(id), releasePointerCapture:id=>capture.delete(id)};
+        probe.render({component:Component,props:{guildId:"g",preferences:{roleId:null,favoriteRoleIds:[],excluded:{},excludedCategories:{}}}});
+    }
+    open();
+    return {open, close:()=>probe.unmount(), rect:()=>Object.values(panel.getBoundingClientRect()), view:viewport,
+        resize:()=>window.fire("resize"), observer:()=>observers.at(-1), capture,
+        pointer:(kind, id=1, x=25, y=35, opts={})=>title.fire(kind,{pointerId:id,clientX:x,clientY:y,isPrimary:true,button:0,...opts}),
+        attempted,errors,bag,allow:()=>{saveMode="ok"}};
+}
+
+test("panel dragging ignores stationary or foreign pointers and persists the position actually visible after resize", () => {
+    const h = movablePanel(); assert.deepEqual(h.rect(), [20,30]);
+    h.pointer("pointerdown",2,25,35,{isPrimary:false}); h.pointer("pointerdown",3,25,35,{button:1}); assert.equal(h.capture.size,0);
+    h.pointer("pointerdown");h.pointer("pointermove");h.pointer("pointerup");assert.deepEqual(h.attempted,[]);
+    h.pointer("pointerdown");h.pointer("pointerdown",2);h.pointer("pointermove",2,200,201);h.pointer("pointerup",2);assert.deepEqual(h.rect(),[20,30]);
+    h.pointer("pointermove",1,999,999);assert.deepEqual(h.rect(),[240,200]);h.view.clientWidth=180;h.view.clientHeight=90;h.resize();
+    assert.deepEqual(h.rect(),[20,0]);h.pointer("pointerup");h.pointer("lostpointercapture");assert.deepEqual(h.attempted,[["panelPosition",20,0]]);
+    h.close();assert.equal(h.observer().closed,true);h.open();assert.deepEqual(h.rect(),[20,0]);h.close();
+});
+
+for (const mode of ["false","throw"]) test("panel position survives " + mode + " storage failure in this plugin session and retries once", () => {
+    const h = movablePanel(mode); h.pointer("pointerdown"); h.pointer("pointermove",1,100,125); h.pointer("pointerup"); h.pointer("lostpointercapture");
+    assert.deepEqual(h.rect(),[95,120]);assert.deepEqual(h.bag.panelPosition,{x:20,y:30});
+    assert.equal(h.errors.length,1);assert.equal(h.errors[0][1],"error");assert.match(h.errors[0][0],/сохранить/);assert.doesNotMatch(h.errors[0][0],/test detail|panelPosition/);
+    h.close();h.open();assert.deepEqual(h.rect(),[95,120]);h.allow();
+    h.pointer("pointerdown",1,98,122);h.pointer("pointercancel",1,98,122);assert.equal(h.attempted.length,1);
+    h.pointer("pointerdown",1,98,122);h.pointer("pointerup",1,98,122);h.pointer("lostpointercapture");
+    assert.equal(h.attempted.length,2);assert.equal(h.errors.length,1);assert.deepEqual(h.bag.panelPosition,{x:95,y:120});
+    h.close();h.bag.panelPosition={x:7,y:8};h.open();assert.deepEqual(h.rect(),[7,8]);h.close();
+});
+
+test("panel teardown releases capture, disconnects resize and does not save an unfinished drag", () => {
+    const h = movablePanel();h.pointer("pointerdown");h.pointer("pointermove",1,100,120);assert.ok(h.capture.has(1));
+    h.close();assert.equal(h.observer().closed,true);assert.equal(h.capture.size,0);h.pointer("pointerup");assert.equal(h.attempted.length,0);
+});
+
+test("resizing during an active captured drag commits its visible, clamped drop point", () => {
+    const h = movablePanel();h.pointer("pointerdown");h.pointer("pointermove",1,999,999);
+    assert.deepEqual(h.rect(),[240,200]);h.view.clientWidth=180;h.view.clientHeight=90;h.observer().f();
+    assert.deepEqual(h.rect(),[20,0]);h.pointer("pointerup");assert.deepEqual(h.attempted,[["panelPosition",20,0]]);
+    h.close();
+});

@@ -26,7 +26,7 @@ function userSession() {
             React: {createElement: (_, value) => value}
         };
         const plugin = Object.assign(new Plugin(), {
-            api, guildId: guild, preferences: disk.get("guildPreferences") ?? {}, Panel() {},
+            api, guildId: guild, preferences: disk.get("guildPreferences") ?? {}, trackedUsers: disk.get("trackedUsers") ?? {}, Panel() {},
             panelMount: {render(value) { props = value; }},
             adapter: createAdapter({Webpack: {getByKeys: () => undefined, getStore: name => ({
                 SelectedGuildStore: {getGuildId: () => guild}, GuildRoleStore: roles,
@@ -41,6 +41,8 @@ function userSession() {
 
 const entry = {id:"17", name:"Example"};
 const actions = [
+    ["add saved name", c => c.props().onTrack(entry), c => Object.hasOwn(c.props().trackedUsers, entry.id), () => {}],
+    ["remove saved name", c => c.props().onUntrack(entry.id), c => !Object.hasOwn(c.props().trackedUsers, entry.id), c => c.props().onTrack(entry)],
     ["favorite server", c => c.props().onToggleFavoriteGuild("alpha"), c => c.props().favoriteGuildIds.includes("alpha"), () => {}],
     ["pause updates", c => c.props().onAutoRefreshChannels(false), c => !c.props().autoRefreshChannels, () => {}],
     ["update interval", c => c.props().onChannelRefreshSeconds(12), c => c.props().channelRefreshSeconds === 12, () => {}],

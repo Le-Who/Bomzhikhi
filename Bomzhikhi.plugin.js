@@ -1718,6 +1718,7 @@ body:has(${hostModalSelector}) #bomzhikhi-root .bomzhikhi-panel {
 `;
 
 function createPanel(api, adapter, React = api.React) {
+    let unsavedPosition = null; // Only this plugin session, across dialog mounts.
     const { createElement: h, useEffect, useLayoutEffect, useMemo, useRef, useState } = React;
     const icons = {
         role: "M10 17v-2a4 4 0 0 0-8 0v2m7-9a3 3 0 1 1-6 0 3 3 0 0 1 6 0Zm4-3a3 3 0 0 1 0 6m1 2a4 4 0 0 1 4 4",
@@ -1955,7 +1956,7 @@ function createPanel(api, adapter, React = api.React) {
         [guildChoices, guildSearchActive]);
         const matchingGuilds = !guildPickerOpen ? [] : !guildSearch ? guildChoices
             : guildChoices.filter(({name}) => (guildNames.get(name) ?? normalizeRoleName(name)).includes(guildSearch));
-        const favoriteGuildIdSet = new Set(favoriteGuildIds);
+        const favoriteGuildIdSet = matchingGuilds.length ? new Set(favoriteGuildIds) : null;
         const favoriteGuilds = matchingGuilds.filter(guild => favoriteGuildIdSet.has(guild.id));
         const otherGuilds = matchingGuilds.filter(guild => !favoriteGuildIdSet.has(guild.id));
         const channelSort = normalizeChannelSort(preferences.channelSort);
@@ -2377,15 +2378,14 @@ function createPanel(api, adapter, React = api.React) {
             const panel = panelRef.current;
             const title = titleRef.current;
             if (!panel || !title) return;
-            const saved = api.Data.load("panelPosition");
+            const saved = unsavedPosition ?? api.Data.load("panelPosition");
             let position = Number.isFinite(saved?.x) && Number.isFinite(saved?.y) ? saved : null;
             let drag = null;
             let maxX;
             let maxY;
 
-            const applyPosition = point => {
-                const x = Math.min(Math.max(point.x, 0), maxX);
-                const y = Math.min(Math.max(point.y, 0), maxY);
+            const clamp = ({x, y}) => ({x: Math.min(Math.max(x, 0), maxX), y: Math.min(Math.max(y, 0), maxY)});
+            const applyPosition = ({x, y}) => {
                 panel.style.setProperty("--bomzhikhi-left", `${x}px`);
                 panel.style.setProperty("--bomzhikhi-top", `${y}px`);
                 panel.classList.add("bomzhikhi-positioned");
@@ -2399,33 +2399,38 @@ function createPanel(api, adapter, React = api.React) {
                 title.setPointerCapture(event.pointerId);
                 drag = {
                     pointerId: event.pointerId,
-                    offsetX: event.clientX - bounds.left,
-                    offsetY: event.clientY - bounds.top,
+                    offsetX: event.clientX - bounds.left, startX: bounds.left,
+                    offsetY: event.clientY - bounds.top, startY: bounds.top,
                     moved: false
                 };
             };
 
             const moveDrag = event => {
-                if (event.pointerId !== drag?.pointerId) return;
-                position = applyPosition({
+                if (!drag || event.pointerId !== drag.pointerId) return;
+                const next = clamp({
                     x: event.clientX - drag.offsetX,
                     y: event.clientY - drag.offsetY
                 });
-                drag.moved = true;
+                const moved = next.x !== drag.startX || next.y !== drag.startY;
+                if (moved || drag.moved) position = applyPosition(next);
+                drag.moved = moved;
             };
 
             const finishDrag = event => {
-                if (event.pointerId !== drag?.pointerId) return;
-                const { moved } = drag;
+                if (!drag || event.pointerId !== drag.pointerId) return;
+                const {moved} = drag;
                 drag = null;
-                if (moved) api.Data.save("panelPosition", position);
+                if (!moved && !(unsavedPosition && event.type === "pointerup")) return;
+                position = applyPosition(clamp(position));
+                unsavedPosition = saveUiPreference(api, "panelPosition", position,
+                    "Не удалось сохранить положение панели. Нажмите на заголовок ещё раз.") ? null : position;
             };
 
             const fitPanel = () => {
                 const viewport = document.documentElement;
                 maxX = Math.max(0, viewport.clientWidth - panel.offsetWidth);
                 maxY = Math.max(0, viewport.clientHeight - panel.offsetHeight);
-                if (position) applyPosition(position);
+                if (position) applyPosition(clamp(position));
             };
 
             const sizeObserver = new ResizeObserver(fitPanel);
@@ -2672,7 +2677,7 @@ function createPanel(api, adapter, React = api.React) {
             .map(([id, name]) => ({id, name, identity: renderMemberIdentity({id, name}, guildId, undefined, sameRoomScope, profileFeedback)})),
         [guildId, roomOwner, JSON.stringify(excluded)]);
 
-        const renderChannel = (channel, heading) => {
+        const renderChannel = (channel, headingLevel) => {
             const expanded = memberDisclosures.get(channel.id) ?? expandRoleMembersByDefault;
             const rosterId = `bomzhikhi-roster-${channel.id}`;
             const toggleRoster = () => ownsRoom() && setMemberDisclosures(previous => {
@@ -2709,7 +2714,7 @@ function createPanel(api, adapter, React = api.React) {
             },
                 h("div", { className: "bomzhikhi-channel-header" },
                     h("div", { className: "bomzhikhi-channel-heading" },
-                        h(heading, { className: "bomzhikhi-channel-title" }, h("button", {
+                        h("div", {className: "bomzhikhi-channel-title", role: "heading", "aria-level": headingLevel}, h("button", {
                             type: "button", className: "bomzhikhi-channel-toggle",
                             "aria-label": `Состав канала «${channel.name}»`,
                             "aria-description": [memberSummary, roleCounterLabel, cameraCounterLabel, streamCounterLabel]
@@ -2764,8 +2769,8 @@ function createPanel(api, adapter, React = api.React) {
                                     onClick: event => {
                                         event.stopPropagation();
                                         if (!ownsRoom()) return;
-                                        event.currentTarget.nextElementSibling?.focus({preventScroll: true});
-                                        onTrack?.(member);
+                                        const next = event.currentTarget.nextElementSibling;
+                                        if (onTrack?.(member) !== false) next?.focus({preventScroll: true});
                                     }
                                 }, icon("track")),
                                 h("button", {
@@ -2903,8 +2908,7 @@ function createPanel(api, adapter, React = api.React) {
                             !entry.joinable),
                         actionIcon("exclude", `Перестать отслеживать: ${entry.name}`, () => {
                             if (!acceptsWork()) return;
-                            watchedTabRef.current?.focus();
-                            onUntrack?.(entry.id);
+                            if (onUntrack?.(entry.id) !== false) watchedTabRef.current?.focus();
                         })))))
             : !watchAddOpen && h("p", {className: "bomzhikhi-muted bomzhikhi-empty"}, onTrackByQuery
                 ? "Список пуст. Добавьте пользователя по ID или имени Discord."
@@ -3067,13 +3071,13 @@ function createPanel(api, adapter, React = api.React) {
                     className: "bomzhikhi-channel-group", "aria-labelledby": "bomzhikhi-current-channel-heading"
                 },
                     h("h4", { className: "bomzhikhi-section-title", id: "bomzhikhi-current-channel-heading" }, "Текущий голосовой канал"),
-                    renderChannel(currentChannel, "h5")),
+                    renderChannel(currentChannel, 5)),
                 otherChannels.length > 0 && h("div", { className: "bomzhikhi-channel-group" },
                     currentChannel && h("h4", { className: "bomzhikhi-section-title", id: "bomzhikhi-other-channels-heading" }, "Другие каналы"),
                     h("ul", {
                         className: "bomzhikhi-channels",
                         "aria-labelledby": currentChannel ? "bomzhikhi-other-channels-heading" : undefined
-                    }, otherChannels.map(channel => renderChannel(channel, currentChannel ? "h5" : "h4")))))),
+                    }, otherChannels.map(channel => renderChannel(channel, currentChannel ? 5 : 4)))))),
         h("details", { className: "bomzhikhi-filters", hidden: watching,
             onToggle: event => {
                 if (event.target === event.currentTarget) setExclusionsOpen(event.currentTarget.open);
@@ -3354,11 +3358,11 @@ function normalizeSavedNames(value) {
 }
 
 // Data.save may return nothing on success. Only an explicit refusal or a thrown error signals failure.
-function saveUiPreference(api, key, value) {
+function saveUiPreference(api, key, value, failure = "Не удалось сохранить настройку. Попробуйте ещё раз.") {
     try {
         if (api.Data.save(key, value) !== false) return true;
     } catch { /* Handled like a refused write below. */ }
-    api.UI?.showToast?.("Не удалось сохранить настройку. Попробуйте ещё раз.", {type: "error"});
+    if (failure) api.UI?.showToast?.(failure, {type: "error"});
     return false;
 }
 
@@ -3521,7 +3525,7 @@ class BomzhikhiPanel {
         };
     }
 
-    updateTrackedUsers(id, name) {
+    updateTrackedUsers(id, name, failure = "Не удалось сохранить список. Попробуйте ещё раз.") {
         if (!this.panelMount || !isPreferenceId(id)) return false;
         const trackedUsers = this.trackedUsers;
         const exists = Object.hasOwn(trackedUsers, id);
@@ -3534,7 +3538,7 @@ class BomzhikhiPanel {
             const {[id]: removed, ...remaining} = trackedUsers;
             updated = remaining;
         }
-        this.api.Data.save("trackedUsers", updated);
+        if (!saveUiPreference(this.api, "trackedUsers", updated, failure)) return false;
         this.trackedUsers = updated;
         this.renderPanel();
         return true;
@@ -3551,7 +3555,7 @@ class BomzhikhiPanel {
             if (id === accountId) return {status: "self"};
             if (Object.hasOwn(this.trackedUsers, id)) return {status: "duplicate"};
             const label = typeof name === "string" && name.trim() ? name : id;
-            return this.updateTrackedUsers(id, label) ? {status: "added", name: label} : {status: "unavailable"};
+            return this.updateTrackedUsers(id, label, null) ? {status: "added", name: label} : {status: "unavailable"};
         }
         catch {
             return {status: "unavailable"};
