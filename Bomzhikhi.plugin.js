@@ -1913,6 +1913,12 @@ function createPanel(api, adapter, React = api.React) {
                 : Array.from(initials).slice(0, 3).join("").toLocaleUpperCase("ru"));
     }
 
+    function reducePicker(active, action) {
+        if (action.open) return {kind:action.open, text:"", opener:action.opener};
+        if (active?.kind !== action.kind || active.text === action.text) return active;
+        return action.text === null ? null : {...active, text:action.text};
+    }
+
     return function Panel({
         guildId, guildChoices = [], favoriteGuildIds = [], focusGuildButton, onBrowseGuild, onToggleFavoriteGuild,
         onRevealSidebar, isRoomPanelCurrent,
@@ -1935,8 +1941,10 @@ function createPanel(api, adapter, React = api.React) {
         const [exclusionsOpen, setExclusionsOpen] = useState(false);
         const [categoryExpanded, setCategoryExpanded] = useState(false);
         const categoriesOpen = exclusionsOpen && categoryExpanded;
-        const [roleQuery, setRoleQuery] = useState(searchDraft?.kind === "role" ? searchDraft.text : null);
-        const [guildQuery, setGuildQuery] = useState(searchDraft?.kind === "guild" ? searchDraft.text : null);
+        const [picker, setPicker] = useState(searchDraft);
+        const kind = picker?.kind;
+        const roleQuery = kind === "role" ? picker.text : null;
+        const dispatchPicker = action => setPicker(active => reducePicker(active, action));
         const restoringSearch = useRef(searchDraft?.kind);
         const [joinStatus, setJoinStatus] = useState(null);
         const panelRef = useRef(null);
@@ -1963,7 +1971,6 @@ function createPanel(api, adapter, React = api.React) {
         const guildPickerRef = useRef(null);
         const focusedGuildFavorite = useRef(null);
         const roleButtonRef = useRef(null);
-        const roleOpener = useRef(null);
         const focusedControl = useRef(null);
         const resultsRef = useRef(null);
         const exclusionsRef = useRef(null);
@@ -1972,8 +1979,8 @@ function createPanel(api, adapter, React = api.React) {
         const voiceFeedback = useRef(null), profileFeedback = useRef(null);
         const roleId = preferences.roleId;
         const displayedGuild = guildChoices.find(guild => guild.id === guildId);
-        const guildPickerOpen = guildQuery !== null;
-        const guildSearch = guildPickerOpen ? normalizeRoleName(guildQuery) : "";
+        const guildPickerOpen = kind === "guild";
+        const guildSearch = guildPickerOpen ? normalizeRoleName(picker.text) : "";
         const guildSearchActive = Boolean(guildSearch);
         const guildNames = useMemo(() => guildSearchActive
             ? new Map(guildChoices.map(({name}) => [name, normalizeRoleName(name)])) : null,
@@ -2480,18 +2487,14 @@ function createPanel(api, adapter, React = api.React) {
         }, []);
 
 
-        const focusSearch = (kind, ref) => {
+        useEffect(() => {
+            if (!kind) return;
             if (restoringSearch.current === kind) {
                 restoringSearch.current = null;
                 if (!focusOnOpen?.()) return;
             }
-            ref.current?.focus({preventScroll: true});
-        };
-
-        useEffect(() => {
-            if (pickerOpen) focusSearch("role", searchRef);
-            else roleOpener.current = null;
-        }, [pickerOpen]);
+            (kind === "role" ? searchRef : guildSearchRef).current?.focus({preventScroll:true});
+        }, [kind]);
 
         useLayoutEffect(() => {
             const reveal = revealSelectedRole.current;
@@ -2506,10 +2509,6 @@ function createPanel(api, adapter, React = api.React) {
             reveal.order = roleOrder;
             reveal.top = scroll.scrollTop;
         }, [roleOrder]);
-
-        useEffect(() => {
-            if (guildPickerOpen) focusSearch("guild", guildSearchRef);
-        }, [guildPickerOpen]);
 
         useEffect(() => {
             if (focusGuildButton) guildButtonRef.current?.focus({preventScroll: true});
@@ -2565,19 +2564,16 @@ function createPanel(api, adapter, React = api.React) {
             if (visible && doc.activeElement === doc.body && doc.hasFocus()) anchor.current?.focus({preventScroll: true});
         });
 
-        const openPicker = (trigger = roleButtonRef.current) => {
-            roleOpener.current = trigger;
-            revealSelectedRole.current = roleId ? {order: null, top: null} : null;
-            setGuildQuery(null);
-            setRoleQuery("");
+        const openPicker = (kind, opener) => {
+            revealSelectedRole.current = kind === "role" && roleId ? {order:null, top:null} : null;
+            dispatchPicker({open:kind, opener});
         };
 
-        const closePicker = () => {
-            revealSelectedRole.current = null;
-            setRoleQuery(null);
-            const trigger = pickerOpen ? roleOpener.current : null;
-            roleOpener.current = null;
-            focusConnected(trigger, roleButtonRef.current, panelRef.current);
+        const closePicker = (which = "role") => {
+            const role = which === "role";
+            if (role) revealSelectedRole.current = null;
+            dispatchPicker({kind:which, text:null});
+            focusConnected(role && pickerOpen && picker.opener, (role ? roleButtonRef : guildButtonRef).current, panelRef.current);
         };
 
         const selectRole = (id) => {
@@ -2587,10 +2583,10 @@ function createPanel(api, adapter, React = api.React) {
         const toggleRole = event => {
             if (!selectedRole) {
                 if (pickerOpen) closePicker();
-                else openPicker(event?.currentTarget);
+                else openPicker("role", event?.currentTarget);
                 return;
             }
-            setRoleQuery(null);
+            dispatchPicker({kind:"role", text:null});
             onRoleFilter(!searchRoleId);
         };
 
@@ -2624,13 +2620,8 @@ function createPanel(api, adapter, React = api.React) {
                 h(RoleLabel, {role}),
                 role.showId && h("small", { className: "bomzhikhi-role-id bomzhikhi-muted" }, role.id)))));
 
-        const closeGuildPicker = () => {
-            setGuildQuery(null);
-            focusConnected(guildButtonRef.current, panelRef.current);
-        };
-
         const selectGuild = id => {
-            if (onBrowseGuild?.(id)) closeGuildPicker();
+            if (onBrowseGuild?.(id)) closePicker("guild");
         };
 
         const handleGuildPickerKeys = event => pickerKeys(event, guildSearchRef, guildPickerRef,
@@ -2661,7 +2652,7 @@ function createPanel(api, adapter, React = api.React) {
             event.stopPropagation();
             if (event.repeat) return; // One press dismisses one layer, even after focus returns to its opener.
             if (watching && watchAddOpen) closeWatchAdd();
-            else if (guildPickerOpen) closeGuildPicker();
+            else if (guildPickerOpen) closePicker("guild");
             else if (pickerOpen) closePicker();
             else onClose();
         };
@@ -2834,14 +2825,7 @@ function createPanel(api, adapter, React = api.React) {
                 title: displayedGuild?.name ?? "Выбрать сервер",
                 "aria-expanded": guildPickerOpen, "aria-controls": guildPickerOpen ? "bomzhikhi-guild-picker" : undefined,
                 disabled: !guildChoices.length,
-                onClick: () => {
-                    if (guildPickerOpen) closeGuildPicker();
-                    else {
-                        revealSelectedRole.current = null;
-                        setRoleQuery(null);
-                        setGuildQuery("");
-                    }
-                }
+                onClick: () => guildPickerOpen ? closePicker("guild") : openPicker("guild")
             }, h(GuildAvatar, {guild: displayedGuild})),
             h("div", { className: "bomzhikhi-header-main", ref: titleRef },
                 h("div", null,
@@ -2860,7 +2844,7 @@ function createPanel(api, adapter, React = api.React) {
         },
             h("input", {
                 type: "search", className: "bomzhikhi-search", ref: guildSearchRef, "aria-label": "Поиск сервера",
-                placeholder: "Название сервера", value: guildQuery, onChange: event => setGuildQuery(event.target.value)
+                placeholder: "Название сервера", value: picker.text, onChange: event => dispatchPicker({kind:"guild", text:event.target.value})
             }),
             matchingGuilds.length > 0
                 ? h("ul", {className: "bomzhikhi-guild-options"},
@@ -2975,7 +2959,7 @@ function createPanel(api, adapter, React = api.React) {
                     "aria-labelledby": "bomzhikhi-role-heading bomzhikhi-role-selection",
                     "aria-controls": pickerOpen ? "bomzhikhi-role-picker" : undefined,
                     disabled: roles.length === 0,
-                    onClick: () => pickerOpen ? closePicker() : openPicker()
+                    onClick: () => pickerOpen ? closePicker() : openPicker("role", roleButtonRef.current)
                 },
                 h("span", {
                     id: "bomzhikhi-role-selection", className: "bomzhikhi-role-selection",
@@ -3005,7 +2989,7 @@ function createPanel(api, adapter, React = api.React) {
                         placeholder: "Название, эмодзи или ID роли", "aria-label": "Поиск по названию, эмодзи или ID роли",
                         value: roleQuery, onChange: event => {
                             revealSelectedRole.current = null;
-                            setRoleQuery(event.target.value);
+                            dispatchPicker({kind:"role", text:event.target.value});
                         }
                     }),
                     matchingRoles.length

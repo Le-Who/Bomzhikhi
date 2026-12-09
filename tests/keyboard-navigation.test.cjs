@@ -69,7 +69,7 @@ function openPicker(kind, query = "", saveRole, names = ["Alpha", "Beta", "Gamma
             preventDefault() { consumed++; }, stopPropagation() { consumed++; }});
         return consumed;
     };
-    return {key, search, options, other, selected, getPicker, find, hasClass, escape, closes: () => closes};
+    return {key, search, options, other, selected, getPicker, find, hasClass, render, escape, closes: () => closes};
 }
 
 for (const kind of ["role", "guild"]) {
@@ -135,3 +135,18 @@ for (const kind of ["role", "guild"]) {
         assert.deepEqual(h.selected, ["1"]);
     });
 }
+
+test("a retired search callback cannot reopen its picker or alter the other draft", () => {
+    for (const kind of ["role", "guild"]) {
+        const other = kind === "role" ? "guild" : "role";
+        const h = openPicker(kind, "old");
+        const control = name => h.find(h.render(), node => h.hasClass(node, name));
+        const input = name => h.find(control(name + "-picker"), node => node.type === "input");
+        const retired = input(kind).props.onChange;
+        control(other + "-button").props.onClick();
+        input(other).props.onChange({target: {value: "current"}});
+        retired({target: {value: "late"}});
+        assert.equal(control(kind + "-picker"), undefined);
+        assert.equal(input(other).props.value, "current");
+    }
+});
