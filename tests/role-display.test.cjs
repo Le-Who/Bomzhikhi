@@ -1474,8 +1474,53 @@ test("timed channel refresh coalesces events, keeps access live and cancels sche
     restart();
     assert.deepEqual(counts(), ["1"]);
     assert.equal(timerCount(), 1);
+    advanceTime(12000);
+    assert.equal(flushFrames(), 1);
+    assert.deepEqual(counts(), ["3"]);
+    const changeInterval = value => {
+        pick(value);
+        cleanup.forEach(callback => callback?.());
+        render();
+        cleanup = runEffects(); // do not consume the first frame of the new effect
+    };
+    const beforeChange = reads;
+    occupants.push("four");
+    await emit();
+    assert.equal(timerCount(), 1);
+    changeInterval("0");
+    assert.equal(timerCount(), 0);
+    assert.equal(reads, beforeChange);
+    assert.equal(flushFrames(), 1, "Сразу must deliver a timed update even without another event");
+    assert.deepEqual(counts(), ["4"]);
+    assert.equal(reads, beforeChange + 1);
+    assert.equal(flushFrames(), 0);
+
+    // Opposite race: leave immediate mode after a store notification, before its frame.
+    occupants.push("five");
+    await emit();
+    changeInterval("5");
+    assert.equal(flushFrames(), 0, "the old immediate frame was cancelled");
+    assert.equal(timerCount(), 1);
+    advanceTime(4999);
+    assert.equal(flushFrames(), 0);
+    advanceTime(1);
+    assert.equal(flushFrames(), 1);
+    assert.deepEqual(counts(), ["5"]);
+    assert.equal(reads, beforeChange + 2);
+
+    changeInterval("0");
+    assert.equal(flushFrames(), 0, "a clean transition does not read the list again");
+    changeInterval("5");
+    occupants.pop();
+    await emit();
+    changeInterval("0");
+    await emit(); // a genuine additional change coalesces with the transition frame
+    const finalReads = reads;
     cleanup.forEach(callback => callback?.());
     cleanup = [];
+    assert.equal(flushFrames(), 0, "unmount cancels even the inherited pending frame");
+    advanceTime(10000);
+    assert.equal(reads, finalReads);
     assert.equal(timerCount(), 0);
     assert.equal(voice.size, 0);
     assert.equal(access.size, 0);
@@ -2243,4 +2288,43 @@ test("guild picker finds a canonical equivalent without selecting the different 
     assert.deepEqual(hits.map(node => text(node.children.at(-1))), [original]);
     hits[0].props.onClick();
     assert.deepEqual(selected, ["birch"]);
+});
+
+test("excluded profile identities reuse unchanged content without reusing restore actions or guild context", async () => {
+    const first = "345678901234567890", second = "345678901234567891";
+    const preferences = {roleId: null, favoriteRoleIds: [], excluded: {[first]: "Первый"}, excludedCategories: {}};
+    const restored = [], opened = [];
+    const handlers = {guildId: "a", onRestore: id => restored.push(["old", id])};
+    const open = () => {
+        const panel = mountPanel({}, preferences, undefined, handlers);
+        panel.adapter.openMemberProfile = async (id, context) => { opened.push([id, context.guildId]); return true; };
+        return panel;
+    };
+    const profile = (tree, name) => action(tree, "Открыть профиль Discord: " + name);
+    const clickProfile = (tree, name) => profile(tree, name).props.onClick({currentTarget: {}, stopPropagation() {}});
+    let panel = open(), tree = panel.render(), identity = profile(tree, "Первый").props;
+    preferences.excluded = {...preferences.excluded};
+    handlers.onRestore = id => restored.push(["new", id]);
+    tree = panel.render();
+    assert.equal(profile(tree, "Первый").props, identity); // the fixture's memo was not evicted
+    action(tree, "Вернуть в результаты: Первый").props.onClick();
+    assert.deepEqual(restored, [["new", first]]);
+    preferences.excluded[first] = "Новое имя";
+    tree = panel.render();
+    assert.equal(profile(tree, "Первый"), undefined);
+    assert.ok(profile(tree, "Новое имя"));
+    delete preferences.excluded[first];
+    preferences.excluded[second] = "Новое имя"; // same visible label, different person
+    tree = panel.render();
+    await clickProfile(tree, "Новое имя");
+    handlers.guildId = "b";
+    tree = panel.render();
+    await clickProfile(tree, "Новое имя");
+    assert.deepEqual(opened, [[second, "a"], [second, "b"]]);
+    identity = profile(tree, "Новое имя").props;
+    panel = open(); // fresh mount has no dependency on the old panel's memo
+    tree = panel.render();
+    assert.notEqual(profile(tree, "Новое имя").props, identity);
+    await clickProfile(tree, "Новое имя");
+    assert.deepEqual(opened.at(-1), [second, "b"]);
 });

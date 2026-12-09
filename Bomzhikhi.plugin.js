@@ -345,7 +345,10 @@ function createDiscordAdapter(api) {
         const nativeGuildId = getNativeGuildId();
         const available = guilds?.getGuilds?.();
         if (!available) return nativeGuildId;
-        if (!Object.keys(available).length) return null;
+        // A known enumerable guild proves this snapshot is not temporarily empty.
+        const known = nativeGuildId || browsedGuildId || lastNativeGuildId;
+        const listed = typeof known === "string" && Object.prototype.propertyIsEnumerable.call(available, known);
+        if (!listed && !Object.keys(available).length) return null;
         if (nativeGuildId && available[nativeGuildId] && !available[nativeGuildId].unavailable) {
             lastNativeGuildId = nativeGuildId;
         }
@@ -1746,6 +1749,40 @@ function createPanel(api, adapter, React = api.React) {
         else (options[index - 1] ?? search.current).focus();
     };
 
+    const memberMedia = (type, label, source) => h("span", {
+        "data-kind": type, "data-source": source, role: "img", "aria-label": label, title: label
+    }, icon(type));
+    const renderMemberIdentity = ({id, name, self, camera, stream, mute, deaf}, contextGuildId, contextChannelId) =>
+        h("span", {className: "bomzhikhi-member-identity"},
+        isDiscordUserId(id) ? h("button", {
+            type: "button", className: "bomzhikhi-member-name bomzhikhi-member-open",
+            "aria-label": `Открыть профиль Discord: ${name}`, "aria-haspopup": "dialog",
+            title: "Открыть профиль в Discord",
+            onClick: async event => {
+                event.stopPropagation();
+                const button = event.currentTarget;
+                const opened = await adapter.openMemberProfile(id, {
+                    guildId: contextGuildId, channelId: contextChannelId,
+                    onModalClose: () => window.requestAnimationFrame(() => {
+                        if (button.isConnected) button.focus({preventScroll: true});
+                    })
+                });
+                if (!opened) api.UI?.showToast?.("Не удалось открыть профиль в Discord.", {type: "error"});
+            }
+        }, name) : h("span", {className: "bomzhikhi-member-name"}, name),
+        (camera || stream || mute || deaf) && h("span", {className: "bomzhikhi-member-media"},
+            camera && memberMedia("camera", "Камера включена"),
+            stream && memberMedia("stream", "Стримит"),
+            mute && memberMedia("mute", mute === "server" ? "Микрофон отключён сервером" : "Микрофон отключён участником", mute),
+            deaf && memberMedia("deaf", deaf === "server" ? "Наушники отключены сервером" : "Наушники отключены участником", deaf)),
+        !self && isDiscordUserId(id) && h("span", {className: "bomzhikhi-member-profiles"},
+            MEMBER_PROFILES.map(({label, url, icon}) => h("a", {
+                key: label, className: "bomzhikhi-button",
+                href: url + id, target: "_blank", rel: "noopener noreferrer",
+                "aria-label": `Открыть профиль ${name} в ${label}`,
+                title: label, onClick: event => event.stopPropagation()
+            }, h("img", {src: icon, alt: "", draggable: false})))));
+
     function RoleLabel({role}) {
         const [failedIcon, setFailedIcon] = useState(null);
         const icon = role?.iconUrl && role.iconUrl !== failedIcon ? role.iconUrl : null;
@@ -2165,12 +2202,12 @@ function createPanel(api, adapter, React = api.React) {
                 });
             };
             const scheduleChannels = () => {
+                channelRefreshPending.current = true;
                 if (liveRefresh) {
                     refreshChannels = true;
                     queueFrame();
                     return;
                 }
-                channelRefreshPending.current = true;
                 if (timer !== null || refreshChannels) return;
                 timer = window.setTimeout(() => {
                     timer = null;
@@ -2197,7 +2234,7 @@ function createPanel(api, adapter, React = api.React) {
                 refreshRoles = true;
                 queueFrame();
             }
-            if (refreshRosters && timedRefresh && channelRefreshPending.current) scheduleChannels();
+            if (refreshRosters && channelRefreshPending.current) scheduleChannels();
             return () => {
                 unsubscribeRosters?.();
                 unsubscribeAccess?.();
@@ -2468,44 +2505,14 @@ function createPanel(api, adapter, React = api.React) {
             });
         const joinChannelAction = (label, connect, disabled) =>
             actionIcon("enter", label, connect, {disabled, "aria-disabled": joinStatus?.pending || undefined});
-        const exclusionEntries = Object.entries(excluded).sort((a, b) => a[1].localeCompare(b[1], "ru"));
         const memberTraits = [searchRoleId && "ролью", cameraOnly && "камерой", streamOnly && "стримом"].filter(Boolean);
         const memberLabel = memberTraits.length ? `Участники с ${traitList.format(memberTraits)}` : "Участники";
         const counter = (type, count, label, value = String(count)) => h("span", {className: "bomzhikhi-channel-counter",
             "data-kind": type, "data-empty": count === 0, title: label, "aria-hidden": true}, icon(type), value);
-        const memberMedia = (type, label, source) => h("span", {
-            "data-kind": type, "data-source": source, role: "img", "aria-label": label, title: label
-        }, icon(type));
-        const renderMemberIdentity = ({id, name, self, camera, stream, mute, deaf}, contextGuildId, contextChannelId) =>
-            h("span", {className: "bomzhikhi-member-identity"},
-            isDiscordUserId(id) ? h("button", {
-                type: "button", className: "bomzhikhi-member-name bomzhikhi-member-open",
-                "aria-label": `Открыть профиль Discord: ${name}`, "aria-haspopup": "dialog",
-                title: "Открыть профиль в Discord",
-                onClick: async event => {
-                    event.stopPropagation();
-                    const button = event.currentTarget;
-                    const opened = await adapter.openMemberProfile(id, {
-                        guildId: contextGuildId, channelId: contextChannelId,
-                        onModalClose: () => window.requestAnimationFrame(() => {
-                            if (button.isConnected) button.focus({preventScroll: true});
-                        })
-                    });
-                    if (!opened) api.UI?.showToast?.("Не удалось открыть профиль в Discord.", {type: "error"});
-                }
-            }, name) : h("span", {className: "bomzhikhi-member-name"}, name),
-            (camera || stream || mute || deaf) && h("span", {className: "bomzhikhi-member-media"},
-                camera && memberMedia("camera", "Камера включена"),
-                stream && memberMedia("stream", "Стримит"),
-                mute && memberMedia("mute", mute === "server" ? "Микрофон отключён сервером" : "Микрофон отключён участником", mute),
-                deaf && memberMedia("deaf", deaf === "server" ? "Наушники отключены сервером" : "Наушники отключены участником", deaf)),
-            !self && isDiscordUserId(id) && h("span", {className: "bomzhikhi-member-profiles"},
-                MEMBER_PROFILES.map(({label, url, icon}) => h("a", {
-                    key: label, className: "bomzhikhi-button",
-                    href: url + id, target: "_blank", rel: "noopener noreferrer",
-                    "aria-label": `Открыть профиль ${name} в ${label}`,
-                    title: label, onClick: event => event.stopPropagation()
-                }, h("img", {src: icon, alt: "", draggable: false})))));
+        const exclusionEntries = useMemo(() => Object.entries(excluded)
+            .sort((a, b) => a[1].localeCompare(b[1], "ru"))
+            .map(([id, name]) => ({id, name, identity: renderMemberIdentity({id, name}, guildId)})),
+        [guildId, JSON.stringify(excluded)]);
 
         const renderChannel = (channel, heading) => {
             const expanded = memberDisclosures.get(channel.id) ?? expandRoleMembersByDefault;
@@ -2942,9 +2949,9 @@ function createPanel(api, adapter, React = api.React) {
                         className: "bomzhikhi-section-title", id: "bomzhikhi-participant-exclusions-heading"
                     }, `Исключённые участники (${exclusionEntries.length})`),
                     exclusionEntries.length
-                        ? h("ul", { className: "bomzhikhi-members" }, exclusionEntries.map(([id, name]) =>
+                        ? h("ul", { className: "bomzhikhi-members" }, exclusionEntries.map(({id, name, identity}) =>
                             h("li", { key: id, className: "bomzhikhi-member" },
-                                renderMemberIdentity({id, name}, guildId),
+                                identity,
                                 h("button", {
                                     type: "button", className: "bomzhikhi-button",
                                     "aria-label": `Вернуть в результаты: ${name}`,
@@ -3219,25 +3226,18 @@ class BomzhikhiPanel {
 
     getSettingsPanel() {
         const api = this.api ?? this.getHostApi();
+        const appearance = [
+            ["expandRoleMembersByDefault", "Раскрывать участников по умолчанию"],
+            ["compactRows", "Компактные карточки каналов"]
+        ];
         return api.UI.buildSettingsPanel({
             settings: [
-                {
-                    type: "switch",
-                    id: "expandRoleMembersByDefault",
-                    name: "Раскрывать участников по умолчанию",
-                    value: api.Data.load("expandRoleMembersByDefault") === true
-                },
-                {
-                    type: "switch",
-                    id: "compactRows",
-                    name: "Компактные карточки каналов",
-                    value: api.Data.load("compactRows") === true
-                },
+                ...appearance.map(([id, name]) => ({type: "switch", id, name, value: api.Data.load(id) === true})),
                 ...(this.getUpdateSettings?.(api) ?? [])
             ],
             onChange: (_category, id, enabled) => {
                 if (typeof enabled !== "boolean") return;
-                if (id === "expandRoleMembersByDefault" || id === "compactRows") {
+                if (appearance.some(([key]) => key === id)) {
                     api.Data.save(id, enabled);
                     if (this.panelMount) this.renderPanel();
                     return;
