@@ -2,7 +2,7 @@
  * @name Бомжихи
  * @author Codex
  * @description Поиск голосовых каналов по ролям, камерам и стримам. Быстрое подключение и список отслеживаемых участников.
- * @version 1.11.1
+ * @version 1.12.0
  * @source https://github.com/Le-Who/Bomzhikhi
  */
 
@@ -1856,6 +1856,32 @@ function createPanel(api, adapter, React = api.React) {
         stroke: "currentColor", strokeWidth: 1.5, strokeLinecap: "round", strokeLinejoin: "round"},
     h("path", {d}))])) : {};
     const icon = name => iconNodes[name];
+    // Ordinary panel controls share native elements, not wrapper components, state or effects.
+    const cname = name => "bomzhikhi-" + name;
+    const button = (kind, onClick, props, ...children) => h("button", {
+        type:"button", className:kind ? "bomzhikhi-button " + cname(kind) : "bomzhikhi-button", onClick, ...props
+    }, ...children);
+    const named = label => ({"aria-label":label, title:label});
+    const disclosure = (id, open) => ({"aria-expanded":open, "aria-controls":open ? cname(id) : undefined});
+    const glyph = text => h("span", {"aria-hidden":true}, text);
+    const hint = (text, props) => h("small", {className:"bomzhikhi-role-id bomzhikhi-muted", ...props}, text);
+    const groupTitle = (key, text, props) => h("h4", {className:"bomzhikhi-section-title", id:cname(key), ...props}, text);
+    const message = (text, kind, live = true) => h("p", {
+        className:kind ? "bomzhikhi-muted " + cname(kind) : "bomzhikhi-muted", role:live ? "status" : undefined
+    }, text);
+    const filterSwitch = (label, checked, change, symbol) => h("label", symbol
+        ? {className:"bomzhikhi-button bomzhikhi-filter-switch", "data-active":checked}
+        : {className:"bomzhikhi-availability-filter"},
+        h("input", {type:"checkbox", checked, className:symbol ? "bomzhikhi-sr-only" : undefined,
+            onChange:event => change(event.target.checked)}), symbol && icon(symbol), label);
+    function searchField(ref, text, placeholder, label, edit) {
+        return h("input", {className:"bomzhikhi-search", type:"search", ref, placeholder, "aria-label":label,
+            value:text, onChange:event => edit(event.target.value)});
+    }
+    function selectField(label, value, choose, props, ...options) {
+        return h("select", {"aria-label":label, value, onChange:event => choose(event.target.value), ...props}, ...options);
+    }
+    const option = ([value, label]) => h("option", {key:value, value:String(value)}, label);
     const collator = new Intl.Collator("ru", { numeric: true, sensitivity: "base" });
     const simpleNameOrder = (a, b) => a[1].localeCompare(b[1], "ru");
     let bulkNameOrder;
@@ -1895,6 +1921,25 @@ function createPanel(api, adapter, React = api.React) {
         /^[\p{White_Space}\u115f\u1160\u200b\u2060\u2800\u3164\ufeff\uffa0]+|[\p{White_Space}\u115f\u1160\u200b\u2060\u2800\u3164\ufeff\uffa0]+$/gu,
         ""
     );
+
+    // One role ID selects one filter. Never pick a conflicting display name or decoration by arrival order.
+    function roleChoices(rows) {
+        const byId = new Map();
+        const commonText = (a, b) => {
+            if (a === b) return a;
+            const left = trimRolePadding(a ?? "").normalize("NFC");
+            return left === trimRolePadding(b ?? "").normalize("NFC") ? left : "";
+        };
+        for (const row of rows) {
+            const old = byId.get(row.id);
+            if (!old) byId.set(row.id, row);
+            else if (old.name !== row.name || old.unicodeEmoji !== row.unicodeEmoji || old.icon !== row.icon) {
+                byId.set(row.id, {id: row.id, name: commonText(old.name, row.name),
+                    unicodeEmoji: commonText(old.unicodeEmoji, row.unicodeEmoji), icon: old.icon === row.icon ? old.icon : null});
+            }
+        }
+        return byId.values();
+    }
 
     const roomKeys = "id name category categoryId connected occupantCount userLimit joinable roleMatchCount matchCount excludedMatchCount cameraCount streamCount members".split(" ");
     const memberKeys = "id name hasRole self camera stream mute deaf".split(" ");
@@ -2153,18 +2198,13 @@ function createPanel(api, adapter, React = api.React) {
                     onChange: event => onAutoRefreshChannels(event.target.checked)
                 }),
                 "Автообновление списка"),
-            h("select", {
-                ref: refreshIntervalSelect, "aria-label": "Интервал автообновления списка",
-                value: customRefreshInterval ? "custom" : String(channelRefreshSeconds ?? ""),
-                onChange: event => {
-                    const choice = event.target.value;
-                    ignoreIntervalBlur.current = false;
-                    setRefreshIntervalDraft(choice === "custom" ? "" : null);
-                    if (choice !== "custom") onChannelRefreshSeconds(Number(choice));
-                }
-            },
-            channelRefreshSeconds === null && h("option", {value: "", disabled: true}, "Выберите интервал"),
-            Array.from(CHANNEL_REFRESH_PRESETS, ([value, label]) => h("option", {key: value, value: String(value)}, label)),
+            selectField("Интервал автообновления списка", customRefreshInterval ? "custom" : String(channelRefreshSeconds ?? ""), choice => {
+                ignoreIntervalBlur.current = false;
+                setRefreshIntervalDraft(choice === "custom" ? "" : null);
+                if (choice !== "custom") onChannelRefreshSeconds(Number(choice));
+            }, {ref:refreshIntervalSelect},
+            channelRefreshSeconds === null && h("option", {value:"", disabled:true}, "Выберите интервал"),
+            Array.from(CHANNEL_REFRESH_PRESETS, option),
             h("option", {value: "custom"}, "Свой…")),
             customRefreshInterval && h("input", {
                 type: "number", min: 1, max: MAX_CHANNEL_REFRESH_SECONDS, step: 1,
@@ -2190,6 +2230,80 @@ function createPanel(api, adapter, React = api.React) {
             }));
     }
 
+    function RolePicker({initialQuery, roles, orderedRoles, favoriteIds, roleId, rolesUnavailable,
+        searchRef, rolePickerRef, revealSelectedRole, focusScope, selectRole, onQuery}) {
+        const [roleQuery, setRoleQuery] = useState(initialQuery);
+        const roleScrollRef = useRef(null);
+        const [matchingRoles, groupedFavorites] = useMemo(() => {
+            const input = trimRolePadding(roleQuery);
+            const exactId = input.match(/^(?:<@&(\d+)>|(\d+))$/);
+            if (exactId) {
+                const role = roles.find(role => role.id === (exactId[1] ?? exactId[2]));
+                if (role) return [[role], false];
+                if (exactId[1]) return [[], false];
+            }
+            const query = normalizeRoleName(input);
+            return query ? [orderedRoles.filter(role => role.searchName.includes(query) || role.searchEmoji.includes(query)), false]
+                : [orderedRoles, true];
+        }, [roles, orderedRoles, roleQuery]);
+        const favoriteKey = groupedFavorites ? JSON.stringify(favoriteIds) : null;
+        const revealOrder = roleQuery === "" && Boolean(roleId);
+        const [favoriteRoles, otherRoles, roleOrder] = useMemo(() => {
+            const [favorites, others] = splitFavorites(matchingRoles, groupedFavorites && favoriteIds);
+            const order = revealOrder ? `${favorites.map(role => role.id).join(",")}|${others.map(role => role.id).join(",")}` : null;
+            return [favorites, others, order];
+        }, [matchingRoles, favoriteKey, groupedFavorites, revealOrder]);
+        useLayoutEffect(() => {
+            const reveal = revealSelectedRole.current;
+            if (!roleOrder || !reveal || reveal.order === roleOrder) return;
+            const scroll = roleScrollRef.current;
+            const selected = scroll?.querySelector(".bomzhikhi-role-option[aria-pressed='true']");
+            if (!selected) return;
+            const viewport = scroll.getBoundingClientRect();
+            const option = selected.getBoundingClientRect();
+            if (option.top < viewport.top) scroll.scrollTop += option.top - viewport.top;
+            else if (option.bottom > viewport.bottom) scroll.scrollTop += option.bottom - viewport.bottom;
+            reveal.order = roleOrder;
+            reveal.top = scroll.scrollTop;
+        }, [roleOrder]);
+
+        const handlePickerKeys = event => pickerKeys(event, searchRef, rolePickerRef,
+            ".bomzhikhi-role-option", favoriteRoles[0] ?? matchingRoles[0], selectRole);
+
+        const renderRoleList = list => h("ul", { className: "bomzhikhi-role-list" }, list.map(role =>
+            h("li", { key: role.id },
+                h("button", {
+                    type: "button", className: "bomzhikhi-button bomzhikhi-role-option",
+                    "aria-pressed": role.id === roleId, title: `ID: ${role.id}`,
+                    onClick: () => selectRole(role.id)
+                },
+                roleLabel(role),
+                role.showId && h("small", { className: "bomzhikhi-role-id bomzhikhi-muted" }, role.id)))));
+
+        return h("div", {id:cname("role-picker"), className:cname("role-picker"),
+            ...focusScope, ref:rolePickerRef, onKeyDown:handlePickerKeys},
+            searchField(searchRef, roleQuery, "Название, эмодзи или ID роли", "Поиск по названию, эмодзи или ID роли", text => {
+                revealSelectedRole.current = null;
+                setRoleQuery(text);
+                onQuery(text);
+            }),
+            matchingRoles.length
+                ? h("div", {
+                    className: "bomzhikhi-role-scroll", ref: roleScrollRef,
+                    onScroll: event => {
+                        const reveal = revealSelectedRole.current;
+                        if (reveal && event.currentTarget.scrollTop !== reveal.top) revealSelectedRole.current = null;
+                    }
+                },
+                    favoriteRoles.length > 0 && h("section", { "aria-labelledby": "bomzhikhi-favorites-heading" },
+                        h("h4", { className: "bomzhikhi-role-group-title", id: "bomzhikhi-favorites-heading" }, "Избранные роли"),
+                        renderRoleList(favoriteRoles)),
+                    otherRoles.length > 0 && h("div", null,
+                        favoriteRoles.length > 0 && h("h4", { className: "bomzhikhi-role-group-title" }, "Другие роли"),
+                        renderRoleList(otherRoles)))
+                : !rolesUnavailable && message("Роли не найдены."));
+    }
+
     return function Panel({
         guildId, guildChoices = [], favoriteGuildIds = [], focusGuildButton, onBrowseGuild, onToggleFavoriteGuild,
         onRevealSidebar, isRoomPanelCurrent, panelOwner,
@@ -2213,7 +2327,6 @@ function createPanel(api, adapter, React = api.React) {
         const categoriesOpen = exclusionsOpen && categoryExpanded;
         const [picker, setPicker] = useState(searchDraft);
         const kind = picker?.kind;
-        const roleQuery = kind === "role" ? picker.text : null;
         const dispatchPicker = action => setPicker(active => reducePicker(active, action));
         const restoringSearch = useRef(searchDraft?.kind);
         const [joinStatus, setJoinStatus] = useState(null);
@@ -2240,7 +2353,6 @@ function createPanel(api, adapter, React = api.React) {
         const titleRef = useRef(null);
         const searchRef = useRef(null);
         const rolePickerRef = useRef(null);
-        const roleScrollRef = useRef(null);
         const revealSelectedRole = useRef(null);
         const guildButtonRef = useRef(null);
         const guildSearchRef = useRef(null);
@@ -2444,12 +2556,12 @@ function createPanel(api, adapter, React = api.React) {
         const excludedCategories = preferences.excludedCategories;
         const excludedIds = useKeySet(excluded, guildId);
         const excludedCategoryIds = useKeySet(excludedCategories, guildId);
-        const pickerOpen = roleQuery !== null;
+        const pickerOpen = kind === "role";
         const [roles, renderedRoles] = useMemo(() => {
             const rawRoles = readPanelRoles(adapter.getRoles, guildId);
             if (rawRoles == null) return [[], "null"];
             const names = new Map();
-            const items = rawRoles.map(role => {
+            const items = Array.from(roleChoices(rawRoles), role => {
                 const searchName = role.name && normalizeRoleName(role.name);
                 const searchEmoji = role.unicodeEmoji && normalizeRoleName(role.unicodeEmoji);
                 const name = searchName ? trimRolePadding(role.name) : "";
@@ -2475,26 +2587,6 @@ function createPanel(api, adapter, React = api.React) {
         const searchActive = hasFilters || adapter.showUnfilteredChannels === true;
         const orderedRoles = useMemo(() => pickerOpen && !watching
             ? adapter.sortRolesByMembership(guildId, roles) : [], [guildId, roles, pickerOpen, watching, roleCountRevision]);
-        const [matchingRoles, groupedFavorites] = useMemo(() => {
-            if (roleQuery === null) return [[], false];
-            const input = trimRolePadding(roleQuery);
-            const exactId = input.match(/^(?:<@&(\d+)>|(\d+))$/);
-            if (exactId) {
-                const role = roles.find(role => role.id === (exactId[1] ?? exactId[2]));
-                if (role) return [[role], false];
-                if (exactId[1]) return [[], false];
-            }
-            const query = normalizeRoleName(input);
-            return query ? [orderedRoles.filter(role => role.searchName.includes(query) || role.searchEmoji.includes(query)), false]
-                : [orderedRoles, true];
-        }, [roles, orderedRoles, roleQuery]);
-        const favoriteKey = groupedFavorites ? JSON.stringify(preferences.favoriteRoleIds) : null;
-        const revealOrder = roleQuery === "" && Boolean(roleId);
-        const [favoriteRoles, otherRoles, roleOrder] = useMemo(() => {
-            const [favorites, others] = splitFavorites(matchingRoles, groupedFavorites && preferences.favoriteRoleIds);
-            const order = revealOrder ? `${favorites.map(role => role.id).join(",")}|${others.map(role => role.id).join(",")}` : null;
-            return [favorites, others, order];
-        }, [matchingRoles, favoriteKey, groupedFavorites, revealOrder]);
         const readChannelResults = searchActive && (!watching || (channelViewOpened && !liveRefresh));
         const readChannels = useMemo(() => () => {
             if (!readChannelResults || !ownsRoom()) return [];
@@ -2802,20 +2894,6 @@ function createPanel(api, adapter, React = api.React) {
             (kind === "role" ? searchRef : guildSearchRef).current?.focus({preventScroll:true});
         }, [kind]);
 
-        useLayoutEffect(() => {
-            const reveal = revealSelectedRole.current;
-            if (!roleOrder || !reveal || reveal.order === roleOrder) return;
-            const scroll = roleScrollRef.current;
-            const selected = scroll?.querySelector(".bomzhikhi-role-option[aria-pressed='true']");
-            if (!selected) return;
-            const viewport = scroll.getBoundingClientRect();
-            const option = selected.getBoundingClientRect();
-            if (option.top < viewport.top) scroll.scrollTop += option.top - viewport.top;
-            else if (option.bottom > viewport.bottom) scroll.scrollTop += option.bottom - viewport.bottom;
-            reveal.order = roleOrder;
-            reveal.top = scroll.scrollTop;
-        }, [roleOrder]);
-
         useEffect(() => {
             if (focusGuildButton) guildButtonRef.current?.focus({preventScroll: true});
         }, [focusGuildButton]);
@@ -2922,19 +3000,6 @@ function createPanel(api, adapter, React = api.React) {
             channelRefreshPending.current = false;
             setManualRefresh(({revision}) => ({revision:revision + 1, failed:false}));
         };
-
-        const handlePickerKeys = event => pickerKeys(event, searchRef, rolePickerRef,
-            ".bomzhikhi-role-option", favoriteRoles[0] ?? matchingRoles[0], selectRole);
-
-        const renderRoleList = list => h("ul", { className: "bomzhikhi-role-list" }, list.map(role =>
-            h("li", { key: role.id },
-                h("button", {
-                    type: "button", className: "bomzhikhi-button bomzhikhi-role-option",
-                    "aria-pressed": role.id === roleId, title: `ID: ${role.id}`,
-                    onClick: () => selectRole(role.id)
-                },
-                roleLabel(role),
-                role.showId && h("small", { className: "bomzhikhi-role-id bomzhikhi-muted" }, role.id)))));
 
         const selectGuild = id => {
             if (onBrowseGuild?.(id)) closePicker("guild");
@@ -3157,38 +3222,32 @@ function createPanel(api, adapter, React = api.React) {
                         : h("p", { className: "bomzhikhi-muted" }, "В канале пока никого нет."))));
         };
 
+        const dynamicRoomText = useMemo(() => matchingChannels.some(row =>
+            typeof row.userLimit !== "number" || (memberDisclosures.get(row.id) ?? expandRoleMembersByDefault)),
+            [matchingChannels, memberDisclosures, expandRoleMembersByDefault]);
+
         return h("section", {
             className: "bomzhikhi-panel", role: "dialog", "aria-labelledby": "bomzhikhi-title", "data-compact": compactRows,
             tabIndex: -1, ref: panelRef, onKeyDown: handleEscape
         },
         h("header", { className: "bomzhikhi-header" },
-            h("button", {
-                type: "button", className: "bomzhikhi-button bomzhikhi-guild-button", ref: guildButtonRef,
-                "aria-label": displayedGuild ? `Выбрать сервер. Сейчас: ${displayedGuild.name}` : "Выбрать сервер",
-                title: displayedGuild?.name ?? "Выбрать сервер",
-                "aria-expanded": guildPickerOpen, "aria-controls": guildPickerOpen ? "bomzhikhi-guild-picker" : undefined,
-                disabled: !guildChoices.length,
-                onClick: () => guildPickerOpen ? closePicker("guild") : openPicker("guild")
+            button("guild-button", () => guildPickerOpen ? closePicker("guild") : openPicker("guild"), {
+                ref:guildButtonRef, disabled:!guildChoices.length, ...disclosure("guild-picker", guildPickerOpen),
+                "aria-label":displayedGuild ? `Выбрать сервер. Сейчас: ${displayedGuild.name}` : "Выбрать сервер",
+                title:displayedGuild?.name ?? "Выбрать сервер"
             }, guildAvatar(displayedGuild)),
             h("div", { className: "bomzhikhi-header-main", ref: titleRef },
                 h("div", null,
                     h("h2", { id: "bomzhikhi-title", className: "bomzhikhi-title" }, "Бомжихи"),
                     h("p", { className: "bomzhikhi-subtitle", title: displayedGuild?.name }, displayedGuild?.name ?? "Голосовые каналы"))),
-            h("button", {
-                type: "button", className: "bomzhikhi-button bomzhikhi-settings",
-                "aria-label": "Настройки", "aria-haspopup": "dialog", title: "Настройки", onClick: onOpenSettings
-            }, h("span", { "aria-hidden": true }, "⚙︎")),
-            h("button", {
-                type: "button", className: "bomzhikhi-button bomzhikhi-close", "aria-label": "Закрыть", onClick: onClose
-            }, h("span", { "aria-hidden": true }, "×"))),
+            button("settings", onOpenSettings, {...named("Настройки"), "aria-haspopup":"dialog"}, glyph("⚙︎")),
+            button("close", onClose, {"aria-label":"Закрыть"}, glyph("×"))),
         guildPickerOpen && h("section", {
             id: "bomzhikhi-guild-picker", className: "bomzhikhi-guild-picker", "aria-label": "Серверы",
             ...focusScopes.guild, ref: guildPickerRef, onKeyDown: handleGuildPickerKeys
         },
-            h("input", {
-                type: "search", className: "bomzhikhi-search", ref: guildSearchRef, "aria-label": "Поиск сервера",
-                placeholder: "Название сервера", value: picker.text, onChange: event => dispatchPicker({kind:"guild", text:event.target.value})
-            }),
+            searchField(guildSearchRef, picker.text, "Название сервера", "Поиск сервера",
+                text => dispatchPicker({kind:"guild", text})),
             matchingGuilds.length > 0
                 ? h("ul", {className: "bomzhikhi-guild-options"},
                     favoriteGuilds.length > 0 && h("li", {className: "bomzhikhi-guild-group-title"}, "Избранные серверы"),
@@ -3196,13 +3255,10 @@ function createPanel(api, adapter, React = api.React) {
                     favoriteGuilds.length > 0 && otherGuilds.length > 0 &&
                         h("li", {className: "bomzhikhi-guild-group-title"}, "Другие серверы"),
                     renderGuildGroup(otherGuilds, false))
-                : h("p", {className: "bomzhikhi-muted", role: "status"}, "Серверы не найдены.")),
-        h("nav", {className: "bomzhikhi-view-switches", "aria-label": "Разделы"},
-            h("button", {type: "button", className: "bomzhikhi-button", "aria-pressed": !watching,
-                "aria-controls": "bomzhikhi-channel-view", onClick: () => onViewChange?.("channels")}, "Каналы"),
-            h("button", {type: "button", className: "bomzhikhi-button", "aria-pressed": watching,
-                ref: watchedTabRef, "aria-controls": "bomzhikhi-tracked-view",
-                onClick: () => onViewChange?.("tracked")}, "Отслеживаемые")),
+                : message("Серверы не найдены.")),
+        h("nav", {className:cname("view-switches"), "aria-label":"Разделы"},
+            button(null, () => onViewChange?.("channels"), {"aria-pressed":!watching, "aria-controls":cname("channel-view")}, "Каналы"),
+            button(null, () => onViewChange?.("tracked"), {"aria-pressed":watching, "aria-controls":cname("tracked-view"), ref:watchedTabRef}, "Отслеживаемые")),
         h("div", {className: "bomzhikhi-content bomzhikhi-watchlist", id: "bomzhikhi-tracked-view", hidden: !watching},
             (watchSnapshot || onTrackByQuery) &&
                 h("div", {className: "bomzhikhi-watch-coverage"},
@@ -3287,82 +3343,28 @@ function createPanel(api, adapter, React = api.React) {
         h("div", { className: "bomzhikhi-content", id: "bomzhikhi-channel-view", ref: contentRef, hidden: watching },
             h("section", { className: "bomzhikhi-section bomzhikhi-toolbar", "aria-label": "Фильтры каналов" },
                 h("div", {className: "bomzhikhi-filter-switches"},
-                    h("button", {
-                        type: "button", id: "bomzhikhi-role-heading", className: "bomzhikhi-button bomzhikhi-filter-switch",
-                        "aria-pressed": selectedRole ? Boolean(searchRoleId) : undefined,
-                        "aria-expanded": selectedRole ? undefined : pickerOpen,
-                        "aria-controls": !selectedRole && pickerOpen ? "bomzhikhi-role-picker" : undefined,
-                        "data-active": Boolean(searchRoleId) || pickerOpen,
-                        disabled: roles.length === 0,
-                        onClick: toggleRole
+                    button("filter-switch", toggleRole, {
+                        id:cname("role-heading"), disabled:!roles.length, "data-active":Boolean(searchRoleId) || pickerOpen,
+                        ...(selectedRole ? {"aria-pressed":Boolean(searchRoleId)} : disclosure("role-picker", pickerOpen))
                     }, icon("role"), "Роль"),
-                    h("label", {className: "bomzhikhi-button bomzhikhi-filter-switch", "data-active": cameraOnly},
-                        h("input", {className: "bomzhikhi-sr-only", type: "checkbox", checked: cameraOnly,
-                            onChange: event => onCameraOnly(event.target.checked)}),
-                        icon("camera"), "Камеры"),
-                    h("label", {className: "bomzhikhi-button bomzhikhi-filter-switch", "data-active": streamOnly},
-                        h("input", {className: "bomzhikhi-sr-only", type: "checkbox", checked: streamOnly,
-                            onChange: event => onStreamOnly(event.target.checked)}),
-                        icon("stream"), "Стримы")),
-                h("div", { className: "bomzhikhi-role-controls" },
-                h("button", {
-                    type: "button", className: "bomzhikhi-button bomzhikhi-role-button",
-                    ref: roleButtonRef, "aria-expanded": pickerOpen,
-                    "aria-labelledby": "bomzhikhi-role-heading bomzhikhi-role-selection",
-                    "aria-controls": pickerOpen ? "bomzhikhi-role-picker" : undefined,
-                    disabled: roles.length === 0,
-                    onClick: () => pickerOpen ? closePicker() : openPicker("role", roleButtonRef.current)
-                },
-                h("span", {
-                    id: "bomzhikhi-role-selection", className: "bomzhikhi-role-selection",
-                    title: selectedRole ? `ID: ${selectedRole.id}` : undefined
-                },
-                    roleLabel(selectedRole),
-                    selectedRole?.showId && h("small", { className: "bomzhikhi-role-id bomzhikhi-muted" }, selectedRole.id)),
-                h("span", { "aria-hidden": true }, pickerOpen ? "▴" : "▾")),
-                selectedRole && h("button", {
-                    type: "button", className: "bomzhikhi-button bomzhikhi-favorite-button",
-                    "aria-label": "Избранная роль", "aria-pressed": favorite,
-                    title: favorite ? "Убрать роль из избранного" : "Добавить роль в избранное",
-                    onClick: () => onToggleFavorite(roleId)
-                }, icon("star")),
-                roleId && h("button", {
-                    type: "button", className: "bomzhikhi-button bomzhikhi-reset-role",
-                    "aria-label": "Сбросить роль", title: "Сбросить роль",
-                    onClick: () => selectRole(null)
-                }, h("span", { "aria-hidden": true }, "×"))),
-                rolesUnavailable && h("p", {className: "bomzhikhi-muted", role: "status"},
-                    "Роли временно недоступны. Нажмите «Обновить список каналов»."),
-                pickerOpen && h("div", {
-                    ...focusScopes.role, className: "bomzhikhi-role-picker", id: "bomzhikhi-role-picker", ref: rolePickerRef, onKeyDown: handlePickerKeys
-                },
-                    h("input", {
-                        type: "search", className: "bomzhikhi-search", ref: searchRef,
-                        placeholder: "Название, эмодзи или ID роли", "aria-label": "Поиск по названию, эмодзи или ID роли",
-                        value: roleQuery, onChange: event => {
-                            revealSelectedRole.current = null;
-                            dispatchPicker({kind:"role", text:event.target.value});
-                        }
-                    }),
-                    matchingRoles.length
-                        ? h("div", {
-                            className: "bomzhikhi-role-scroll", ref: roleScrollRef,
-                            onScroll: event => {
-                                const reveal = revealSelectedRole.current;
-                                if (reveal && event.currentTarget.scrollTop !== reveal.top) revealSelectedRole.current = null;
-                            }
-                        },
-                            favoriteRoles.length > 0 && h("section", { "aria-labelledby": "bomzhikhi-favorites-heading" },
-                                h("h4", { className: "bomzhikhi-role-group-title", id: "bomzhikhi-favorites-heading" }, "Избранные роли"),
-                                renderRoleList(favoriteRoles)),
-                            otherRoles.length > 0 && h("div", null,
-                                favoriteRoles.length > 0 && h("h4", { className: "bomzhikhi-role-group-title" }, "Другие роли"),
-                                renderRoleList(otherRoles)))
-                        : !rolesUnavailable && h("p", { className: "bomzhikhi-muted", role: "status" }, "Роли не найдены.")),
-                h("label", { className: "bomzhikhi-availability-filter" },
-                    h("input", {
-                        type: "checkbox", checked: joinableOnly, onChange: event => onJoinableOnly(event.target.checked)
-                    }), "Только доступные каналы")),
+                    filterSwitch("Камеры", cameraOnly, onCameraOnly, "camera"),
+                    filterSwitch("Стримы", streamOnly, onStreamOnly, "stream")),
+                h("div", {className:cname("role-controls")},
+                    button("role-button", () => pickerOpen ? closePicker() : openPicker("role", roleButtonRef.current), {
+                        ref:roleButtonRef, disabled:!roles.length, ...disclosure("role-picker", pickerOpen),
+                        "aria-labelledby":"bomzhikhi-role-heading bomzhikhi-role-selection"
+                    }, h("span", {id:cname("role-selection"), className:cname("role-selection"), title:selectedRole ? `ID: ${selectedRole.id}` : undefined},
+                        roleLabel(selectedRole), selectedRole?.showId && hint(selectedRole.id)), glyph(pickerOpen ? "▴" : "▾")),
+                    selectedRole && button("favorite-button", () => onToggleFavorite(roleId), {
+                        "aria-label":"Избранная роль", "aria-pressed":favorite,
+                        title:favorite ? "Убрать роль из избранного" : "Добавить роль в избранное"
+                    }, icon("star")),
+                    roleId && button("reset-role", () => selectRole(null), named("Сбросить роль"), glyph("×"))),
+                rolesUnavailable && message("Роли временно недоступны. Нажмите «Обновить список каналов»."),
+                pickerOpen && h(RolePicker, {initialQuery:picker.text, roles, orderedRoles, favoriteIds:preferences.favoriteRoleIds,
+                    roleId, rolesUnavailable, searchRef, rolePickerRef, revealSelectedRole, focusScope:focusScopes.role, selectRole,
+                    onQuery:text => { if (dynamicRoomText || !sameRoomScope()) setPicker(active => active === picker ? {...active,text} : active); }}),
+                filterSwitch("Только доступные каналы", joinableOnly, onJoinableOnly)),
             h("section", { ...focusScopes.rooms, className: "bomzhikhi-section bomzhikhi-results", "aria-labelledby": "bomzhikhi-results-heading" },
                 h("div", { className: "bomzhikhi-results-header" },
                     h("div", { className: "bomzhikhi-results-title" },
@@ -3371,19 +3373,12 @@ function createPanel(api, adapter, React = api.React) {
                         }, "Каналы"),
                         hasFilters && h("span", { className: "bomzhikhi-results-count" }, String(matchingChannels.length))),
                     h("div", { className: "bomzhikhi-results-actions" },
-                        h("select", {
-                            className: "bomzhikhi-channel-sort", "aria-label": "Порядок каналов",
-                            value: channelSort, onChange: event => {
-                                if (channelSort === event.target.value) return;
-                                captureScroll();
-                                onChannelSort(event.target.value);
-                            }
-                        },
-                        Object.entries(CHANNEL_SORTS).map(([value, label]) => h("option", { key: value, value }, label))),
-                        h("button", {
-                            type: "button", className: "bomzhikhi-button bomzhikhi-refresh", onClick: refreshResults,
-                            "aria-label": "Обновить список каналов", title: "Обновить список каналов"
-                        }, h("span", { "aria-hidden": true }, "↻")))),
+                        selectField("Порядок каналов", channelSort, value => {
+                            if (channelSort === value) return;
+                            captureScroll();
+                            onChannelSort(value);
+                        }, {className:cname("channel-sort")}, Object.entries(CHANNEL_SORTS).map(option)),
+                        button("refresh", refreshResults, named("Обновить список каналов"), glyph("↻")))),
                 h(RefreshOptions, {channelRefreshSeconds, onChannelRefreshSeconds, autoRefreshChannels, intervalDraft, panelScope,
                     onAutoRefreshChannels: enabled => {
                         if (onAutoRefreshChannels(enabled) === false) return;
@@ -3394,27 +3389,23 @@ function createPanel(api, adapter, React = api.React) {
                         }
                     }
                 }),
-                channelSort === "perspective" && !searchRoleId && h("p", {className: "bomzhikhi-muted"},
-                    "Фильтр роли выключен. Каналы отсортированы по доступности и названию."),
-                h("p", { className: "bomzhikhi-muted bomzhikhi-refresh-feedback", role: "status" },
-                    refreshFailed ? "Не удалось обновить список каналов. Попробуйте ещё раз."
-                        : manualRefresh > 0 && h("span", { key: manualRefresh },
-                        problem ? "Данные обновлены частично." : "Список обновлён.")),
-                problem && h("p", { className: "bomzhikhi-muted bomzhikhi-error", role: "status" }, problem),
-                visibleJoinStatus && h("p", {
-                    className: visibleJoinStatus.pending ? "bomzhikhi-muted" : "bomzhikhi-muted bomzhikhi-error", role: "status"
-                }, visibleJoinStatus.text),
-                !problem && (hasFilters || !rolesUnavailable) && !currentChannel && !otherChannels.length && h("p", { className: "bomzhikhi-muted bomzhikhi-empty", role: "status" },
-                    hasFilters ? "Нет каналов по выбранным фильтрам."
-                        : roleId ? "Сохранённая роль недоступна. Выберите другую или включите другой фильтр."
-                            : "Выберите роль или включите фильтр по камере, стримам или доступности."),
+                channelSort === "perspective" && !searchRoleId && message(
+                    "Фильтр роли выключен. Каналы отсортированы по доступности и названию.", null, false),
+                message(refreshFailed ? "Не удалось обновить список каналов. Попробуйте ещё раз."
+                    : manualRefresh > 0 && h("span", {key:manualRefresh}, problem ? "Данные обновлены частично." : "Список обновлён."), "refresh-feedback"),
+                problem && message(problem, "error"),
+                visibleJoinStatus && message(visibleJoinStatus.text, visibleJoinStatus.pending ? null : "error"),
+                !problem && (hasFilters || !rolesUnavailable) && !currentChannel && !otherChannels.length && message(
+                    hasFilters ? "Нет каналов по выбранным фильтрам." : roleId
+                        ? "Сохранённая роль недоступна. Выберите другую или включите другой фильтр."
+                        : "Выберите роль или включите фильтр по камере, стримам или доступности.", "empty"),
                 currentChannel && h("section", {
                     className: "bomzhikhi-channel-group", "aria-labelledby": "bomzhikhi-current-channel-heading"
                 },
-                    h("h4", { className: "bomzhikhi-section-title", id: "bomzhikhi-current-channel-heading" }, "Текущий голосовой канал"),
+                    groupTitle("current-channel-heading", "Текущий голосовой канал"),
                     renderChannel(currentChannel, 5)),
                 otherChannels.length > 0 && h("div", { className: "bomzhikhi-channel-group" },
-                    currentChannel && h("h4", { className: "bomzhikhi-section-title", id: "bomzhikhi-other-channels-heading" }, "Другие каналы"),
+                    currentChannel && groupTitle("other-channels-heading", "Другие каналы"),
                     h("ul", {
                         className: "bomzhikhi-channels",
                         "aria-labelledby": currentChannel ? "bomzhikhi-other-channels-heading" : undefined
@@ -3441,9 +3432,7 @@ function createPanel(api, adapter, React = api.React) {
                     className: "bomzhikhi-exclusions bomzhikhi-participant-exclusions",
                     ...focusScopes.participant, "aria-labelledby": "bomzhikhi-participant-exclusions-heading"
                 },
-                    h("h4", {
-                        className: "bomzhikhi-section-title", id: "bomzhikhi-participant-exclusions-heading"
-                    }, `Исключённые участники (${exclusionEntries.length})`),
+                    groupTitle("participant-exclusions-heading", `Исключённые участники (${exclusionEntries.length})`),
                     exclusionEntries.length
                         ? h("ul", { className: "bomzhikhi-members" }, labeledExclusions.map(({id, name, hint, identity}) =>
                             h("li", { key: id, className: "bomzhikhi-member" },

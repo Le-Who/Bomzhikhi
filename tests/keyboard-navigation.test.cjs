@@ -152,6 +152,14 @@ test("a retired search callback cannot reopen its picker or alter the other draf
         retired({target: {value: "late"}});
         assert.equal(control(kind + "-picker"), undefined);
         assert.equal(input(other).props.value, "current");
+        if (kind === "role") {
+            // Reopening the same kind must not reconnect a callback from the retired field.
+            control("role-button").props.onClick();
+            assert.equal(input("role").props.value, "");
+            input("role").props.onChange({target:{value:"fresh"}});
+            retired({target:{value:"from the first field"}});
+            assert.equal(input("role").props.value, "fresh");
+        }
     }
 });
 

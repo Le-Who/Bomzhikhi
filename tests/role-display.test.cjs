@@ -3381,3 +3381,32 @@ test("optional role emoji aliases preserve the first visible value without hidin
     assert.throws(read, /unreadable fixture/);
     panel.unmount();
 });
+
+test("repeated role IDs have one choice, preserve only agreed display fields and recover on the next catalog", async () => {
+    const a = {id:"11", name:"Ёлка", icon:"aa", unicodeEmoji:"🌲"};
+    const b = {id:"11", name:"Берёза", icon:"bb", unicodeEmoji:"🌲"};
+    const twins = [{id:"12", name:"Дуб"}, {id:"13", name:"Дуб"}];
+    let list = [a, twins[0], b, twins[1]];
+    const updates = changeSource(), preferences = {roleId:"11", favoriteRoleIds:[], excluded:{}, excludedCategories:{}};
+    const {render, runEffects, flushFrames, unmount} = mountPanel({
+        SelectedGuildStore:{getGuildId:()=>"guild"}, GuildRoleStore:{getSortedRoles:()=>list,...updates.store()}
+    }, preferences);
+    try {
+        find(render(), node => hasClass(node, "bomzhikhi-role-button")).props.onClick();
+        runEffects();
+        const options = () => findAll(render(), node => hasClass(node, "bomzhikhi-role-option"));
+        const first = () => options().find(node => node.props.title === "ID: 11");
+        const image = node => find(node, child => child.type === "img")?.props.src;
+        const replace = async rows => { list=rows; await updates.emitThenTick(); flushFrames(); render(); };
+        assert.deepEqual(options().map(node => node.props.title), ["ID: 11","ID: 12","ID: 13"]);
+        assert.equal(text(first()), "🌲"); assert.equal(image(first()), undefined);
+        assert.deepEqual(options().slice(1).map(text), ["Дуб12","Дуб13"]);
+        await replace([b, ...twins, a, b]); // No majority vote, no preference for the last record.
+        assert.equal(text(first()), "🌲"); assert.equal(image(first()), undefined);
+        await replace([{...a, name:" " + a.name.normalize("NFD") + " "}, a, ...twins]);
+        assert.equal(text(first()), "🌲 Ёлка"); assert.match(image(first()), /\/11\/aa\.webp/);
+        await replace([...twins, b]);
+        assert.equal(text(first()), "🌲 Берёза"); assert.match(image(first()), /\/11\/bb\.webp/);
+        assert.deepEqual(options().map(node => node.props.title), ["ID: 12","ID: 13","ID: 11"]);
+    } finally { unmount(); }
+});

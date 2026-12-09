@@ -2,9 +2,16 @@
 
 «Бомжихи» ищут голосовые каналы по ролям участников, камерам и стримам. Панель работает в Discord PTB на Windows через Moonlight и в BetterDiscord.
 
-## Быстрая установка в Discord PTB на Windows
+## Скачать плагин 1.12.0
 
-Установщик подходит для первой установки и обновления прежнего комплекта. Фильтры, избранное и отслеживаемые сохраняются. [Скачать установщик для Discord PTB на Windows](https://github.com/Le-Who/Bomzhikhi/releases/download/ptb-v1.11.1/Bomzhikhi-PTB-1.11.1-r3-Windows-Setup.exe)
+В [выпусках проекта](https://github.com/Le-Who/Bomzhikhi/releases) выберите свою версию Discord:
+
+- **BetterDiscord:** выпуск `v1.12.0`, файл `Bomzhikhi.plugin.js` или архив `Bomzhikhi-1.12.0.zip` с этим же файлом.
+- **Discord PTB с Moonlight:** предварительный выпуск `ptb-v1.12.0`, файл `Bomzhikhi-PTB-Plugin-1.12.0.zip`. Это расширение для уже установленного Moonlight, не установщик Windows.
+
+## Первая установка в Discord PTB на Windows: комплект 1.11.1-r3
+
+Установщик подходит для первой установки и обновления прежнего комплекта. Фильтры, избранное и отслеживаемые сохраняются. [Скачать установщик Windows 1.11.1-r3](https://github.com/Le-Who/Bomzhikhi/releases/download/ptb-v1.11.1/Bomzhikhi-PTB-1.11.1-r3-Windows-Setup.exe)
 
 1. Полностью закройте Discord PTB, включая значок в трее.
 2. Откройте установщик и нажмите **Установить**.
@@ -14,7 +21,7 @@
 
 Для отката закройте PTB и выполните `& "$env:LOCALAPPDATA\BomzhikhiPTBPortable\launcher\use-ptb.ps1" -Action Remove` в PowerShell. Команда возвращает исходный `app.asar` и сверяет его SHA-256.
 
-В установщике ссылка «Лицензии и исходники» сохраняет соответствующие файлы. Комплект также доступен в виде архива для ручной установки. [Скачать ZIP для Discord PTB](https://github.com/Le-Who/Bomzhikhi/releases/download/ptb-v1.11.1/Bomzhikhi-PTB-1.11.1-r3-Windows.zip) · [Инструкция для архива](moonlight/PTB-README.ru.md)
+В установщике ссылка «Лицензии и исходники» сохраняет соответствующие файлы. Комплект также доступен в виде архива для ручной установки. [Скачать полный Windows-комплект 1.11.1-r3](https://github.com/Le-Who/Bomzhikhi/releases/download/ptb-v1.11.1/Bomzhikhi-PTB-1.11.1-r3-Windows.zip) · [Инструкция для архива](moonlight/PTB-README.ru.md)
 
 Нажмите на полую звезду, чтобы добавить выбранную роль в избранное, или на золотую звезду, чтобы убрать её. При открытии списка избранные роли идут отдельной группой сверху. Когда Discord предоставляет счётчики по серверу, внутри каждой группы в начале стоят роли с известными счётчиками, от самых распространённых к самым редким.
 
