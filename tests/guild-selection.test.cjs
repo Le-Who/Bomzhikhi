@@ -217,3 +217,45 @@ test("a second outage after a manual recovery is not suppressed by the earlier f
     readable=true;await event();await event();stop();
     assert.deepEqual(deliveries,[null,null,"a"]);
 });
+
+test("a failed catalogue attachment retires exactly its own callbacks, even if the source partially attached", async () => {
+    for (const rejected of ["catalog", "account"]) for (const after of [false, true]) {
+        const external = () => {}, sets = new Map();
+        let notifications = 0, name = "one";
+        const source = (tag, methods) => {
+            const listeners = new Set([external]);
+            sets.set(tag, listeners);
+            return {...methods, addChangeListener(callback) {
+                if (tag !== rejected || after) { listeners.add(callback); callback(); }
+                if (tag === rejected) throw Error("refused " + rejected);
+            }, removeChangeListener(callback) { listeners.delete(callback); }};
+        };
+        const stores = {SelectedGuildStore:source("selected", {getGuildId:()=>"g"}),
+            GuildStore:source("catalog", {getGuilds:()=>({g:{id:"g",name}})}),
+            UserStore:source("account", {getCurrentUser:()=>({id:"a"})})};
+        const a = make({Webpack:{getStore:n=>stores[n],getByKeys:()=>undefined}});
+        assert.throws(()=>a.subscribeGuild(()=>notifications++), new RegExp("refused " + rejected));
+        name = "two";
+        for (const listeners of sets.values()) {
+            for (const fn of listeners) fn();
+            assert.deepEqual([...listeners],[external]);
+        }
+        await Promise.resolve();
+        assert.equal(notifications,0,"the failed attach may already have queued an update");
+    }
+});
+
+test("a refusing source cannot leave later independent listeners active after stop", async () => {
+    let notifications = 0, retained;
+    const normal = new Set(), accounts = new Set(), removals = [];
+    const stores = {
+        VoiceStateStore:{addChangeListener:f=>{retained=f},removeChangeListener(){removals.push("voice");throw Error("fixture refusal")}},
+        SelectedChannelStore:{addChangeListener:f=>normal.add(f),removeChangeListener:f=>normal.delete(f)},
+        UserStore:{getCurrentUser:()=>({id:"a"}),addChangeListener:f=>accounts.add(f),removeChangeListener:f=>accounts.delete(f)}
+    };
+    const a = make({Webpack:{getStore:n=>stores[n],getByKeys:()=>undefined}});
+    const stop = a.subscribeChannelRosters(()=>notifications++);
+    retained(); stop(); stop(); retained();
+    await Promise.resolve();
+    assert.deepEqual([notifications,normal.size,accounts.size,removals],[0,0,0,["voice"]]);
+});

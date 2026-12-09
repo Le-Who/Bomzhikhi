@@ -3014,3 +3014,40 @@ test("local exclusion actions distinguish ambiguous names and colliding saved ID
     assert.ok(action(row("100001234"), "Вернуть в результаты: Ёж"));
     assert.equal(find(row("100001234"), n => n.type === "small"), undefined);
 });
+
+test("panel setup failure detaches prior groups and cancels work before reentrant removal", () => {
+    for (const fault of ["visible-frame", "visible-timer", "categories", "hidden-third"]) {
+        const hidden = fault === "hidden-third", categories = fault === "categories";
+        const panel = mountPanel({}, {cameraOnly: true, excluded: {}, excludedCategories: {}, favoriteRoleIds: []},
+            undefined, {activeView: hidden ? "tracked" : "channels", channelRefreshSeconds: hidden || fault === "visible-timer" ? 15 : 0});
+        const error = new Error(fault), trace = [], subscribers = new Set();
+        let afterAccess = false;
+        const attach = (kind, callback) => {
+            trace.push("+" + kind);
+            if (hidden ? kind === "access" : !categories && kind === "roles") throw error;
+            subscribers.add(callback);
+            if (kind === "rosters" && !hidden) callback();
+            return () => {
+                subscribers.delete(callback);
+                trace.push("-" + kind);
+                if (kind === "rosters" && !hidden) callback();
+            };
+        };
+        panel.adapter.subscribeRoles = cb => attach("roles", cb);
+        panel.adapter.subscribeChannelRosters = cb => attach("rosters", cb);
+        panel.adapter.subscribeChannelAccess = cb => { const stop = attach("access", cb); afterAccess = true; return stop; };
+        panel.adapter.getCategories = () => { if (categories && afterAccess) throw error; return []; };
+        if (categories) {
+            toggleExclusionDetails(panel.render, "bomzhikhi-filters", true);
+            toggleExclusionDetails(panel.render, "bomzhikhi-category-exclusions", true);
+        }
+        panel.render();
+        assert.throws(panel.runEffects, actual => actual === error, fault);
+        assert.deepEqual(trace, hidden ? ["+roles", "+rosters", "+access", "-roles", "-rosters"] :
+            categories ? ["+rosters", "+access", "-rosters", "-access"] : ["+rosters", "+access", "+roles", "-rosters", "-access"], fault);
+        assert.equal(subscribers.size, 0, fault);
+        assert.equal(panel.timerCount(), 0, fault);
+        panel.advanceTime(20000);
+        assert.equal(panel.flushFrames(), 0, fault);
+    }
+});

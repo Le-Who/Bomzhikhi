@@ -239,6 +239,19 @@ const normalizeRoleName = name => name
     .normalize("NFC")
     .toLocaleLowerCase("ru");
 
+// Stop every attempted binding, including an add that attached before it threw.
+function withSubscriptions(attach) {
+    const cleanups = [];
+    const stop = () => {
+        for (const cleanup of cleanups.splice(0)) {
+            try { cleanup(); } catch { /* One failed removal must not strand other observers. */ }
+        }
+    };
+    try { attach(cleanup => cleanups.push(cleanup)); }
+    catch (error) { stop(); throw error; }
+    return stop;
+}
+
 // @addon-only
 function createDiscordAdapter(api) {
     const webpack = api.Webpack;
@@ -803,26 +816,26 @@ function createDiscordAdapter(api) {
     }
 
     function subscribe(stores, listener, beforeQueue) {
-        const observed = [...new Set(stores)].filter((store) =>
+        const observed = [...new Set(stores)].filter(store =>
             isFunction(store?.addChangeListener) && isFunction(store?.removeChangeListener));
-        let active = true;
         let queued = false;
         const onChange = () => {
-            if (!active) return;
+            if (!listener) return;
             beforeQueue?.();
             if (queued) return;
             queued = true;
             queueMicrotask(() => {
                 queued = false;
-                if (active) listener();
+                listener?.();
             });
         };
-        for (const store of observed) store.addChangeListener(onChange);
-        return () => {
-            if (!active) return;
-            active = false;
-            for (const store of observed) store.removeChangeListener(onChange);
-        };
+        return withSubscriptions(own => {
+            own(() => { listener = beforeQueue = null; });
+            for (const store of observed) {
+                own(() => store.removeChangeListener(onChange));
+                store.addChangeListener(onChange);
+            }
+        });
     }
 
     function subscribeDistinct(stores, read, listener, rendered, needsRecovery, key) {
@@ -864,62 +877,56 @@ function createDiscordAdapter(api) {
         scanTrackingRosters,
         subscribeTracked(listener, trackedUsers) {
             const names = new Map(Object.entries(trackedUsers).map(([id, savedName]) => [id, getRosterUserName(id, savedName)]));
-            const unsubscribeVoice = subscribe([voiceStates, selectedGuild, selectedChannel, permissions, channels, guilds], listener);
-            const unsubscribeNames = subscribe([users], () => {
-                let changed = false;
-                for (const [id, name] of names) {
-                    const next = getRosterUserName(id, trackedUsers[id]);
-                    if (next === name) continue;
-                    names.set(id, next);
-                    changed = true;
-                }
-                if (changed) listener();
+            return withSubscriptions(own => {
+                own(subscribe([voiceStates, selectedGuild, selectedChannel, permissions, channels, guilds], listener));
+                own(subscribe([users], () => {
+                    let changed = false;
+                    for (const [id, name] of names) {
+                        const next = getRosterUserName(id, trackedUsers[id]);
+                        if (next === name) continue;
+                        names.set(id, next);
+                        changed = true;
+                    }
+                    if (changed) listener();
+                }));
             });
-            return () => {
-                unsubscribeVoice();
-                unsubscribeNames();
-            };
         },
         getChannels,
         keepVisibleChannels,
         subscribeGuild(listener, catalogUnavailable, onCatalogFrame) {
-            const unsubscribeGuilds = subscribeDistinct([selectedGuild, guilds, sortedGuilds],
-                () => {
-                    try {
-                        const frame = getGuildSnapshot();
-                        return frame && {frame, key: JSON.stringify(frame)};
-                    } catch { return null; }
-                }, sample => onCatalogFrame ? onCatalogFrame(sample?.frame ?? null) : listener(), undefined,
-                key => catalogUnavailable && (key !== null ? catalogUnavailable() : onCatalogFrame && !catalogUnavailable()),
-                sample => sample?.key ?? null);
-            let previous = getRoomSession();
-            const unsubscribeAccount = subscribe([users], () => {
-                if (previous !== ordinaryOwner) { previous = ordinaryOwner; listener(); }
-            }, getRoomSession);
-            return () => {
-                unsubscribeGuilds();
-                unsubscribeAccount();
-            };
+            return withSubscriptions(own => {
+                own(subscribeDistinct([selectedGuild, guilds, sortedGuilds],
+                    () => {
+                        try {
+                            const frame = getGuildSnapshot();
+                            return frame && {frame, key: JSON.stringify(frame)};
+                        } catch { return null; }
+                    }, sample => onCatalogFrame ? onCatalogFrame(sample?.frame ?? null) : listener(), undefined,
+                    key => catalogUnavailable && (key !== null ? catalogUnavailable() : onCatalogFrame && !catalogUnavailable()),
+                    sample => sample?.key ?? null));
+                let previous = getRoomSession();
+                own(subscribe([users], () => {
+                    if (previous !== ordinaryOwner) { previous = ordinaryOwner; listener(); }
+                }, getRoomSession));
+            });
         },
         subscribeChannelRosters(listener) {
-            const unsubscribeRosters = subscribe([voiceStates, selectedChannel, guildMembers], listener);
-            let accountId = getCurrentUserId();
-            const unsubscribeNames = subscribe([users], () => {
-                const nextAccountId = getCurrentUserId();
-                let changed = nextAccountId !== accountId;
-                accountId = nextAccountId;
-                for (const [id, name] of rosterUserNames) {
-                    const next = getRosterUserName(id);
-                    if (next === name) continue;
-                    rosterUserNames.set(id, next);
-                    changed = true;
-                }
-                if (changed) listener();
+            return withSubscriptions(own => {
+                own(subscribe([voiceStates, selectedChannel, guildMembers], listener));
+                let accountId = getCurrentUserId();
+                own(subscribe([users], () => {
+                    const nextAccountId = getCurrentUserId();
+                    let changed = nextAccountId !== accountId;
+                    accountId = nextAccountId;
+                    for (const [id, name] of rosterUserNames) {
+                        const next = getRosterUserName(id);
+                        if (next === name) continue;
+                        rosterUserNames.set(id, next);
+                        changed = true;
+                    }
+                    if (changed) listener();
+                }));
             });
-            return () => {
-                unsubscribeRosters();
-                unsubscribeNames();
-            };
         },
         subscribeChannelAccess(listener) {
             return subscribe([permissions, channels, guildChannels], listener);
@@ -2265,24 +2272,25 @@ function createPanel(api, adapter, React = api.React) {
                 : anchor.top;
         });
 
-        useEffect(() => {
+        useEffect(() => withSubscriptions(own => {
             if (watching) {
-                const unsubscribeRoles = adapter.subscribeRoles(() => { rolesChangedWhileHidden.current = true; });
-                if (!timedRefresh || !searchActive) return unsubscribeRoles;
+                own(adapter.subscribeRoles(() => { rolesChangedWhileHidden.current = true; }));
+                if (!timedRefresh || !searchActive) return;
                 const markPending = () => { channelRefreshPending.current = true; };
-                const unsubscribeRosters = adapter.subscribeChannelRosters(markPending);
-                const unsubscribeAccess = adapter.subscribeChannelAccess(markPending);
-                return () => {
-                    unsubscribeRoles();
-                    unsubscribeRosters();
-                    unsubscribeAccess();
-                };
+                own(adapter.subscribeChannelRosters(markPending));
+                own(adapter.subscribeChannelAccess(markPending));
+                return;
             }
             if (!channelViewOpened) setChannelViewOpened(true);
             let active = true;
             const current = () => active && sameRoomScope();
             let frame = null;
             let timer = null;
+            own(() => {
+                active = false;
+                if (frame !== null) window.cancelAnimationFrame(frame);
+                if (timer !== null) window.clearTimeout(timer);
+            });
             let refreshChannels = false;
             let refreshAccess = false;
             let refreshRoles = false;
@@ -2295,7 +2303,7 @@ function createPanel(api, adapter, React = api.React) {
             let latestCategories = categories.filter(category => !category.unavailable);
             let accessProjection = projectAccess(matchingChannels, latestCategories);
             const queueFrame = () => {
-                if (frame !== null) return;
+                if (!active || frame !== null) return;
                 frame = window.requestAnimationFrame(() => {
                     frame = null;
                     if (!current()) return;
@@ -2335,6 +2343,7 @@ function createPanel(api, adapter, React = api.React) {
                 });
             };
             const scheduleChannels = () => {
+                if (!active) return;
                 channelRefreshPending.current = true;
                 if (liveRefresh) {
                     refreshChannels = true;
@@ -2350,14 +2359,14 @@ function createPanel(api, adapter, React = api.React) {
                 }, channelRefreshSeconds * 1000);
             };
             const refreshRosters = autoRefreshChannels && searchActive;
-            const unsubscribeRosters = refreshRosters ? adapter.subscribeChannelRosters(scheduleChannels) : null;
-            const unsubscribeAccess = searchActive || categoriesOpen ? adapter.subscribeChannelAccess(() => {
+            if (refreshRosters) own(adapter.subscribeChannelRosters(scheduleChannels));
+            if (searchActive || categoriesOpen) own(adapter.subscribeChannelAccess(() => {
                 if (refreshRosters) scheduleChannels();
                 if (!liveRefresh || categoriesOpen) {
                     refreshAccess = true;
                     queueFrame();
                 }
-            }) : null;
+            }));
             if (categoriesOpen) {
                 // The visible catalog may have changed between rendering the controls and subscribing.
                 const current = adapter.getCategories(guildId);
@@ -2368,25 +2377,17 @@ function createPanel(api, adapter, React = api.React) {
                     setAccessRevision(value => value + 1);
                 }
             }
-            const unsubscribeRoles = adapter.subscribeRoles(() => {
+            own(adapter.subscribeRoles(() => {
                 refreshRoles = true;
                 queueFrame();
-            }, renderedRoles);
+            }, renderedRoles));
             if (rolesChangedWhileHidden.current) {
                 rolesChangedWhileHidden.current = false;
                 refreshRoles = true;
                 queueFrame();
             }
             if (refreshRosters && channelRefreshPending.current) scheduleChannels();
-            return () => {
-                active = false;
-                unsubscribeRosters?.();
-                unsubscribeAccess?.();
-                unsubscribeRoles();
-                if (frame !== null) window.cancelAnimationFrame(frame);
-                if (timer !== null) window.clearTimeout(timer);
-            };
-        }, [guildId, manualRefresh, autoRefreshChannels, channelRefreshSeconds, timedRefresh, liveRefresh,
+        }), [guildId, manualRefresh, autoRefreshChannels, channelRefreshSeconds, timedRefresh, liveRefresh,
             watching, searchActive, categoriesOpen, readChannels]);
 
         useEffect(() => {
