@@ -211,3 +211,24 @@ test('unnamed ordinary rooms alone, alongside literal names, or after a source u
  assert.deepEqual(new Map(read([...opaque].reverse())),first);
  a.name=' И́ней ';b.name='Починилось';assert.deepEqual(read([b,a]),[[b.id,b.name],[a.id,a.name]]);
 });
+
+test('a visible category returned for a different parent key is never substituted for the room parent',()=>{
+ const calls=[], f=fixture(k=>calls.push(k)), a=f.cat, b={...a,id:'sibling'};
+ f.current=f.voice.id;
+ const read=()=>f.api.getChannels('g',null,null,null,{joinableOnly:true});
+ const project=rows=>Array.from(rows,r=>[r.id,r.connected,r.categoryId,r.category]);
+ const categories=()=>Array.from(f.api.getCategories('g'),r=>[r.id,r.name]);
+ const initial=read();
+ assert.deepEqual(project(initial),[[f.voice.id,true,a.id,a.name]]);
+ assert.deepEqual(categories(),[[a.id,a.name]]);
+ // Both are ordinarily visible. Equality of their names does not make B a valid reply for key A.
+ for(const entry of [b,{...b,name:'Other label'},{...b,visible:false},undefined]){
+   f.channels.set(a.id,entry);
+   assert.deepEqual(project(read()),[[f.voice.id,true,null,null]]);
+   assert.deepEqual(project(f.api.keepVisibleChannels('g',initial)),[[f.voice.id,true,null,null]]);
+   assert.deepEqual(categories(),[]);
+ }
+ f.channels.set(a.id,a);
+ assert.deepEqual(project(f.api.keepVisibleChannels('g',initial)),project(initial));
+ assert.deepEqual(categories(),[[a.id,a.name]]);assert.deepEqual(calls,[]);
+});

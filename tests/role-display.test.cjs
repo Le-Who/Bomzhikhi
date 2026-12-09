@@ -3359,3 +3359,25 @@ test("room refresh compares accepted values, not host object identity, and drops
     await update(() => {}, 0);
     await update(() => { rooms[1].name = "Renamed"; }, 1);
 });
+
+test("optional role emoji aliases preserve the first visible value without hiding verified roles", () => {
+    const role = {id:"role", name:"Поддержка"}, fallback = " 🛡️ ", primary = "👩‍🚀";
+    const panel = mountPanel({SelectedGuildStore:{getGuildId:()=>"guild"}, GuildRoleStore:{getSortedRoles:()=>[role]}},
+        {roleId:null,favoriteRoleIds:[],excluded:{},excludedCategories:{}});
+    const read = () => panel.adapter.getRoles("guild")[0];
+    const boom = () => { throw Error("unreadable fixture"); };
+    Object.defineProperty(role, "unicode_emoji", {configurable:true, get:boom});
+    role.unicodeEmoji = primary;
+    assert.equal(read().unicodeEmoji, primary);
+    role.unicodeEmoji = "\u200b\u2800";
+    assert.equal(read().unicodeEmoji, "");
+    Object.defineProperty(role,"unicodeEmoji",{configurable:true,get:boom});
+    assert.equal(read().name, "Поддержка");
+    Object.defineProperty(role,"unicode_emoji",{configurable:true,value:fallback});
+    assert.equal(read().unicodeEmoji, fallback);
+    delete role.unicodeEmoji; delete role.unicode_emoji;
+    assert.equal(read().unicodeEmoji, "");
+    Object.defineProperty(role,"name",{get:boom}); // Required identity and label are not decorations.
+    assert.throws(read, /unreadable fixture/);
+    panel.unmount();
+});

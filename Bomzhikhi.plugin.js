@@ -487,6 +487,11 @@ function createDiscordAdapter(api) {
         return roles == null ? null : Object.values(roles);
     }
 
+    function readRoleEmoji(role, key) {
+        const value = readOptionalText(role, key);
+        return value && normalizeRoleName(value) ? value : "";
+    }
+
     function getRoles(guildId, unavailable = []) {
         const roles = getRoleList(guildId);
         if (roles === null) return unavailable;
@@ -496,8 +501,7 @@ function createDiscordAdapter(api) {
                 id: role.id,
                 name: typeof role.name === "string" ? role.name : "",
                 icon: readOptionalText(role, "icon"),
-                unicodeEmoji: [role.unicodeEmoji, role.unicode_emoji].find(value =>
-                    typeof value === "string" && normalizeRoleName(value)) ?? ""
+                unicodeEmoji: readRoleEmoji(role, "unicodeEmoji") || readRoleEmoji(role, "unicode_emoji")
             }));
     }
 
@@ -691,8 +695,13 @@ function createDiscordAdapter(api) {
             typeof category.id === "string" && category.id !== "null" && can(VIEW_CHANNEL, category);
     }
 
+    function categoryAtParentId(id) {
+        const entry = id ? channels?.getChannel?.(id) : null;
+        return entry?.id === id ? entry : null;
+    }
+
     function getVisibleCategory(guildId, categoryId) {
-        const category = categoryId ? channels?.getChannel?.(categoryId) : null;
+        const category = categoryAtParentId(categoryId);
         return isVisibleCategory(category, guildId) ? category : null;
     }
 
@@ -715,7 +724,7 @@ function createDiscordAdapter(api) {
                 for (const channel of getVoiceCandidates(guildId, guildChannelList)) {
                     if (channel?.parent_id && isVisibleVoice(channel, guildId)) parentIds.add(channel.parent_id);
                 }
-                candidates = [...parentIds].map((id) => channels?.getChannel?.(id)).filter(Boolean);
+                candidates = [...parentIds].map(categoryAtParentId).filter(Boolean);
             }
             candidates.sort((a, b) => (a.position ?? 0) - (b.position ?? 0));
         }
