@@ -2993,3 +2993,24 @@ test("guild favorite membership is inspected only when matching rows exist", () 
     assert.ok(find(tree, node => node.props?.role === "status" && text(node) === "Серверы не найдены."));
     assert.equal(iterations, 0);
 });
+
+test("local exclusion actions distinguish ambiguous names and colliding saved ID suffixes", () => {
+    const names = {100001234: "Ёж", 200001234: "Е\u0308ж", 300009876: "ёж", 400001111: "\u200B", 500002222: "Маяк"};
+    const calls = [], {render} = mountPanel({}, {excluded:names, excludedCategories:{}, favoriteRoleIds:[]}, null,
+        {onRestore: id => calls.push(id)});
+    toggleExclusionDetails(render, "bomzhikhi-filters", true);
+    const row = id => find(render(), n => n.type === "li" && n.props?.key === id);
+    for (const [id, name, hint] of [["100001234","Ёж","ID 100001234"], ["200001234","Е\u0308ж","ID 200001234"],
+        ["300009876","ёж","ID …9876"], ["400001111","Без имени","ID …1111"], ["500002222","Маяк",null]]) {
+        const element = row(id), badge = find(element, n => n.type === "small");
+        assert.equal(badge ? text(badge) : null, hint);
+        if (badge) assert.equal(badge.props.title, `ID: ${id}`);
+        action(element, `Вернуть в результаты: ${name}${hint ? ", " + hint : ""}`).props.onClick();
+    }
+    assert.deepEqual(calls, Object.keys(names));
+    delete names[200001234];
+    assert.equal(text(find(row("100001234"), n => n.type === "small")), "ID …1234");
+    names[300009876] = "Другая";
+    assert.ok(action(row("100001234"), "Вернуть в результаты: Ёж"));
+    assert.equal(find(row("100001234"), n => n.type === "small"), undefined);
+});

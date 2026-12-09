@@ -1998,7 +1998,8 @@ function createPanel(api, adapter, React = api.React) {
         const watchAddOpen = watchAddQuery !== null;
         const timedRefresh = autoRefreshChannels && channelRefreshSeconds > 0;
         const liveRefresh = autoRefreshChannels && !timedRefresh;
-        const customRefreshInterval = refreshIntervalDraft !== null || !CHANNEL_REFRESH_PRESETS.has(channelRefreshSeconds);
+        const customRefreshInterval = refreshIntervalDraft !== null ||
+            (channelRefreshSeconds !== null && !CHANNEL_REFRESH_PRESETS.has(channelRefreshSeconds));
         const hasTrackedUsers = Object.keys(trackedUsers).length > 0;
         const watchAccountId = adapter.getCurrentUserId?.();
         const roomOwner = adapter.getRoomSession?.(watchAccountId);
@@ -2702,6 +2703,35 @@ function createPanel(api, adapter, React = api.React) {
             .sort(exclusionNameOrder(excludedIds.size))
             .map(([id, name]) => ({id, name, identity: renderMemberIdentity({id, name}, guildId, undefined, sameRoomScope, profileFeedback)})),
         [guildId, roomOwner, JSON.stringify(excluded)]);
+        const showExclusions = exclusionsOpen && !watching;
+        const labeledExclusions = useMemo(() => {
+            if (!showExclusions) return exclusionEntries;
+            // Keep one ID per ordinary name; only duplicate names need suffix counts.
+            const groups = new Map();
+            let needsHints = false;
+            for (const {id, name} of exclusionEntries) {
+                const key = normalizeRoleName(name), group = key || "без имени", first = groups.get(group);
+                if (first === undefined) groups.set(group, id);
+                else {
+                    const suffixes = typeof first === "string" ? new Map([[first.slice(-4), 1]]) : first;
+                    const suffix = id.slice(-4);
+                    suffixes.set(suffix, (suffixes.get(suffix) ?? 0) + 1);
+                    if (suffixes !== first) groups.set(group, suffixes);
+                }
+                if (!key || first !== undefined) needsHints = true;
+            }
+            if (!needsHints) return exclusionEntries;
+            return exclusionEntries.map(entry => {
+                const key = normalizeRoleName(entry.name), suffixes = groups.get(key || "без имени");
+                if (key && typeof suffixes === "string") return entry;
+                const id = entry.id, suffix = id.slice(-4);
+                const collision = typeof suffixes !== "string" && suffixes.get(suffix) > 1;
+                const hint = `ID ${collision || id === suffix ? id : "…" + suffix}`;
+                if (key) return {...entry, hint};
+                const name = "Без имени";
+                return {id, name, hint, identity: renderMemberIdentity({id, name}, guildId, undefined, sameRoomScope, profileFeedback)};
+            });
+        }, [exclusionEntries, showExclusions]);
 
         const renderChannel = (channel, headingLevel) => {
             const expanded = memberDisclosures.get(channel.id) ?? expandRoleMembersByDefault;
@@ -3035,7 +3065,7 @@ function createPanel(api, adapter, React = api.React) {
                 h("div", {className: "bomzhikhi-refresh-options"},
                     h("label", {className: "bomzhikhi-list-auto-refresh"},
                         h("input", {
-                            type: "checkbox", checked: autoRefreshChannels,
+                            type: "checkbox", checked: autoRefreshChannels, disabled: channelRefreshSeconds === null,
                             onChange: event => {
                                 const enabled = event.target.checked;
                                 if (onAutoRefreshChannels(enabled) === false) return;
@@ -3049,13 +3079,14 @@ function createPanel(api, adapter, React = api.React) {
                         "Автообновление списка"),
                     h("select", {
                         "aria-label": "Интервал автообновления списка",
-                        value: customRefreshInterval ? "custom" : String(channelRefreshSeconds),
+                        value: customRefreshInterval ? "custom" : String(channelRefreshSeconds ?? ""),
                         onChange: event => {
                             const choice = event.target.value;
                             setRefreshIntervalDraft(choice === "custom" ? "" : null);
                             if (choice !== "custom") onChannelRefreshSeconds(Number(choice));
                         }
                     },
+                    channelRefreshSeconds === null && h("option", {value: "", disabled: true}, "Выберите интервал"),
                     Array.from(CHANNEL_REFRESH_PRESETS, ([value, label]) => h("option", {key: value, value: String(value)}, label)),
                     h("option", {value: "custom"}, "Свой…")),
                     customRefreshInterval && h("input", {
@@ -3136,12 +3167,13 @@ function createPanel(api, adapter, React = api.React) {
                         className: "bomzhikhi-section-title", id: "bomzhikhi-participant-exclusions-heading"
                     }, `Исключённые участники (${exclusionEntries.length})`),
                     exclusionEntries.length
-                        ? h("ul", { className: "bomzhikhi-members" }, exclusionEntries.map(({id, name, identity}) =>
+                        ? h("ul", { className: "bomzhikhi-members" }, labeledExclusions.map(({id, name, hint, identity}) =>
                             h("li", { key: id, className: "bomzhikhi-member" },
                                 identity,
+                                hint && h("small", {className: "bomzhikhi-role-id", title: `ID: ${id}`}, hint),
                                 h("button", {
                                     type: "button", className: "bomzhikhi-button",
-                                    "aria-label": `Вернуть в результаты: ${name}`,
+                                    "aria-label": `Вернуть в результаты: ${name}${hint ? ", " + hint : ""}`,
                                     onClick: () => onRestore(id)
                                 }, "Вернуть"))))
                         : h("p", { className: "bomzhikhi-muted" }, "Список пуст.")))));
@@ -3389,7 +3421,7 @@ function loadUiPreference(data, key) {
 function readUiFlag(data, key, defaultOn = false) {
     try {
         const value = loadUiPreference(data, key);
-        return defaultOn ? value !== false : value === true;
+        return value === undefined ? defaultOn : value === true;
     } catch { return false; }
 }
 
@@ -3695,7 +3727,7 @@ class BomzhikhiPanel {
     getChannelRefreshSeconds() {
         try {
             const seconds = loadUiPreference(this.api.Data, "channelRefreshSeconds");
-            return isChannelRefreshInterval(seconds) ? seconds : 0;
+            return seconds === undefined ? 0 : isChannelRefreshInterval(seconds) ? seconds : null;
         } catch { return null; }
     }
 
@@ -3820,7 +3852,7 @@ class BomzhikhiPanel {
             expandRoleMembersByDefault: readUiFlag(this.api.Data, "expandRoleMembersByDefault"),
             compactRows: readUiFlag(this.api.Data, "compactRows"),
             autoRefreshChannels: refreshSeconds !== null && readUiFlag(this.api.Data, "autoRefreshChannels", true),
-            channelRefreshSeconds: refreshSeconds ?? 0,
+            channelRefreshSeconds: refreshSeconds,
             onChannelRefreshSeconds: seconds => {
                 if (!isCurrent()) return false;
                 if (!isChannelRefreshInterval(seconds) || this.getChannelRefreshSeconds() === seconds) return;

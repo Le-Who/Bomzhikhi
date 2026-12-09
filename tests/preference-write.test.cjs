@@ -372,7 +372,7 @@ test("an unavailable presentation preference cannot block opening, write default
         c.plugin.renderPanel(); // An existing mount can also redraw while a setting is unreadable.
         const unknownRefresh = key === "autoRefreshChannels" || key === "channelRefreshSeconds";
         assert.equal(c.props().autoRefreshChannels, unknownRefresh ? false : originalAuto);
-        assert.equal(c.props().channelRefreshSeconds, key === "channelRefreshSeconds" ? 0 : 12);
+        assert.equal(c.props().channelRefreshSeconds, key === "channelRefreshSeconds" ? null : 12);
         assert.equal(c.props().compactRows, key !== "compactRows");
         assert.equal(c.props().expandRoleMembersByDefault, key !== "expandRoleMembersByDefault");
         assert.deepEqual(s.events, [], "unreadable data was never replaced by a default");
@@ -392,4 +392,26 @@ test("an unavailable presentation preference cannot block opening, write default
     const missing = userSession().open().props();
     assert.equal(missing.autoRefreshChannels, true);
     assert.equal(missing.channelRefreshSeconds, 0);
+});
+
+test("malformed refresh policy stays paused until the user repairs the specific preference", () => {
+    for (const [flag, interval, afterRepair] of [[true, -1, true], [false, "5", false], ["false", null, false]]) {
+        const s = userSession();
+        s.disk.set("autoRefreshChannels", flag);
+        s.disk.set("channelRefreshSeconds", interval);
+        const c = s.open();
+        assert.equal(c.props().autoRefreshChannels, false);
+        assert.equal(c.props().channelRefreshSeconds, null, "unknown is not a confirmed immediate interval");
+        assert.deepEqual(s.events, []);
+        s.mode("refuse");
+        assert.equal(c.props().onChannelRefreshSeconds(0), false);
+        assert.equal(s.disk.get("channelRefreshSeconds"), interval);
+        assert.equal(c.props().channelRefreshSeconds, null);
+        s.mode("ack");
+        c.props().onChannelRefreshSeconds(0);
+        assert.equal(s.disk.get("channelRefreshSeconds"), 0);
+        assert.equal(s.disk.get("autoRefreshChannels"), flag, "repairing the interval does not change the flag");
+        assert.equal(c.props().autoRefreshChannels, afterRepair);
+        assert.equal(c.props().channelRefreshSeconds, 0);
+    }
 });
