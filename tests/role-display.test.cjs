@@ -1305,6 +1305,44 @@ test("the list refresh preference is global and separate from plugin updates", (
     assert.equal(props.channelRefreshSeconds, 12);
 });
 
+test("an ordinary list subscription does not dispatch already-current state on mount or a filter change", t => {
+    let reads = 0;
+    const stores = {
+        UserStore: {getCurrentUser: () => ({id: "self"})},
+        SelectedGuildStore: {getGuildId: () => "guild"},
+        GuildRoleStore: {getSortedRoles: () => []},
+        GuildChannelStore: {getChannels: () => { reads++; return {VOCAL: []}; }}
+    };
+    for (const initial of ["channels", "tracked"]) {
+        reads = 0;
+        const preferences = {cameraOnly: true, favoriteRoleIds: [], excluded: {}, excludedCategories: {}};
+        const handlers = {activeView: initial, autoRefreshChannels: false,
+            onStreamOnly: value => { preferences.streamOnly = value; }};
+        const h = mountPanel(stores, preferences, null, handlers);
+        let cleanup = [];
+        t.after(() => cleanup.forEach(stop => stop?.()));
+        function commit(view) {
+            handlers.activeView = view;
+            cleanup.forEach(stop => stop?.());
+            const tree = h.render();
+            cleanup = h.runEffects();
+            return tree;
+        }
+        commit(initial);
+        assert.equal(reads, initial === "tracked" ? 0 : 1);
+        if (initial === "tracked") commit("channels");
+        assert.equal(reads, 1);
+        commit("tracked");
+        const tree = commit("channels");
+        assert.equal(reads, 1, "a paused round trip retains the already-open ordinary result");
+        const streams = find(tree, node => node.type === "label" && text(node) === "Стримы");
+        find(streams, node => node.type === "input").props.onChange({target: {checked: true}});
+        commit("channels");
+        assert.equal(reads, 2, "changing a visible filter must read the new result");
+        assert.equal(h.unchangedDispatches(), 0, "passive setup must not enqueue a redundant render");
+    }
+});
+
 test("timed channel refresh coalesces events, keeps access live and cancels scheduled reads", async t => {
     const channel = {id: "voice", name: "Voice", guild_id: "guild", type: 2};
     const voice = new Set();

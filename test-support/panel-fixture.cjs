@@ -14,7 +14,7 @@ module.exports = function mountPanel(
     let nextTimer = 0;
     let nextFrame = 0;
     let cursor = 0;
-    let stateWrites = 0;
+    let stateWrites = 0, unchangedDispatches = 0;
     const React = {
         createElement,
         useState(initial) {
@@ -23,6 +23,7 @@ module.exports = function mountPanel(
             return [state[index], value => {
                 const next = typeof value === "function" ? value(state[index]) : value;
                 if (!Object.is(state[index], next)) stateWrites++;
+                else unchangedDispatches++;
                 state[index] = next;
             }];
         },
@@ -81,6 +82,7 @@ module.exports = function mountPanel(
         api, adapter, sortLabels: CHANNEL_SORTS,
         render,
         stateWrites: () => stateWrites,
+        unchangedDispatches: () => unchangedDispatches,
         runEffects: () => effects.map(effect => effect()),
         runLayoutEffects: () => layoutEffects.forEach(({callback, deps}, i) => {
             const old = committedLayoutDeps[i];

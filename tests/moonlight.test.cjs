@@ -173,7 +173,7 @@ test("Moonlight loads the built extension, preserves its update setting and clea
         },
         clearTimeout(timer) { scheduled.delete(timer); }
     };
-    vm.runInNewContext(readFileSync(join(extension, "webpackModules", "bomzhikhi.js"), "utf8"), {
+    const ptbContext = vm.createContext({
         require: id => {
             assert.ok(Object.hasOwn(dependencies, id), `Unexpected runtime dependency ${id}`);
             return dependencies[id];
@@ -209,6 +209,7 @@ test("Moonlight loads the built extension, preserves its update setting and clea
         }
     });
 
+    vm.runInContext(readFileSync(join(extension, "webpackModules", "bomzhikhi.js"), "utf8"), ptbContext);
     assert.equal(document.getElementById("bomzhikhi-launcher"), undefined);
     reactDomReady = true;
     const chunkLoaded = moonlightEvents.get("chunkLoad");
@@ -229,6 +230,11 @@ test("Moonlight loads the built extension, preserves its update setting and clea
     assert.equal(scheduled.size, 0);
     assert.equal(moonlightEvents.size, 0);
     assert.deepEqual(errors, []);
+    const ptbSheet = document.getElementById("bomzhikhi-moonlight-style").textContent;
+    const adapterCss = vm.runInContext("css", ptbContext);
+    assert.ok(adapterCss.length > 0 && ptbSheet.endsWith(adapterCss), "PTB appends its own host controls");
+    // The PTB builder indents the embedded module by four spaces, including CSS template lines.
+    const ptbCommonCss = ptbSheet.slice(0, -adapterCss.length).replace(/^ {4}/gm, "");
     const launcher = document.getElementById("bomzhikhi-launcher");
     assert.equal(launcher.textContent, "Бомжихи");
     launcher.onclick();
@@ -512,13 +518,14 @@ test("Moonlight loads the built extension, preserves its update setting and clea
     // Neither harness exposes a native client, network, updater or real account.
     cameraA = false; canView = true;
     const saved = new Map([["automaticUpdates", false], [favoriteKey, ["earlier"]]]);
+    let bdSheet;
     class FixtureBdApi {
         static React = probe.React;
         static Data = {load() {}};
         React = probe.React;
         ReactDOM = ReactDOM;
         Data = {load(k) { guardFavoriteRead(k); return saved.get(k); }, save: (k, v) => saved.set(k, v)};
-        DOM = {addStyle() {}, removeStyle() {}};
+        DOM = {addStyle(css) { bdSheet = css; }, removeStyle() {}};
         Webpack = {getStore: k => stores[k], getByKeys: () => undefined};
     }
     const module = {exports: {}};
@@ -528,6 +535,7 @@ test("Moonlight loads the built extension, preserves its update setting and clea
     });
     const stock = new module.exports();
     stock.start();
+    assert.equal(ptbCommonCss, bdSheet, "both running packages deliver the same launcher and panel CSS");
     stock.launcher.onclick();
     assertFavoriteReadRetry(() => Array.from(saved.get(favoriteKey)));
     await samePersonTrace();
@@ -537,7 +545,7 @@ test("Moonlight loads the built extension, preserves its update setting and clea
 
 });
 
-function movablePanel(saveMode = "ok") {
+function movablePanel(saveMode = "ok", readPosition) {
     const probe = panelProbe(), attempted = [], errors = [], observers = [], capture = new Set();
     const viewport = {clientWidth: 400, clientHeight: 300}, bag = {panelPosition: {x: 20, y: 30}};
     function target() {
@@ -548,7 +556,7 @@ function movablePanel(saveMode = "ok") {
     }
     const window = {...target(), requestAnimationFrame: () => 1, cancelAnimationFrame() {}, setTimeout: () => 1, clearTimeout() {}};
     const document = {documentElement: viewport}, api = {React: probe.React,
-        Data: {load: k => bag[k], save: (k, v) => {
+        Data: {load: k => k === "panelPosition" && readPosition ? readPosition(bag[k]) : bag[k], save: (k, v) => {
             attempted.push([k, v.x, v.y]); if (saveMode === "false") return false;
             if (saveMode === "throw") throw Error("test detail"); bag[k] = {...v};
         }}, UI: {showToast: (t, o) => errors.push([t, o?.type])}, Webpack: {getStore: () => undefined, getByKeys() {}, getByStrings() {}}};
@@ -608,5 +616,24 @@ test("resizing during an active captured drag commits its visible, clamped drop 
     const h = movablePanel();h.pointer("pointerdown");h.pointer("pointermove",1,999,999);
     assert.deepEqual(h.rect(),[240,200]);h.view.clientWidth=180;h.view.clientHeight=90;h.observer().f();
     assert.deepEqual(h.rect(),[20,0]);h.pointer("pointerup");assert.deepEqual(h.attempted,[["panelPosition",20,0]]);
+    h.close();
+});
+
+test("unavailable saved coordinates do not prevent opening, overwrite the position or suppress a later successful read", () => {
+    let reads = 0;
+    const h = movablePanel("ok", value => {
+        if (++reads === 1) throw new Error("appearance store unavailable");
+        return value;
+    });
+    assert.equal(reads, 1);
+    assert.deepEqual(h.rect(), [20, 30]);
+    assert.deepEqual(h.attempted, []);
+    h.close();
+    h.bag.panelPosition = {x: 82, y: 91};
+    h.open();
+    assert.equal(reads, 2);
+    assert.deepEqual(h.rect(), [82, 91]);
+    assert.deepEqual(h.attempted, []);
+    assert.deepEqual(h.errors, []);
     h.close();
 });
