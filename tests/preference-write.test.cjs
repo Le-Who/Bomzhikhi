@@ -1,12 +1,16 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
 const Plugin = require("../Bomzhikhi.plugin.js");
+const createAdapter = require("node:vm").runInNewContext(
+    require("node:fs").readFileSync(require.resolve("../Bomzhikhi.plugin.js"), "utf8") + "\ncreateDiscordAdapter",
+    {module: {}});
 
 function userSession() {
     const disk = new Map(), events = [], messages = [];
     let mode = "legacy", guild = "alpha";
     function open() {
         let props;
+        const roles = {getSortedRoles: () => [{id:"1001"}, {id:"1002"}]};
         const api = {
             Data: {
                 load: key => disk.get(key),
@@ -24,11 +28,13 @@ function userSession() {
         const plugin = Object.assign(new Plugin(), {
             api, guildId: guild, preferences: disk.get("guildPreferences") ?? {}, Panel() {},
             panelMount: {render(value) { props = value; }},
-            adapter: {getGuildId: () => guild, getGuildChoices: () => [{id: guild, name: "Example"}],
-                getCurrentUserId: () => "self", getRoles: () => [{id:"1001"}, {id:"1002"}]}
+            adapter: createAdapter({Webpack: {getByKeys: () => undefined, getStore: name => ({
+                SelectedGuildStore: {getGuildId: () => guild}, GuildRoleStore: roles,
+                GuildStore: {getGuilds: () => ({[guild]: {id: guild, name: "Example"}})}, UserStore: {getCurrentUser: () => ({id:"self"})}
+            })[name]}})
         });
         plugin.renderPanel();
-        return {plugin, props: () => props};
+        return {plugin, roles, props: () => props};
     }
     return {open, disk, events, messages, mode: value => { mode = value; }, guild: value => { guild = value; }};
 }
@@ -142,7 +148,7 @@ test("duplicate filter notifications stay quiet; selecting a disabled role still
 test("a stale picker cannot save a deleted role; a rename retains identity and clearing needs no role", () => {
     const s = userSession(), c = s.open(), roles = [{id:"1001",name:"one"}, {id:"1002",name:"two"}];
     let reads = 0;
-    c.plugin.adapter.getRoles = () => { reads++; return roles; };
+    c.roles.getSortedRoles = () => { reads++; return roles; };
     c.props().onRole("1001");
     const shown = c.props(), removed = roles.pop(), before = s.events.length;
     assert.equal(shown.onRole(removed.id), false, "keep the picker open");
@@ -155,7 +161,7 @@ test("a stale picker cannot save a deleted role; a rename retains identity and c
     roles.length = 0;
     assert.equal(c.plugin.getPreferences("alpha").roleId, "1002", "do not erase an unavailable saved choice");
     for (const accessor of [undefined, () => null, () => { throw Error("synthetic temporary store failure"); }]) {
-        c.plugin.adapter.getRoles = accessor;
+        c.roles.getSortedRoles = accessor;
         assert.equal(c.props().onRole("1002"), false, "no unverified choice, even when the role source fails");
         assert.equal(c.plugin.getPreferences("alpha").roleId, "1002");
     }
@@ -170,7 +176,7 @@ test("a departed panel cannot save ordinary controls, even in the same guild aft
     for (const cause of ["guild", "account", "closed", "reopened"]) {
         const s = userSession(), c = s.open(), p = c.plugin;
         const old = c.props(); let live = old, reads = 0;
-        p.adapter.getRoles = () => { reads++; return [{id:"1001"},{id:"1002"}]; };
+        c.roles.getSortedRoles = () => { reads++; return [{id:"1001"},{id:"1002"}]; };
         Object.assign(p.adapter, {refresh(){}, resetBrowsedGuild(){}});
         Object.assign(p, {placeElements(){}, launcher:{setAttribute(){}}});
         p.panelMount.unmount = () => {};
@@ -204,7 +210,7 @@ test("no-op scalar controls need no excluded names; a real write uses the latest
         const raw = {roleId:"1001", roleFilterEnabled:0, cameraOnly:1, favoriteRoleIds:["x","x",null],
             excluded:new Proxy(names, {ownKeys(t){scans++;return Reflect.ownKeys(t);}}), excludedCategories:{c:"До"}};
         p.preferences.alpha = raw;
-        p.adapter.getRoles = () => { reads++; return [{id:"1001"}]; };
+        c.roles.getSortedRoles = () => { reads++; return [{id:"1001"}]; };
         control.onRole("1001"); control.onCameraOnly(false); control.onRoleFilter(true);
         assert.equal(reads,1,"unchanged role still revalidates against the role source");
         assert.equal(scans,0,"unchanged scalars did not enumerate unrelated names");
@@ -217,4 +223,43 @@ test("no-op scalar controls need no excluded names; a real write uses the latest
         assert.equal(Object.hasOwn(saved.excluded,"invalid"),false);
         assert.deepEqual([s.events.length,s.messages.length],[2,1]);
     }
+});
+
+test("the selectable role is verified afresh without building unrelated presentation data", () => {
+    const session = userSession(), c = session.open(), a = c.plugin.adapter;
+    let labels = 0, fallback = 0;
+    const role = id => ({id, get name() { labels++; return "Название"; }});
+    const list = {one:role("1001"), two:null, three:role("1002"), four:role("1002"), wrong:role(23)};
+    c.roles.getSortedRoles = () => list;
+    c.roles.getRolesSnapshot = () => { fallback++; return {eight:role("1008")}; };
+    assert.equal(c.props().onRole("1002"), true);
+    assert.equal(labels, 0, "checking a current ID does not project names/icons/emoji");
+    assert.equal(fallback, 0);
+    assert.equal(a.hasRole("beta", "1001"), false);
+    assert.equal(a.hasRole("alpha", 23), false);
+    assert.equal(a.hasRole("alpha", "23"), false);
+    delete list.three;
+    assert.equal(a.hasRole("alpha", "1002"), true, "the other entry with this ID remains");
+    delete list.four;
+    assert.equal(c.props().onRole("1002"), false);
+    c.roles.getSortedRoles = () => []; // An authoritative empty list must not fall back.
+    assert.deepEqual(Array.from(a.getRoles("alpha", null)), []);
+    assert.equal(a.hasRole("alpha", "1008"), false);
+    assert.equal(fallback, 0);
+    c.roles.getSortedRoles = () => null; // Try exactly the same native fallback as the picker.
+    assert.equal(a.hasRole("alpha", "1008"), true);
+    assert.deepEqual(Array.from(a.getRoles("alpha", null), r => r.id), ["1008"]);
+    assert.equal(fallback, 2);
+    c.roles.getRolesSnapshot = () => undefined;
+    assert.equal(a.getRoles("alpha", null), null);
+    assert.deepEqual(Array.from(a.getRoles("alpha")), []);
+    assert.equal(a.hasRole("alpha", "1008"), false);
+    c.roles.getSortedRoles = () => {throw Error("synthetic read failed");};
+    assert.equal(c.props().onRole("1001"), false);
+    assert.throws(() => a.getRoles("alpha", null), /synthetic read failed/);
+    c.roles.getSortedRoles = () => {session.guild("beta"); return list;};
+    assert.equal(c.props().onRole("1001"), false, "selection changed inside the store read");
+    assert.equal(session.events.length, 1);
+    assert.equal(session.disk.get("guildPreferences").alpha.roleId, "1002");
+    assert.deepEqual(session.messages, []);
 });

@@ -9,8 +9,8 @@ const createPanel = runInNewContext(readFileSync(path, "utf8") + "\ncreatePanel"
 
 // Render the two real pickers without a host client. Only focus, querySelectorAll,
 // and React's basic state/ref semantics matter to this keyboard contract.
-function openPicker(kind, query = "", saveRole) {
-    let cursor = 0, focus = null;
+function openPicker(kind, query = "", saveRole, names = ["Alpha", "Beta", "Gamma"]) {
+    let cursor = 0, focus = null, closes = 0;
     const slots = [], selected = [];
     function slot(init) {
         const i = cursor++;
@@ -26,11 +26,11 @@ function openPicker(kind, query = "", saveRole) {
             return [slots[i], next => { slots[i] = typeof next === "function" ? next(slots[i]) : next; }];
         }
     };
-    const choices = ["Alpha", "Beta", "Gamma"].map((name, i) => ({id: String(i + 1), name, unicodeEmoji: ""}));
+    const choices = names.map((name, i) => ({id: String(i + 1), name, unicodeEmoji: ""}));
     const panel = createPanel({React}, {
         getRoles: () => choices, sortRolesByMembership: (_, roles) => roles, getProblem: () => null
     });
-    const props = {guildChoices: choices, guildId: "1", favoriteGuildIds: ["3"], onBrowseGuild: id => selected.push(id),
+    const props = {onClose: () => closes++, guildChoices: choices, guildId: "1", favoriteGuildIds: ["3"], onBrowseGuild: id => selected.push(id),
         preferences: {favoriteRoleIds: ["3"], excluded: {}, excludedCategories: {}}, onRole: id => { selected.push(id); return saveRole?.(id); }};
     const render = () => { cursor = 0; return panel(props); };
     function find(node, pred) {
@@ -63,7 +63,13 @@ function openPicker(kind, query = "", saveRole) {
         picker.props.onKeyDown({key, target, nativeEvent: {}, ...flags, preventDefault() { handled = true; }});
         return [handled, focus];
     };
-    return {key, search, options, other, selected, getPicker, find, hasClass};
+    const escape = (flags = {}) => {
+        let consumed = 0;
+        find(render(), n => n.props?.role === "dialog").props.onKeyDown({key:"Escape", nativeEvent:{}, ...flags,
+            preventDefault() { consumed++; }, stopPropagation() { consumed++; }});
+        return consumed;
+    };
+    return {key, search, options, other, selected, getPicker, find, hasClass, escape, closes: () => closes};
 }
 
 for (const kind of ["role", "guild"]) {
@@ -108,3 +114,24 @@ test("role choice preserves the filter after a refused save and closes only afte
         assert.deepEqual(h.selected, ["2", "2"]);
     }
 });
+
+for (const kind of ["role", "guild"]) {
+    test(kind + " picker: a held Escape dismisses one layer, a fresh Escape dismisses the next", () => {
+        const h = openPicker(kind);
+        assert.equal(h.escape({nativeEvent:{isComposing:true}}), 0);
+        assert.ok(h.getPicker());
+        assert.equal(h.escape(), 2); assert.equal(h.getPicker(), undefined); assert.equal(h.closes(), 0);
+        for(let i=0;i<3;i++) assert.equal(h.escape({repeat:true}), 2); // Never bubble into the host.
+        assert.equal(h.closes(), 0);
+        assert.equal(h.escape({repeat:false}), 2); assert.equal(h.closes(), 1);
+    });
+    test(kind + " picker: an IME-owned 229 confirmation/cancel does not choose a row or lose input", () => {
+        const h = openPicker(kind, "ёж", undefined, ["Ёж","Ёжик","Лиса"]);
+        const processKey = {nativeEvent:{isComposing:false, keyCode:229}};
+        assert.deepEqual(h.key("Enter", h.search, processKey), [false,null]);
+        assert.equal(h.escape(processKey), 0); assert.ok(h.getPicker()); assert.deepEqual(h.selected, []);
+        assert.deepEqual(h.key("Tab",h.search), [false,null]);
+        assert.deepEqual(h.key("Enter",h.search,{nativeEvent:{isComposing:false,keyCode:13}}), [true,null]);
+        assert.deepEqual(h.selected, ["1"]);
+    });
+}

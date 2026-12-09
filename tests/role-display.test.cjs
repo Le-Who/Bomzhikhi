@@ -2248,6 +2248,7 @@ test("cached Join control rechecks the current voice facts before requesting a n
         ["matching camera off", s => { s.camera = false; }, false],
         ["already joined", s => { s.current = "room"; }, false],
         ["last slot taken", s => { s.occupants.push("second"); }, false],
+        ["account switch on the same server invalidates its old Join control", s => { s.user = "other"; }, false],
         ["session ended before an unfiltered join", s => { s.user = null; }, false, true],
         ["limited room's occupancy source disappeared", (s, stores) => { delete stores.VoiceStateStore.getVoiceStatesForChannel; }, false, true],
         ["full limited room explicitly allows MOVE with CONNECT", s => { s.move = true; s.occupants.push("second"); }, true, true],
@@ -2653,7 +2654,7 @@ test("filter key snapshots preserve sorted membership, don't reread on rename or
     Object.defineProperty(first,"nonenumerable",{value:"skip"});first[Symbol("not an ID")]="skip";
     const categories={y:"Утро",x:"Вечер"}, prefs={roleId:null,cameraOnly:true,favoriteRoleIds:[],excluded:first,excludedCategories:categories};
     const handlers={guildId:"old"}, calls=[];
-    const {adapter,render,runLayoutEffects}=mountPanel({},prefs,undefined,handlers);
+    const {adapter,render,runLayoutEffects}=mountPanel({UserStore:{getCurrentUser:()=>({id:"self"})}},prefs,undefined,handlers);
     adapter.getChannels=(guild,role,people,cats)=>{calls.push({guild,people,cats});return [];};
     handlers.guildId="A";
     const commit=()=>{const tree=render();runLayoutEffects();return tree;};
@@ -2823,4 +2824,106 @@ test("a server star follows a successful reorder without reclaiming focus from a
         draw(); runLayoutEffects();
         assert.equal(doc.activeElement, destination === "dialog" ? dialog : destination === "reordered" && saved ? next : body);
     }
+});
+
+test("a paused ordinary panel drops its mounted snapshot on a notified identity change, including coalesced A-B-A", async () => {
+    for (const ids of [["A","A"], ["B"], [null], ["B","A"]]) {
+        let user = "A", paints = 0, unmounts = 0;
+        const listeners = new Set();
+        const {adapter} = mountPanel({SelectedGuildStore: {getGuildId: () => "guild"}, UserStore: {
+            getCurrentUser: () => user && {id:user}, addChangeListener: f => listeners.add(f),
+            removeChangeListener: f => listeners.delete(f)
+        }}, {favoriteRoleIds: [], excluded: {}, excludedCategories: {}});
+        const Plugin = vm.runInNewContext(fs.readFileSync(filename, "utf8") + "\nmodule.exports", {module:{}});
+        const plugin = Object.assign(new Plugin(), {adapter, guildId: "guild", activeView:"channels", preferences: {},
+            api:{React:{createElement:()=>({})}, Data:{load:key=>key==="autoRefreshChannels"?false:undefined}},
+            launcher:{setAttribute(){}}, panelMount:{render(){paints++}, unmount(){unmounts++}}});
+        const stop = adapter.subscribeGuild(() => plugin.updateGuild());
+        try {
+            plugin.renderPanel();
+            for (const id of ids) { user = id; listeners.forEach(f => f()); }
+            await Promise.resolve();
+            assert.equal(unmounts, Number(ids.includes(null)||ids.includes("B")));
+            assert.equal(paints,1,"no automatic replacement or old-account repaint");
+        } finally { stop(); }
+    }
+});
+
+test("role source failures disable only the picker and recover by notification or manual refresh", async t => {
+    const listeners = new Set();
+    let phase = "throw";
+    const native = [{id:"1", name:"Альфа"}, {id:"2", name:"Бета"}];
+    const stores = {
+        SelectedGuildStore: {getGuildId: () => "guild"},
+        GuildRoleStore: {
+            getSortedRoles() {
+                if (phase === "throw") throw Error("private test detail");
+                return phase === "ready" ? native : phase === "empty" ? [] : undefined;
+            },
+            addChangeListener: fn => listeners.add(fn), removeChangeListener: fn => listeners.delete(fn)
+        }
+    };
+    const saved = {roleId:"2", favoriteRoleIds:[], excluded:{}, excludedCategories:{}};
+    const p = mountPanel(stores, saved), draw = p.render, byClass = c => find(draw(), n => hasClass(n,"bomzhikhi-"+c));
+    const status = () => findAll(draw(), n => n.props?.role === "status").map(text)
+        .filter(line => line.includes("Роли временно недоступны."));
+    const change = async value => {phase=value; for (const notify of listeners) notify(); await Promise.resolve(); p.flushFrames();};
+    const clean = p.runEffects(); t.after(() => clean.forEach(fn => fn?.()));
+    assert.equal(byClass("role-button").props.disabled,true); assert.equal(status().length,1);
+    assert.match(status()[0],/Обновить список каналов/); assert.doesNotMatch(text(draw()),/private test detail/);
+    assert.ok(byClass("refresh")); assert.ok(byClass("settings"));
+    await change("ready"); assert.equal(status().length,0); assert.equal(byClass("role-button").props.disabled,false);
+    byClass("role-button").props.onClick(); assert.equal(findAll(draw(),n=>hasClass(n,"bomzhikhi-role-option")).length,2);
+    await change("throw"); assert.equal(status().length,1,"no duplicate closed/open notice");
+    assert.equal(findAll(draw(),n=>hasClass(n,"bomzhikhi-role-option")).length,0,"no stale choices");
+    assert.doesNotMatch(text(draw()),/Роли не найдены|Сохранённая роль недоступна/);
+    await change("empty"); assert.equal(status().length,0,"verified empty result is not a read failure");
+    assert.match(text(draw()),/Роли не найдены/);
+    await change("missing"); assert.equal(status().length,1,"no snapshot is not a verified empty result");
+    phase="ready"; byClass("refresh").props.onClick(); assert.equal(status().length,0);
+    assert.deepEqual(findAll(draw(),n=>hasClass(n,"bomzhikhi-role-option")).map(n=>n.props.title),["ID: 1","ID: 2"]);
+    assert.equal(saved.roleId,"2","failed reads never erase a saved choice");
+});
+
+test("a throwing optional count store keeps native picker order and later accepts fresh counts", async t => {
+    const listeners = new Set(), native=[{id:"1", name:"Альфа"}, {id:"2", name:"Бета"}];
+    let phase = "throw", remoteLookups = 0;
+    const p = mountPanel({
+        SelectedGuildStore:{getGuildId:()=>"guild"}, GuildRoleStore:{getSortedRoles:()=>native},
+        GuildRoleMemberCountStore:{
+            getRoleMemberCount() {
+                if (phase==="throw") throw Error("count unavailable");
+                if (phase==="entry") return {get 2(){throw Error("count unavailable");}};
+                return {1:0,2:9};
+            },
+            shouldFetch(){throw Error("counts not ready");},
+            addChangeListener:fn=>listeners.add(fn),removeChangeListener:fn=>listeners.delete(fn)
+        }
+    }, {roleId:"2", favoriteRoleIds:[], excluded:{}, excludedCategories:{}}, undefined, {}, () => {remoteLookups++;});
+    const order=()=>findAll(p.render(),n=>hasClass(n,"bomzhikhi-role-option")).map(n=>n.props.title);
+    find(p.render(),n=>hasClass(n,"bomzhikhi-role-button")).props.onClick(); assert.deepEqual(order(),["ID: 1","ID: 2"]);
+    const clean=p.runEffects();t.after(()=>clean.forEach(fn=>fn?.()));
+    await p.adapter.requestRoleMemberCounts("guild"); assert.equal(remoteLookups,0);
+    for (const [mode,expected] of [["entry",["ID: 1","ID: 2"]],["ready",["ID: 2","ID: 1"]]]) {
+        phase=mode;for(const fn of listeners)fn();await Promise.resolve();p.flushFrames();assert.deepEqual(order(),expected);
+    }
+});
+
+test("the optional count predicate cannot admit a second request or release another request's slot", async () => {
+    let adapter, seen=0, requests=0, nested, resume;
+    const pending=new Promise(done=>{resume=done;});
+    const panel=mountPanel({
+        SelectedGuildStore:{getGuildId:()=>"guild"},
+        GuildRoleMemberCountStore:{shouldFetch(){
+            if (++seen === 1) nested=adapter.requestRoleMemberCounts("guild");
+            return true;
+        }}
+    }, {favoriteRoleIds:[], excluded:{}, excludedCategories:{}}, undefined, {}, () => async () => {requests++;await pending;});
+    adapter=panel.adapter;
+    const first=adapter.requestRoleMemberCounts("guild");
+    const repeat=adapter.requestRoleMemberCounts("guild");
+    try { assert.equal(requests,1); assert.equal(seen,1); }
+    finally { resume(); await Promise.all([first,nested,repeat]); }
+    await adapter.requestRoleMemberCounts("guild");
+    assert.deepEqual([requests,seen],[2,2],"the owning request releases its slot");
 });
