@@ -24,7 +24,8 @@ function userSession() {
         const plugin = Object.assign(new Plugin(), {
             api, guildId: guild, preferences: disk.get("guildPreferences") ?? {}, Panel() {},
             panelMount: {render(value) { props = value; }},
-            adapter: {getGuildId: () => guild, getGuildChoices: () => [{id: guild, name: "Example"}], getCurrentUserId: () => "self"}
+            adapter: {getGuildId: () => guild, getGuildChoices: () => [{id: guild, name: "Example"}],
+                getCurrentUserId: () => "self", getRoles: () => [{id:"1001"}, {id:"1002"}]}
         });
         plugin.renderPanel();
         return {plugin, props: () => props};
@@ -136,4 +137,30 @@ test("duplicate filter notifications stay quiet; selecting a disabled role still
     saved=s.open().props().preferences;
     assert.deepEqual([saved.roleId,saved.roleFilterEnabled],[null,true]);
     c.props().onRole(null); assert.equal(s.events.length,6);
+});
+
+test("a stale picker cannot save a deleted role; a rename retains identity and clearing needs no role", () => {
+    const s = userSession(), c = s.open(), roles = [{id:"1001",name:"one"}, {id:"1002",name:"two"}];
+    let reads = 0;
+    c.plugin.adapter.getRoles = () => { reads++; return roles; };
+    c.props().onRole("1001");
+    const shown = c.props(), removed = roles.pop(), before = s.events.length;
+    assert.equal(shown.onRole(removed.id), false, "keep the picker open");
+    assert.equal(s.events.length, before);
+    assert.equal(s.disk.get("guildPreferences").alpha.roleId, "1001");
+    removed.name = "renamed";
+    roles.push(removed);
+    assert.equal(shown.onRole(removed.id), true);
+    assert.equal(s.disk.get("guildPreferences").alpha.roleId, "1002");
+    roles.length = 0;
+    assert.equal(c.plugin.getPreferences("alpha").roleId, "1002", "do not erase an unavailable saved choice");
+    for (const accessor of [undefined, () => null, () => { throw Error("synthetic temporary store failure"); }]) {
+        c.plugin.adapter.getRoles = accessor;
+        assert.equal(c.props().onRole("1002"), false, "no unverified choice, even when the role source fails");
+        assert.equal(c.plugin.getPreferences("alpha").roleId, "1002");
+    }
+    const beforeReset = reads; assert.equal(c.props().onRole(null), true);
+    assert.equal(reads, beforeReset);
+    assert.equal(s.disk.get("guildPreferences").alpha.roleId, null);
+    assert.deepEqual(s.messages, []);
 });

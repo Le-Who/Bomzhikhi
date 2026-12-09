@@ -1713,6 +1713,15 @@ function createPanel(api, adapter, React = api.React) {
     h("path", {d}))])) : {};
     const icon = name => iconNodes[name];
     const collator = new Intl.Collator("ru", { numeric: true, sensitivity: "base" });
+    const simpleNameOrder = (a, b) => a[1].localeCompare(b[1], "ru");
+    let bulkNameOrder;
+    const exclusionNameOrder = size => {
+        if (!bulkNameOrder && size >= 128) {
+            const compare = new Intl.Collator("ru").compare;
+            bulkNameOrder = (a, b) => compare(a[1], b[1]);
+        }
+        return bulkNameOrder ?? simpleNameOrder;
+    };
     const traitList = new Intl.ListFormat("ru");
     const compareByName = (a, b) => collator.compare(a.name, b.name) ||
         collator.compare(a.category ?? "", b.category ?? "") ||
@@ -1885,7 +1894,7 @@ function createPanel(api, adapter, React = api.React) {
         const focusedGuildFavorite = useRef(null);
         const roleButtonRef = useRef(null);
         const roleOpener = useRef(null);
-        const focusedPickerControl = useRef(null);
+        const focusedControl = useRef(null);
         const resultsRef = useRef(null);
         const exclusionsRef = useRef(null);
         const categorySummaryRef = useRef(null);
@@ -2039,7 +2048,6 @@ function createPanel(api, adapter, React = api.React) {
         const filters = useMemo(() => ({cameraOnly, streamOnly, joinableOnly, browseOccupied}),
             [cameraOnly, streamOnly, joinableOnly, browseOccupied]);
         const excluded = preferences.excluded;
-        const favoriteIds = new Set(preferences.favoriteRoleIds);
         const excludedCategories = preferences.excludedCategories;
         const excludedIds = useKeySet(excluded, guildId);
         const excludedCategoryIds = useKeySet(excludedCategories, guildId);
@@ -2068,29 +2076,35 @@ function createPanel(api, adapter, React = api.React) {
         }, [guildId, roleRevision, manualRefresh]);
         const selectedRole = roles.find(role => role.id === roleId);
         const searchRoleId = browseOccupied ? null : selectedRole?.id ?? null;
-        const favorite = favoriteIds.has(roleId);
+        const favorite = preferences.favoriteRoleIds?.includes(roleId) ?? false;
         const hasFilters = Boolean(searchRoleId || browseOccupied || cameraOnly || streamOnly || joinableOnly);
         const searchActive = hasFilters || adapter.showUnfilteredChannels === true;
         const orderedRoles = useMemo(() => pickerOpen && !watching
             ? adapter.sortRolesByMembership(guildId, roles) : [], [guildId, roles, pickerOpen, watching, roleCountRevision]);
-        const matchingRoles = useMemo(() => {
-            if (roleQuery === null) return [];
+        const [matchingRoles, groupedFavorites] = useMemo(() => {
+            if (roleQuery === null) return [[], false];
             const input = trimRolePadding(roleQuery);
             const exactId = input.match(/^(?:<@&(\d+)>|(\d+))$/);
             if (exactId) {
                 const role = roles.find(role => role.id === (exactId[1] ?? exactId[2]));
-                if (role) return [role];
-                if (exactId[1]) return [];
+                if (role) return [[role], false];
+                if (exactId[1]) return [[], false];
             }
             const query = normalizeRoleName(input);
-            return orderedRoles.filter(role => role.searchName.includes(query) || role.searchEmoji.includes(query));
+            return query ? [orderedRoles.filter(role => role.searchName.includes(query) || role.searchEmoji.includes(query)), false]
+                : [orderedRoles, true];
         }, [roles, orderedRoles, roleQuery]);
-        const groupedFavorites = pickerOpen && !roleQuery.trim();
-        const favoriteRoles = groupedFavorites ? matchingRoles.filter(role => favoriteIds.has(role.id)) : [];
-        const otherRoles = groupedFavorites ? matchingRoles.filter(role => !favoriteIds.has(role.id)) : matchingRoles;
-        const roleOrder = pickerOpen && roleQuery === "" && roleId
-            ? `${favoriteRoles.map(role => role.id).join(",")}|${otherRoles.map(role => role.id).join(",")}`
-            : null;
+        const favoriteKey = groupedFavorites ? JSON.stringify(preferences.favoriteRoleIds) : null;
+        const revealOrder = roleQuery === "" && Boolean(roleId);
+        const [favoriteRoles, otherRoles, roleOrder] = useMemo(() => {
+            const favorites = [], others = groupedFavorites && preferences.favoriteRoleIds?.length ? [] : matchingRoles;
+            if (others !== matchingRoles) {
+                const ids = new Set(preferences.favoriteRoleIds);
+                for (const role of matchingRoles) (ids.has(role.id) ? favorites : others).push(role);
+            }
+            const order = revealOrder ? `${favorites.map(role => role.id).join(",")}|${others.map(role => role.id).join(",")}` : null;
+            return [favorites, others, order];
+        }, [matchingRoles, favoriteKey, groupedFavorites, revealOrder]);
         const readChannelResults = searchActive && (!watching || (channelViewOpened && !liveRefresh));
         const readChannels = useMemo(() => () => readChannelResults
             ? adapter.getChannels(guildId, searchRoleId, excludedIds, excludedCategoryIds, filters) : [],
@@ -2127,13 +2141,16 @@ function createPanel(api, adapter, React = api.React) {
             const content = contentRef.current;
             if (!content?.scrollTop || scrollAnchor.current) return;
             const {top, bottom} = content.getBoundingClientRect();
-            const rows = Array.from(content.querySelectorAll("[data-channel-id]"), row =>
-                ({id: row.dataset.channelId, bounds: row.getBoundingClientRect()}));
-            const visible = rows.filter(({bounds}) => bounds.bottom > top && bounds.top < bottom);
-            scrollAnchor.current = {
-                top: content.scrollTop,
-                rows: visible.map(({id, bounds}) => ({id, offset: bounds.top - top}))
-            };
+            const rows = [];
+            let first;
+            for (const row of content.querySelectorAll("[data-channel-id]")) {
+                const bounds = row.getBoundingClientRect();
+                if (bounds.bottom > top && bounds.top < bottom) {
+                    first ??= row;
+                    rows.push({id: row.dataset.channelId, offset: bounds.top - top});
+                }
+            }
+            scrollAnchor.current = {top: content.scrollTop, rows, first};
         };
 
         useLayoutEffect(() => {
@@ -2141,11 +2158,16 @@ function createPanel(api, adapter, React = api.React) {
             const anchor = scrollAnchor.current;
             if (!content || !anchor) return;
             scrollAnchor.current = null;
-            const rows = new Map(Array.from(content.querySelectorAll("[data-channel-id]"), row =>
-                [row.dataset.channelId, row]));
-            const match = anchor.rows.find(({id}) => rows.has(id));
+            let match = anchor.rows[0], row = anchor.first;
+            if (match && (!content.contains(row) || row.dataset.channelId !== match.id)) {
+                // The first row moved between sections, was replaced, or disappeared. Keep fallback priority by ID.
+                const rows = new Map(Array.from(content.querySelectorAll("[data-channel-id]"), row =>
+                    [row.dataset.channelId, row]));
+                match = anchor.rows.find(({id}) => rows.has(id));
+                row = match && rows.get(match.id);
+            }
             content.scrollTop = match
-                ? content.scrollTop + rows.get(match.id).getBoundingClientRect().top - content.getBoundingClientRect().top - match.offset
+                ? content.scrollTop + row.getBoundingClientRect().top - content.getBoundingClientRect().top - match.offset
                 : anchor.top;
         });
 
@@ -2398,21 +2420,35 @@ function createPanel(api, adapter, React = api.React) {
             pendingJoin.current = null;
         }, [guildId]);
 
-        const pickerFocus = useMemo(() => ({
-            onFocus: event => { focusedPickerControl.current = event.target; },
-            onBlur: event => {
-                if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) focusedPickerControl.current = null;
-            }
-        }), []);
+        const focusScopes = useMemo(() => {
+            const scope = anchor => ({
+                onFocus: ({target}) => { focusedControl.current = {target, anchor}; },
+                onBlur: event => {
+                    if (event.relatedTarget) {
+                        if (!event.currentTarget.contains(event.relatedTarget)) focusedControl.current = null;
+                        return;
+                    }
+                    const previous = focusedControl.current;
+                    if (previous?.target === event.target) queueMicrotask(() => {
+                        // A click on empty space can blur to null while the old control is still mounted.
+                        if (focusedControl.current === previous && previous.target.isConnected &&
+                            previous.target.ownerDocument.activeElement !== previous.target) focusedControl.current = null;
+                    });
+                }
+            });
+            return {guild: scope(guildSearchRef), role: scope(searchRef),
+                category: scope(categorySummaryRef), participant: scope(exclusionsRef)};
+        }, []);
         useLayoutEffect(() => {
-            const previous = focusedPickerControl.current;
-            if (!previous || previous.isConnected) return;
-            focusedPickerControl.current = null;
-            // Re-anchor only a removed, previously focused control; never steal focus after Tab.
-            const doc = previous.ownerDocument;
-            if (doc.activeElement === doc.body && doc.hasFocus()) {
-                (guildPickerOpen ? guildSearchRef : pickerOpen ? searchRef : null)?.current?.focus({preventScroll: true});
-            }
+            const previous = focusedControl.current;
+            if (!previous || previous.target.isConnected) return;
+            focusedControl.current = null;
+            // Only restore a removed control in its own still-visible section; never undo Tab or a modal's focus.
+            const {target, anchor} = previous, doc = target.ownerDocument;
+            const visible = anchor === guildSearchRef ? guildPickerOpen : !watching && (
+                anchor === searchRef ? pickerOpen : anchor === categorySummaryRef ? categoriesOpen : exclusionsOpen
+            );
+            if (visible && doc.activeElement === doc.body && doc.hasFocus()) anchor.current?.focus({preventScroll: true});
         });
 
         const openPicker = (trigger = roleButtonRef.current) => {
@@ -2555,7 +2591,7 @@ function createPanel(api, adapter, React = api.React) {
         const counter = (type, count, label, value = String(count)) => h("span", {className: "bomzhikhi-channel-counter",
             "data-kind": type, "data-empty": count === 0, title: label, "aria-hidden": true}, icon(type), value);
         const exclusionEntries = useMemo(() => Object.entries(excluded)
-            .sort((a, b) => a[1].localeCompare(b[1], "ru"))
+            .sort(exclusionNameOrder(excludedIds.size))
             .map(([id, name]) => ({id, name, identity: renderMemberIdentity({id, name}, guildId)})),
         [guildId, JSON.stringify(excluded)]);
 
@@ -2700,7 +2736,7 @@ function createPanel(api, adapter, React = api.React) {
             }, h("span", { "aria-hidden": true }, "×"))),
         guildPickerOpen && h("section", {
             id: "bomzhikhi-guild-picker", className: "bomzhikhi-guild-picker", "aria-label": "Серверы",
-            ...pickerFocus, ref: guildPickerRef, onKeyDown: handleGuildPickerKeys
+            ...focusScopes.guild, ref: guildPickerRef, onKeyDown: handleGuildPickerKeys
         },
             h("input", {
                 type: "search", className: "bomzhikhi-search", ref: guildSearchRef, "aria-label": "Поиск сервера",
@@ -2840,7 +2876,7 @@ function createPanel(api, adapter, React = api.React) {
                     onClick: () => selectRole(null)
                 }, h("span", { "aria-hidden": true }, "×"))),
                 pickerOpen && h("div", {
-                    ...pickerFocus, className: "bomzhikhi-role-picker", id: "bomzhikhi-role-picker", ref: rolePickerRef, onKeyDown: handlePickerKeys
+                    ...focusScopes.role, className: "bomzhikhi-role-picker", id: "bomzhikhi-role-picker", ref: rolePickerRef, onKeyDown: handlePickerKeys
                 },
                     h("input", {
                         type: "search", className: "bomzhikhi-search", ref: searchRef,
@@ -2965,7 +3001,7 @@ function createPanel(api, adapter, React = api.React) {
             h("div", { className: "bomzhikhi-filters-body" },
                 h("details", {
                     className: "bomzhikhi-exclusions bomzhikhi-category-exclusions",
-                    onToggle: event => setCategoryExpanded(event.currentTarget.open)
+                    ...focusScopes.category, onToggle: event => setCategoryExpanded(event.currentTarget.open)
                 },
                     h("summary", { ref: categorySummaryRef }, `Исключённые категории (${excludedCategoryIds.size})`),
                     categoriesOpen && (categories.length > 0
@@ -2977,11 +3013,7 @@ function createPanel(api, adapter, React = api.React) {
                                     h("label", { className: "bomzhikhi-category-option", title: `ID: ${category.id}` },
                                         h("input", {
                                             type: "checkbox", checked: excludedCategoryIds.has(category.id),
-                                            onChange: event => {
-                                                const checked = event.target.checked;
-                                                if (category.unavailable && !checked) categorySummaryRef.current?.focus();
-                                                onSetCategoryExcluded({ id: category.id, name: category.name }, checked);
-                                            }
+                                            onChange: event => onSetCategoryExcluded({id: category.id, name: category.name}, event.target.checked)
                                         }),
                                         h("span", { className: "bomzhikhi-category-label" },
                                             h("span", null, label.text),
@@ -2992,7 +3024,7 @@ function createPanel(api, adapter, React = api.React) {
                         : h("p", { className: "bomzhikhi-muted" }, "На сервере нет доступных категорий."))),
                 h("section", {
                     className: "bomzhikhi-exclusions bomzhikhi-participant-exclusions",
-                    "aria-labelledby": "bomzhikhi-participant-exclusions-heading"
+                    ...focusScopes.participant, "aria-labelledby": "bomzhikhi-participant-exclusions-heading"
                 },
                     h("h4", {
                         className: "bomzhikhi-section-title", id: "bomzhikhi-participant-exclusions-heading"
@@ -3004,10 +3036,7 @@ function createPanel(api, adapter, React = api.React) {
                                 h("button", {
                                     type: "button", className: "bomzhikhi-button",
                                     "aria-label": `Вернуть в результаты: ${name}`,
-                                    onClick: () => {
-                                        exclusionsRef.current?.focus();
-                                        onRestore(id);
-                                    }
+                                    onClick: () => onRestore(id)
                                 }, "Вернуть"))))
                         : h("p", { className: "bomzhikhi-muted" }, "Список пуст.")))));
     };
@@ -3524,8 +3553,16 @@ class BomzhikhiPanel {
             },
             onAutoRefreshChannels: enabled => this.savePanelPreference("autoRefreshChannels", enabled),
             onOpenSettings: event => this.openSettings(event.currentTarget),
-            onRole: roleId => this.updatePreferences(guildId, prefs => prefs.roleId === roleId && prefs.roleFilterEnabled
-                ? prefs : {...prefs, roleId, roleFilterEnabled: true}),
+            onRole: roleId => {
+                // The visible option may outlive its role until the next store-driven frame.
+                if (!this.panelMount || this.guildId !== guildId) return false;
+                if (roleId !== null) {
+                    try { if (!this.adapter?.getRoles(guildId).some(role => role.id === roleId)) return false; }
+                    catch { return false; } // An unavailable role source cannot confirm the old choice.
+                }
+                return this.updatePreferences(guildId, prefs => prefs.roleId === roleId && prefs.roleFilterEnabled
+                    ? prefs : {...prefs, roleId, roleFilterEnabled: true});
+            },
             onRoleFilter: setFlag("roleFilterEnabled"),
             onCameraOnly: setFlag("cameraOnly"),
             onStreamOnly: setFlag("streamOnly"),

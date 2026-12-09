@@ -396,7 +396,7 @@ function mountVoiceSearch(t, {
         UserStore: {getCurrentUser: () => ({id: "self"}), getUser: id => ({username: id})}
     };
     const preferences = {roleId: "1005", channelSort: "name", favoriteRoleIds: [], excluded, excludedCategories: {}};
-    const {adapter, render, runEffects, flushFrames, sortLabels} = mountPanel(stores, preferences, {
+    const {adapter, render, runEffects, runLayoutEffects, flushFrames, sortLabels} = mountPanel(stores, preferences, {
         handleVoiceConnect: ({channel}) => voiceCalls.push(channel.id)
     }, {
         expandRoleMembersByDefault,
@@ -424,7 +424,7 @@ function mountVoiceSearch(t, {
     t.after(() => cleanup.forEach(callback => callback?.()));
     flushFrames();
     return {
-        adapter, current, other, foreign, connection, preferences, render, voiceCalls, sortLabels,
+        adapter, current, other, foreign, connection, preferences, render, runLayoutEffects, voiceCalls, sortLabels,
         async refresh() {
             for (const notify of listeners) notify();
             await Promise.resolve();
@@ -2449,9 +2449,9 @@ test("Escape from the role picker returns focus to the button which actually ope
     assert.equal(find(render(), node => node.props?.id === "bomzhikhi-role-picker"), undefined);
 });
 
-test("guild picker recovers a removed option, but respects focus that has already left", () => {
+test("guild picker recovers a removed option, but respects focus that has already left", async () => {
     const choices = [{id: "guild", name: "A"}, {id: "two", name: "B"}];
-    for (const movedAway of [false, true]) {
+    for (const movedAway of [false, "tab", "blur-to-page", "unmount-blur"]) {
         const handlers = {guildChoices: [...choices], favoriteGuildIds: []};
         const {render, runLayoutEffects} = mountPanel({}, {excluded: {}, excludedCategories: {}, favoriteRoleIds: []}, null, handlers);
         find(render(), node => hasClass(node, "bomzhikhi-guild-button")).props.onClick();
@@ -2462,13 +2462,18 @@ test("guild picker recovers a removed option, but respects focus that has alread
         find(picker, node => node.type === "input").props.ref.current = search;
         runLayoutEffects(); // commit the opened picker before changing its existing array
         picker.props.onFocus?.({target: option});
-        if (movedAway) picker.props.onBlur?.({currentTarget: {contains: () => false}, relatedTarget: other});
+        if (movedAway) {
+            doc.activeElement = movedAway === "tab" ? other : body;
+            picker.props.onBlur?.({target: option, currentTarget: {contains: () => false}, relatedTarget: movedAway === "tab" ? other : null});
+            if (movedAway !== "unmount-blur") await Promise.resolve(); // allow an explicit blur before removal
+        }
         handlers.guildChoices.pop(); // same object, not a replacement
         doc.activeElement = body; // removed focus, or the element previously reached by Tab subsequently disappeared
         option.isConnected = false;
         render();
         runLayoutEffects();
-        assert.equal(doc.activeElement, movedAway ? body : search);
+        await Promise.resolve();
+        assert.equal(doc.activeElement, movedAway && movedAway !== "unmount-blur" ? body : search);
     }
 });
 
@@ -2665,4 +2670,130 @@ test("filter key snapshots preserve sorted membership, don't reread on rename or
     assert.deepEqual([...last.people],Object.keys(first).sort());assert.deepEqual([...last.cats],["w","y"]);
     assert.deepEqual([...snap.cats],["x","y"]);assert.equal(last.people.has("r"),false);
     const after=calls.length;commit();assert.equal(calls.length,after);
+});
+
+test("exclusions restore focus only when their focused row really disappears in an open section", () => {
+    for (const kind of ["category", "participant"]) for (const path of ["retry", "external", "closed", "tabbed", "inactive"]) {
+        const isCategory = kind === "category";
+        const key = isCategory ? "excludedCategories" : "excluded";
+        const prefs = {excluded: {}, excludedCategories: {}, favoriteRoleIds: []};
+        prefs[key] = {"17": "Original"};
+        let accepted = false;
+        const save = () => {
+            if (!accepted) return false;
+            prefs[key] = {};
+            return true;
+        };
+        const {render, runLayoutEffects} = mountPanel({}, prefs, null, {onRestore: save, onSetCategoryExcluded: save});
+        toggleExclusionDetails(render, "bomzhikhi-filters", true);
+        if (isCategory) toggleExclusionDetails(render, "bomzhikhi-category-exclusions", true);
+        const scope = () => find(render(), node => hasClass(node, "bomzhikhi-" + kind + "-exclusions"));
+        const row = () => isCategory ? find(scope(), node => node.type === "input") :
+            find(scope(), node => node.props?.["aria-label"]?.startsWith("Вернуть в результаты:"));
+        const section = find(render(), node => hasClass(node, isCategory ? "bomzhikhi-category-exclusions" : "bomzhikhi-filters"));
+        const doc = {body: {}, hasFocus: () => path !== "inactive"};
+        const control = {isConnected: true, ownerDocument: doc};
+        const summary = {focus() { doc.activeElement = this; }};
+        find(section, node => node.type === "summary").props.ref.current = summary;
+        doc.activeElement = control;
+        runLayoutEffects();
+        scope().props.onFocus?.({target: control});
+        const activate = () => isCategory ? row().props.onChange({target: {checked: false}}) : row().props.onClick();
+        if (path === "retry") {
+            activate(); render(); runLayoutEffects();
+            assert.ok(row(), "rejected removal kept the same row");
+            assert.equal(doc.activeElement, control, kind + ": rejected removal must not move focus");
+            accepted = true;
+            activate();
+        } else {
+            prefs[key] = {"17": "Renamed"};
+            render(); runLayoutEffects();
+            assert.ok(row());
+            assert.equal(doc.activeElement, control, "rename with the same row key doesn't move focus");
+            if (path === "tabbed") scope().props.onBlur?.({relatedTarget: {}, currentTarget: {contains: () => false}});
+            if (path === "closed") toggleExclusionDetails(render, "bomzhikhi-filters", false);
+            prefs[key] = {}; // ordinary external edit/other action, not a click in this section
+        }
+        assert.equal(row(), undefined);
+        control.isConnected = false; doc.activeElement = doc.body;
+        render(); runLayoutEffects();
+        assert.equal(doc.activeElement, ["retry", "external"].includes(path) ? summary : doc.body, kind + ": " + path);
+    }
+});
+
+test("open role picker keeps exact group order and scroll ownership through in-place favorite changes and text input", () => {
+    const items=[{id:"2001",name:"Сосна"},{id:"2002",name:"Берёза"},{id:"2003",name:"Берёза".normalize("NFD")}];
+    const favorites=["2003","2002"], selected=[];
+    const prefs={roleId:"2001",favoriteRoleIds:favorites,excluded:{},excludedCategories:{}};
+    const {render,runLayoutEffects}=mountPanel({SelectedGuildStore:{getGuildId:()=>"guild"},
+        GuildRoleStore:{getSortedRoles:()=>items}},prefs,undefined,{onRole:id=>selected.push(id)});
+    const cls=(tree,k)=>find(tree,n=>hasClass(n,"bomzhikhi-"+k)), tree=()=>render();
+    const type=q=>find(tree(),n=>n.props?.["aria-label"]==="Поиск по названию, эмодзи или ID роли")
+        .props.onChange({target:{value:q}});
+    const ids=()=>findAll(tree(),n=>hasClass(n,"bomzhikhi-role-option")).map(n=>n.props.title.slice(4));
+    cls(tree(),"role-button").props.onClick();
+    let measures=0;
+    const scroll={scrollTop:0,getBoundingClientRect:()=>({top:0,bottom:200}),querySelector:()=>({
+        getBoundingClientRect:()=>{measures++;return {top:40,bottom:60};}})};
+    function layout(){const pane=cls(tree(),"role-scroll");pane.props.ref.current=scroll;runLayoutEffects();return pane;}
+    layout();assert.deepEqual(ids(),["2002","2003","2001"]);assert.equal(measures,1);
+    favorites.reverse();layout();assert.equal(measures,1,"reordering saved IDs alone cannot move a displayed row");
+    favorites.splice(0,2,"2003");layout();assert.deepEqual(ids(),["2003","2001","2002"]);assert.equal(measures,2);
+    scroll.scrollTop=25;layout().props.onScroll({currentTarget:scroll});favorites.splice(0,1,"2002");
+    layout();assert.deepEqual(ids(),["2002","2001","2003"]);assert.equal(measures,2,"manual scrolling wins");
+    type(" ");assert.deepEqual(ids(),["2002","2001","2003"]);
+    for (const invisible of [" \u200b ", "\u2060", "\u115f", "\u200d"]) {
+        type(invisible);assert.deepEqual(ids(),["2002","2001","2003"], "a visually empty search must not move the favorite below another role");
+    }
+    type("Берёза".normalize("NFD"));assert.deepEqual(ids(),["2002","2003"]);type("");
+    favorites.splice(0,1,"2003");type("\u200b");const t=tree(), input=find(t,n=>n.props?.type==="search"), target={};
+    input.props.ref.current=target;cls(t,"role-picker").props.onKeyDown({key:"Enter",target,nativeEvent:{},preventDefault(){}});
+    assert.deepEqual(selected,["2003"]);assert.equal(cls(tree(),"role-picker"),undefined);
+});
+
+test("a refreshed channel list anchors to the earliest surviving visible room, even if remounted", async t => {
+    const ui = mountVoiceSearch(t);
+    const row = (id, top) => ({dataset: {channelId: id}, top,
+        getBoundingClientRect() { return {top: this.top, bottom: this.top + 20}; }});
+    let rows;
+    const content = {scrollTop: 100, querySelectorAll: () => rows, contains: node => rows.includes(node),
+        getBoundingClientRect: () => ({top: 0, bottom: 80})};
+    find(ui.render(), node => node.props?.id === "bomzhikhi-channel-view").props.ref.current = content;
+    ui.runLayoutEffects();
+    for (const [edit, expected] of [
+        [((a, b) => {a.top += 11; return [a, b];}), 111],
+        [((a, b) => [row(a.dataset.channelId, 29), b]), 126],
+        [((a, b) => {b.top += 13; return [b];}), 113],
+        [((a, b) => {a.dataset.channelId = "other"; return [row("current", 47), a];}), 144],
+        [(() => []), 100]
+    ]) {
+        content.scrollTop = 100;
+        const a = row("current", 3), b = row("other", 31);
+        rows = [row("offscreen", -20), a, b, row("boundary", 80)];
+        ui.connection.id = ui.connection.id === "current" ? "other" : "current";
+        await ui.refresh();
+        rows = edit(a, b);
+        ui.render(); ui.runLayoutEffects();
+        assert.equal(content.scrollTop, expected);
+    }
+});
+
+test("excluded names keep Russian lexical order and stable equivalent labels after an in-place rename", () => {
+    const first = 345678901234560000n, names = ["Я2", "Я12", "Ё", "Ё", "Е", "и", "Й", "й", "ё", "É", "é"];
+    const entries = Array.from({length: 130}, (_,i) => [String(first+BigInt(i)), names[i % names.length]]);
+    const prefs = {favoriteRoleIds: [], excluded: Object.fromEntries(entries), excludedCategories: {}};
+    const restored = [];
+    const {render} = mountPanel({}, prefs, null, {onRestore: id => restored.push(id)});
+    const check = () => {
+        const expected = Object.entries(prefs.excluded).sort((a,b) => a[1].localeCompare(b[1], "ru"));
+        const buttons = findAll(render(), n => n.props?.["aria-label"]?.startsWith("Вернуть в результаты:"));
+        assert.deepEqual(buttons.map(b => b.props["aria-label"]), expected.map(([,v]) => "Вернуть в результаты: " + v));
+        for (const button of buttons) button.props.onClick();
+        assert.deepEqual(restored.splice(0), expected.map(([id]) => id));
+    };
+    check();
+    prefs.excluded[String(first)] = "Аист";
+    check();
+    prefs.excluded = Object.fromEntries(Object.entries(prefs.excluded).slice(0, 7));
+    check();
 });
