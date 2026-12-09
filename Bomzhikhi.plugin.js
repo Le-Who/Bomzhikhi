@@ -1299,6 +1299,15 @@ ${scope} .bomzhikhi-filter-switches .bomzhikhi-filter-switch[data-active="true"]
     background: var(--bomzhikhi-selected);
     color: var(--bomzhikhi-accent);
 }
+@media (forced-colors: active) {
+    ${scope} .bomzhikhi-filter-switch[data-active="true"]::after {
+        content: "";
+        position: absolute;
+        inset: auto 20% 4px;
+        border-bottom: 2px solid currentColor;
+        pointer-events: none;
+    }
+}
 ${scope} .bomzhikhi-filter-switch:has(input:focus-visible) {
     outline: 2px solid var(--bomzhikhi-focus);
     outline-offset: -2px;
@@ -1814,6 +1823,11 @@ function createPanel(api, adapter, React = api.React) {
     const pickerKeys = (event, search, container, selector, first, select) => {
         if (isImeKey(event) || event.defaultPrevented) return;
         const inSearch = event.target === search.current;
+        // A held confirmation must not choose a replacement result or repeat a refused write.
+        if (event.key === "Enter" && event.repeat && (inSearch || event.target.matches?.(selector))) {
+            event.preventDefault();
+            return;
+        }
         if (inSearch && event.key === "Enter" && first) {
             event.preventDefault();
             select(first.id);
@@ -1920,6 +1934,13 @@ function createPanel(api, adapter, React = api.React) {
                 : Array.from(initials).slice(0, 3).join("").toLocaleUpperCase("ru"));
     }
 
+    function splitFavorites(items, favoriteIds) {
+        if (!items.length || !favoriteIds?.length) return [[], items];
+        const ids = new Set(favoriteIds), favorites = [], others = [];
+        for (const item of items) (ids.has(item.id) ? favorites : others).push(item);
+        return [favorites, others];
+    }
+
     function reducePicker(active, action) {
         if (action.open) return {kind:action.open, text:"", opener:action.opener};
         if (active?.kind !== action.kind || active.text === action.text) return active;
@@ -1943,6 +1964,7 @@ function createPanel(api, adapter, React = api.React) {
         const [channelViewOpened, setChannelViewOpened] = useState(() => activeView !== "tracked");
         const [manualRefresh, setManualRefresh] = useState(0);
         const [refreshIntervalDraft, setRefreshIntervalDraft] = useState(null);
+        const refreshIntervalSelect = useRef(null), ignoreIntervalBlur = useRef(false);
         const channelRefreshPending = useRef(false);
         const rolesChangedWhileHidden = useRef(false);
         const [exclusionsOpen, setExclusionsOpen] = useState(false);
@@ -1994,9 +2016,7 @@ function createPanel(api, adapter, React = api.React) {
         [guildChoices, guildSearchActive]);
         const matchingGuilds = !guildPickerOpen ? [] : !guildSearch ? guildChoices
             : guildChoices.filter(({name}) => (guildNames.get(name) ?? normalizeRoleName(name)).includes(guildSearch));
-        const favoriteGuildIdSet = matchingGuilds.length ? new Set(favoriteGuildIds) : null;
-        const favoriteGuilds = matchingGuilds.filter(guild => favoriteGuildIdSet.has(guild.id));
-        const otherGuilds = matchingGuilds.filter(guild => !favoriteGuildIdSet.has(guild.id));
+        const [favoriteGuilds, otherGuilds] = splitFavorites(matchingGuilds, favoriteGuildIds);
         const channelSort = normalizeChannelSort(preferences.channelSort);
         const cameraOnly = preferences.cameraOnly === true;
         const streamOnly = preferences.streamOnly === true;
@@ -2196,11 +2216,7 @@ function createPanel(api, adapter, React = api.React) {
         const favoriteKey = groupedFavorites ? JSON.stringify(preferences.favoriteRoleIds) : null;
         const revealOrder = roleQuery === "" && Boolean(roleId);
         const [favoriteRoles, otherRoles, roleOrder] = useMemo(() => {
-            const favorites = [], others = groupedFavorites && preferences.favoriteRoleIds?.length ? [] : matchingRoles;
-            if (others !== matchingRoles) {
-                const ids = new Set(preferences.favoriteRoleIds);
-                for (const role of matchingRoles) (ids.has(role.id) ? favorites : others).push(role);
-            }
+            const [favorites, others] = splitFavorites(matchingRoles, groupedFavorites && preferences.favoriteRoleIds);
             const order = revealOrder ? `${favorites.map(role => role.id).join(",")}|${others.map(role => role.id).join(",")}` : null;
             return [favorites, others, order];
         }, [matchingRoles, favoriteKey, groupedFavorites, revealOrder]);
@@ -2599,14 +2615,23 @@ function createPanel(api, adapter, React = api.React) {
             setManualRefresh(current => current + 1);
         };
 
-        const saveCustomRefreshInterval = field => {
-            const seconds = customRefreshSeconds(field.value);
+        const finishIntervalDraft = (field, returnToSelect) => {
+            ignoreIntervalBlur.current = true;
             setRefreshIntervalDraft(null);
-            if (seconds !== undefined) onChannelRefreshSeconds(seconds);
-            else if (field.value || field.validity?.badInput) api.UI?.showToast?.(
+            if (returnToSelect && field.isConnected && document.activeElement === field) refreshIntervalSelect.current?.focus();
+        };
+        const saveCustomRefreshInterval = (field, explicit = false) => {
+            if (!explicit && ignoreIntervalBlur.current) return;
+            const seconds = customRefreshSeconds(field.value);
+            if (seconds !== undefined) {
+                // Saving can synchronously move focus (e.g. an error notification).
+                ignoreIntervalBlur.current = true;
+                if (onChannelRefreshSeconds(seconds) === false) return;
+            } else if (field.value || field.validity?.badInput) api.UI?.showToast?.(
                 `Интервал не изменён. Введите целое число секунд от 1 до ${MAX_CHANNEL_REFRESH_SECONDS} или выберите «Сразу».`,
                 {type: "error"}
             );
+            finishIntervalDraft(field, explicit && CHANNEL_REFRESH_PRESETS.has(seconds));
         };
 
         const handlePickerKeys = event => pickerKeys(event, searchRef, rolePickerRef,
@@ -2629,8 +2654,7 @@ function createPanel(api, adapter, React = api.React) {
         const handleGuildPickerKeys = event => pickerKeys(event, guildSearchRef, guildPickerRef,
             ".bomzhikhi-guild-option", favoriteGuilds[0] ?? otherGuilds[0], selectGuild);
 
-        const renderGuildRow = guild => {
-            const saved = favoriteGuildIdSet.has(guild.id);
+        const renderGuildGroup = (group, saved) => group.map(guild => {
             return h("li", {key: guild.id, className: "bomzhikhi-guild-row"},
                 h("button", {
                     type: "button", className: "bomzhikhi-button bomzhikhi-guild-option",
@@ -2646,7 +2670,7 @@ function createPanel(api, adapter, React = api.React) {
                         if (onToggleFavoriteGuild(guild.id) === false) focusedGuildFavorite.current = null;
                     }
                 }, icon("star")));
-        };
+        });
 
         const handleEscape = (event) => {
             if (event.key !== "Escape" || event.defaultPrevented || isImeKey(event)) return;
@@ -2880,10 +2904,10 @@ function createPanel(api, adapter, React = api.React) {
             matchingGuilds.length > 0
                 ? h("ul", {className: "bomzhikhi-guild-options"},
                     favoriteGuilds.length > 0 && h("li", {className: "bomzhikhi-guild-group-title"}, "Избранные серверы"),
-                    favoriteGuilds.map(renderGuildRow),
+                    renderGuildGroup(favoriteGuilds, true),
                     favoriteGuilds.length > 0 && otherGuilds.length > 0 &&
                         h("li", {className: "bomzhikhi-guild-group-title"}, "Другие серверы"),
-                    otherGuilds.map(renderGuildRow))
+                    renderGuildGroup(otherGuilds, false))
                 : h("p", {className: "bomzhikhi-muted", role: "status"}, "Серверы не найдены.")),
         h("nav", {className: "bomzhikhi-view-switches", "aria-label": "Разделы"},
             h("button", {type: "button", className: "bomzhikhi-button", "aria-pressed": !watching,
@@ -3079,10 +3103,11 @@ function createPanel(api, adapter, React = api.React) {
                         }),
                         "Автообновление списка"),
                     h("select", {
-                        "aria-label": "Интервал автообновления списка",
+                        ref: refreshIntervalSelect, "aria-label": "Интервал автообновления списка",
                         value: customRefreshInterval ? "custom" : String(channelRefreshSeconds ?? ""),
                         onChange: event => {
                             const choice = event.target.value;
+                            ignoreIntervalBlur.current = false;
                             setRefreshIntervalDraft(choice === "custom" ? "" : null);
                             if (choice !== "custom") onChannelRefreshSeconds(Number(choice));
                         }
@@ -3096,12 +3121,19 @@ function createPanel(api, adapter, React = api.React) {
                         title: "Введите целые секунды и нажмите Enter или перейдите к другому полю",
                         autoFocus: refreshIntervalDraft !== null,
                         value: refreshIntervalDraft ?? String(channelRefreshSeconds),
-                        onChange: event => setRefreshIntervalDraft(event.target.value),
+                        onChange: event => {
+                            ignoreIntervalBlur.current = false;
+                            setRefreshIntervalDraft(event.target.value);
+                        },
                         onBlur: event => saveCustomRefreshInterval(event.target),
                         onKeyDown: event => {
-                            if (event.key === "Enter" && !event.nativeEvent?.isComposing) {
+                            if (isImeKey(event)) return;
+                            if (event.key === "Escape" && refreshIntervalDraft !== null) {
+                                event.preventDefault(); event.stopPropagation();
+                                if (!event.repeat) finishIntervalDraft(event.currentTarget, true);
+                            } else if (event.key === "Enter") {
                                 event.preventDefault();
-                                if (event.currentTarget.reportValidity()) event.currentTarget.blur();
+                                if (!event.repeat && event.currentTarget.reportValidity()) saveCustomRefreshInterval(event.currentTarget, true);
                             }
                         }
                     })),

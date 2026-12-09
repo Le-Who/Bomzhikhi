@@ -46,6 +46,9 @@ function openPicker(kind, query = "", saveRole, names = ["Alpha", "Beta", "Gamma
     const search = button("search"), options = [], other = button("favorite");
     find(picker, node => {
         if (hasClass(node, kind + "-option")) {
+            // The focus surrogate below represents this actual rendered option, not an arbitrary focusable node.
+            assert.equal(node.type, "button", "picker options support native keyboard activation");
+            assert.ok(!node.props.disabled, "an available picker option can receive focus");
             const label = kind === "role" ? choices.find(item => node.props.title === "ID: " + item.id).name
                 : node.children.at(-1);
             options.push(button(label));
@@ -98,6 +101,19 @@ for (const kind of ["role", "guild"]) {
         assert.deepEqual(empty.selected, []);
     });
 }
+
+test("holding Enter is one confirmation even after a failed write; arrows can still repeat", () => {
+    const h = openPicker("role", "", () => false);
+    assert.deepEqual(h.key("Enter", h.search), [true, null]);
+    assert.deepEqual(h.key("Enter", h.search, {repeat: true}), [true, null]);
+    const option = Object.assign(h.options[0], {matches: selector => selector === ".bomzhikhi-role-option"});
+    assert.deepEqual(h.key("Enter", option, {repeat: true}), [true, null]);
+    assert.deepEqual(h.key("Enter", option), [false, null]); // native button activates once, on the first keydown
+    assert.deepEqual(h.key("ArrowDown", option, {repeat: true}), [true, "Alpha"]);
+    assert.deepEqual(h.selected, ["3"]);
+    assert.deepEqual(h.key("Enter", h.search), [true, null]);
+    assert.deepEqual(h.selected, ["3", "3"]);
+});
 
 test("role choice preserves the filter after a refused save and closes only after a successful retry", () => {
     for (const keypress of [false, true]) for (const ok of [true, undefined]) {

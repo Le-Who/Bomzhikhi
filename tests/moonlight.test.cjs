@@ -5,42 +5,28 @@ const {join} = require("node:path");
 const test = require("node:test");
 const vm = require("node:vm");
 
-// Small synchronous component runner for this host test. No DOM layout or network.
+// Offline model of committed element trees. Layout, portals and the concurrent scheduler use a separate real-React witness.
 function panelProbe() {
-    let cursor, slots = [], effects = [], mounted = false, tree, writes = 0;
-    const changed = (old, deps) => !old || !deps || deps.length !== old.length || deps.some((v, i) => !Object.is(v, old[i]));
-    const React = {
-        createElement: (component, props, ...children) => ({component, props, children}),
-        useRef(current) { const i = cursor++; return slots[i] ??= {current}; },
-        useMemo(f, deps) { const i = cursor++; if (changed(slots[i]?.deps, deps)) slots[i] = {deps, value: f()}; return slots[i].value; },
-        useState(init) {
-            const slot = React.useRef(undefined);
-            if (!slot.initialized) { slot.current = typeof init === "function" ? init() : init; slot.initialized = true; }
-            return [slot.current, value => {
-                const next = typeof value === "function" ? value(slot.current) : value;
-                if (!Object.is(next, slot.current)) { slot.current = next; writes++; }
-            }];
-        },
-        useEffect(f, deps) {
-            const i = cursor++;
-            if (!changed(slots[i]?.deps, deps)) return;
-            effects.push(() => { slots[i]?.clean?.(); slots[i] = {deps, clean: f()}; });
-        }
-    };
-    React.useLayoutEffect = React.useEffect;
+    const host = require("../test-support/hook-tree.cjs")({
+        elementType: "component",
+        createElement: (component, props, ...children) => ({component, props, children})
+    });
+    let mounted = false, tree;
     return {
-        React,
-        render({component, props}) {
+        React: host.React,
+        render(element) {
             mounted = true;
             let previous, passes = 0;
             do {
                 if (++passes > 10) throw new Error("component did not settle");
-                previous = writes; cursor = 0; tree = component(props);
-                effects.splice(0).forEach(f => f());
-            } while (writes !== previous);
+                previous = host.stateWrites();
+                tree = host.render(element);
+                host.runLayoutEffects();
+                host.runEffects();
+            } while (host.stateWrites() !== previous);
         },
-        unmount() { mounted = false; slots.forEach(slot => slot?.clean?.()); slots = []; tree = undefined; },
-        writes: () => writes,
+        unmount() { mounted = false; host.unmount(); tree = undefined; },
+        writes: host.stateWrites,
         rows() {
             const ids = [];
             function visit(node) {

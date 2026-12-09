@@ -39,3 +39,12 @@ test("the inset focus ring stays distinguishable while joining in both built-in 
         }
     }
 });
+
+test("active toolbar filters have a non-color mark in forced colors, separate from keyboard focus", () => {
+    const mark = css.match(/@media\s*\(forced-colors:\s*active\)\s*\{\s*#bomzhikhi-root \.bomzhikhi-filter-switch\[data-active="true"\]::after\s*\{([^}]+)\}/)?.[1];
+    assert.ok(mark, "only active filters receive the mark");
+    assert.match(mark, /content:\s*""/); // no second label exposed to assistive technology
+    assert.match(mark, /border-bottom:\s*2px solid currentColor/);
+    assert.match(mark, /position:\s*absolute/); // no size change on toggle
+    assert.match(block(root + " .bomzhikhi-filter-switch:has(input:focus-visible)"), /outline:\s*2px solid/);
+});

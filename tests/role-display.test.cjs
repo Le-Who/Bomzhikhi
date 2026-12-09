@@ -2578,32 +2578,40 @@ test("role changed between render and subscription is shown without waiting for 
     cleanup.forEach(stop => stop?.());
 });
 
-test("the custom interval confirms ordinary Enter, not invalid input or IME composition", () => {
+test("custom interval retains failed input until an explicit retry or edit", () => {
+    let accept = false;
     const writes = [];
     const {render} = mountPanel({}, {excluded: {}, excludedCategories: {}, favoriteRoleIds: []}, null, {
-        channelRefreshSeconds: 5, onChannelRefreshSeconds: value => writes.push(value)
+        channelRefreshSeconds: 5, onChannelRefreshSeconds: value => {
+            writes.push(value);
+            if (!accept && writes.length === 1) field().props.onBlur({target});
+            return accept;
+        }
     });
     const control = label => find(render(), n => n.props?.["aria-label"] === label);
     const field = () => control("Интервал в секундах");
     const open = () => control("Интервал автообновления списка").props.onChange({target: {value: "custom"}});
+    const target = {value: "2.5", reportValidity() { return this.value === "12"; }};
+    const key = (key, nativeEvent = {}, repeat = false) => field().props.onKeyDown({key, nativeEvent, repeat,
+        currentTarget: target, preventDefault() {}, stopPropagation() {}});
     open();
-    const events = [];
-    const target = {value: "2.5",
-        reportValidity() { events.push("validate"); return this.value === "12"; },
-        blur() { events.push("blur"); field().props.onBlur({target: this}); }};
-    const enter = isComposing => field().props.onKeyDown({key: "Enter", nativeEvent: {isComposing},
-        currentTarget: target, preventDefault: () => events.push("prevent")});
-    enter(false);
-    assert.deepEqual(events.splice(0), ["prevent", "validate"]);
+    key("Enter");
     target.value = "12";
-    enter(true);
-    assert.deepEqual(events, []);
-    enter(false);
-    assert.deepEqual(writes, [12]);
-    assert.deepEqual(events, ["prevent", "validate", "blur"]);
+    field().props.onChange({target});
+    key("Enter", {isComposing: true}); key("Enter", {keyCode: 229}); key("Enter", {}, true);
+    assert.deepEqual(writes, []);
+    key("Enter");
+    assert.deepEqual(writes, [12]); assert.equal(field().props.value, "12");
+    field().props.onBlur({target});
+    assert.deepEqual(writes, [12], "leaving a failed edit is not a retry");
+    accept = true;
+    key("Enter");
+    assert.deepEqual(writes, [12, 12]);
+    open(); target.value = "7"; field().props.onChange({target}); key("Escape");
+    assert.equal(field(), undefined); assert.deepEqual(writes, [12, 12]);
     open();
     field().props.onBlur({target: {value: "2.0000000000000001"}});
-    assert.deepEqual(writes, [12], "a fractional decimal must not be rounded to a different saved interval");
+    assert.deepEqual(writes, [12, 12], "a fractional decimal must not be rounded to a different saved interval");
 });
 
 test("category changed before the filter subscribed is corrected, but unchanged controls stay still", () => {
