@@ -19,10 +19,10 @@ function fixture() {
     GuildRoleMemberCountStore:{getRoleMemberCount:()=>f.counts},
     VoiceStateStore:{getVoiceStatesForChannel:id=>{f.reads++;return f.states;}},
     UserStore:{getCurrentUser:()=>({id:'self'})},
-    GuildMemberStore:{getMember:(_,id)=>({nick:id,roles:f.roles[id]?['r']:[]})},
+    GuildMemberStore:{getMember:(_,id)=>{f.memberReads++;return {nick:id,roles:f.roles[id]?['r']:[]}}},
     PermissionStore:{can:(perm,ch)=>({1024:ch.visible===false?false:f.canView,1048576:f.canConnect,16777216:f.canMove})[String(perm)]}
   };
-  f.reads=0;f.api=make({Webpack:{getStore:name=>stores[name],getByKeys:()=>({handleVoiceConnect(){}})}});
+  f.reads=0;f.memberReads=0;f.api=make({Webpack:{getStore:name=>stores[name],getByKeys:()=>({handleVoiceConnect(){}})}});
   return f;
 }
 const mask=(id,n)=>({userId:id,selfVideo:!!(n&2),selfStream:!!(n&4)});
@@ -94,4 +94,17 @@ test('current record precedes others; cached denial wins; missing current record
  assert.deepEqual(read(),[['voice',true],['second',false]]);
  f.channels.set('voice',stale);assert.deepEqual(read(),[['second',false]]);
  f.channels.delete('voice');assert.deepEqual(read(),[['voice',true],['second',false]]);
+});
+
+test('impossible media profiles skip enrichment only after per-person deduplication',()=>{
+ const f=fixture(), filters={cameraOnly:true,streamOnly:true};
+ for (const current of [null,'voice']) for (const role of [null,'r']) {
+   f.current=current;f.roles={peer:true};
+   const read=()=>(f.memberReads=0,f.api.getChannels('g',role,new Set(),null,filters));
+   f.states={a:mask('peer',6),b:mask('peer',2),c:mask('other',4)};
+   assert.equal(read().length,0);assert.equal(f.memberReads,0);
+   f.states.b=mask('peer',6);
+   const rows=read();assert.equal(rows.length,1);assert.equal(f.memberReads,2);
+   assert.deepEqual(Array.from(rows[0].members,m=>m.id),['peer','other']);
+ }
 });

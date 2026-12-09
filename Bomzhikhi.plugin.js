@@ -643,6 +643,13 @@ function createDiscordAdapter(api) {
         return occupants;
     }
 
+    function hasMatchingMedia(occupants, {cameraOnly, streamOnly}) {
+        for (const {camera, stream} of occupants.values()) {
+            if ((!cameraOnly || camera) && (!streamOnly || stream)) return true;
+        }
+        return false;
+    }
+
     function getMatchingOccupants(guildId, roleId, occupants, selfId, excludedIds, {cameraOnly, streamOnly}) {
         const roleRoster = [], otherRoster = [];
         let roleMatchCount = 0;
@@ -732,6 +739,7 @@ function createDiscordAdapter(api) {
             const userLimit = getUserLimit(channel);
             const joinable = !connected && canJoin(channel, occupantCount, userLimit);
             if (!connected && filters.joinableOnly && !joinable) continue;
+            if (mediaFiltered && !hasMatchingMedia(occupants, filters)) continue;
             const match = getMatchingOccupants(guildId, roleId, occupants, selfId, excludedIds, filters);
             if (connected ? mediaFiltered && !match.matchCount : matchingRequired && !match.visibleMatchCount) continue;
             const {roster, visibleMatchCount, ...matches} = match;
@@ -1710,6 +1718,21 @@ function createPanel(api, adapter, React = api.React) {
         collator.compare(a.category ?? "", b.category ?? "") ||
         (a.id > b.id ? 1 : a.id < b.id ? -1 : 0);
 
+    const byAvailability = (a, b) => Number(b.joinable) - Number(a.joinable);
+    const byRoleCount = (a, b) => b.roleMatchCount - a.roleMatchCount;
+    const freeSlots = room => Math.max(0, room.userLimit - room.occupantCount);
+    const channelOrders = {
+        __proto__: null,
+        name: compareByName,
+        availability: (a, b) => byAvailability(a, b) || compareByName(a, b),
+        roleCount: (a, b) => byAvailability(a, b) || byRoleCount(a, b) || compareByName(a, b),
+        perspective: (a, b) => byAvailability(a, b) ||
+            b.roleMatchCount * a.occupantCount - a.roleMatchCount * b.occupantCount || byRoleCount(a, b) || compareByName(a, b),
+        cameras: (a, b) => byAvailability(a, b) || b.cameraCount - a.cameraCount || compareByName(a, b),
+        freeSlots: (a, b) => byAvailability(a, b) || Number(!b.userLimit) - Number(!a.userLimit) ||
+            freeSlots(b) - freeSlots(a) || compareByName(a, b)
+    };
+
     const trimRolePadding = name => name.replace(
         /^[\p{White_Space}\u115f\u1160\u200b\u2060\u2800\u3164\ufeff\uffa0]+|[\p{White_Space}\u115f\u1160\u200b\u2060\u2800\u3164\ufeff\uffa0]+$/gu,
         ""
@@ -1789,6 +1812,16 @@ function createPanel(api, adapter, React = api.React) {
             label && h("span", { className: "bomzhikhi-role-name" }, label));
     }
 
+    function useKeySet(record, guildId) {
+        const keys = Object.keys(record);
+        const scope = useMemo(() => ({ids: new Set(keys.sort())}), [guildId]);
+        const old = scope.ids;
+        const ids = old.size === keys.length && keys.every(id => old.has(id)) ? old : new Set(keys.sort());
+        // Never mutate a Set held by a prior render. Only publish the replacement after React commits.
+        useLayoutEffect(() => { scope.ids = ids; }, [scope, ids]);
+        return ids;
+    }
+
     function GuildAvatar({guild, lazy = false}) {
         const [failedIcon, setFailedIcon] = useState(null);
         const iconUrl = /^\d+$/.test(guild?.id) && typeof guild.icon === "string" && /^[\da-z_-]+$/i.test(guild.icon)
@@ -1811,7 +1844,6 @@ function createPanel(api, adapter, React = api.React) {
         onRole, onExclude, onRestore, onClose, onToggleFavorite, onSetCategoryExcluded, onChannelSort,
         onCameraOnly, onStreamOnly, onJoinableOnly, onRoleFilter
     }) {
-        const [revision, setRevision] = useState(0);
         const [channelRevision, setChannelRevision] = useState(0);
         const [channelUpdate, setChannelUpdate] = useState(null);
         const [accessRevision, setAccessRevision] = useState(0);
@@ -1822,7 +1854,9 @@ function createPanel(api, adapter, React = api.React) {
         const [refreshIntervalDraft, setRefreshIntervalDraft] = useState(null);
         const channelRefreshPending = useRef(false);
         const rolesChangedWhileHidden = useRef(false);
-        const [categoriesOpen, setCategoriesOpen] = useState(false);
+        const [exclusionsOpen, setExclusionsOpen] = useState(false);
+        const [categoryExpanded, setCategoryExpanded] = useState(false);
+        const categoriesOpen = exclusionsOpen && categoryExpanded;
         const [roleQuery, setRoleQuery] = useState(null);
         const [guildQuery, setGuildQuery] = useState(null);
         const [joinStatus, setJoinStatus] = useState(null);
@@ -2007,10 +2041,8 @@ function createPanel(api, adapter, React = api.React) {
         const excluded = preferences.excluded;
         const favoriteIds = new Set(preferences.favoriteRoleIds);
         const excludedCategories = preferences.excludedCategories;
-        const excludedKey = JSON.stringify(Object.keys(excluded).sort());
-        const excludedCategoryKey = JSON.stringify(Object.keys(excludedCategories).sort());
-        const excludedIds = useMemo(() => new Set(JSON.parse(excludedKey)), [excludedKey]);
-        const excludedCategoryIds = useMemo(() => new Set(JSON.parse(excludedCategoryKey)), [excludedCategoryKey]);
+        const excludedIds = useKeySet(excluded, guildId);
+        const excludedCategoryIds = useKeySet(excludedCategories, guildId);
         const pickerOpen = roleQuery !== null;
         const [roles, renderedRoles] = useMemo(() => {
             const rawRoles = adapter.getRoles(guildId);
@@ -2070,33 +2102,9 @@ function createPanel(api, adapter, React = api.React) {
             return liveRefresh ? channelResults : adapter.keepVisibleChannels(guildId, channelResults);
         }, [guildId, liveRefresh, watching, channelResults, accessRevision]);
         const currentChannel = matchingChannels.find(channel => channel.connected);
-        const otherChannels = useMemo(() => matchingChannels.filter(channel => !channel.connected).sort(channelSort === "name"
-            ? compareByName
-            : (a, b) => {
-                const availability = Number(b.joinable) - Number(a.joinable);
-                if (availability) return availability;
-                if (channelSort === "roleCount" && a.roleMatchCount !== b.roleMatchCount) {
-                    return b.roleMatchCount - a.roleMatchCount;
-                }
-                if (channelSort === "perspective") {
-                    const byShare = b.roleMatchCount * a.occupantCount - a.roleMatchCount * b.occupantCount;
-                    if (byShare) return byShare;
-                    if (a.roleMatchCount !== b.roleMatchCount) return b.roleMatchCount - a.roleMatchCount;
-                }
-                if (channelSort === "cameras" && a.cameraCount !== b.cameraCount) return b.cameraCount - a.cameraCount;
-                if (channelSort === "freeSlots") {
-                    if (!a.userLimit || !b.userLimit) {
-                        const byUnlimited = Number(!b.userLimit) - Number(!a.userLimit);
-                        if (byUnlimited) return byUnlimited;
-                    } else {
-                        const byFreeSlots = Math.max(0, b.userLimit - b.occupantCount) -
-                            Math.max(0, a.userLimit - a.occupantCount);
-                        if (byFreeSlots) return byFreeSlots;
-                    }
-                }
-                return compareByName(a, b);
-            }
-        ), [matchingChannels, channelSort]);
+        const otherChannels = useMemo(() => matchingChannels.filter(channel => !channel.connected).sort(
+            channelOrders[channelSort] ?? channelOrders.availability),
+            [matchingChannels, channelSort]);
         const categories = useMemo(() => {
             if (!categoriesOpen || watching) return [];
             const available = adapter.getCategories(guildId);
@@ -2423,8 +2431,7 @@ function createPanel(api, adapter, React = api.React) {
         };
 
         const selectRole = (id) => {
-            onRole(id);
-            closePicker();
+            if (onRole(id) !== false) closePicker();
         };
 
         const toggleRole = event => {
@@ -2948,13 +2955,17 @@ function createPanel(api, adapter, React = api.React) {
                         className: "bomzhikhi-channels",
                         "aria-labelledby": currentChannel ? "bomzhikhi-other-channels-heading" : undefined
                     }, otherChannels.map(channel => renderChannel(channel, currentChannel ? "h5" : "h4")))))),
-        h("details", { className: "bomzhikhi-filters", hidden: watching },
+        h("details", { className: "bomzhikhi-filters", hidden: watching,
+            onToggle: event => {
+                if (event.target === event.currentTarget) setExclusionsOpen(event.currentTarget.open);
+            }
+        },
             h("summary", { className: "bomzhikhi-filters-summary", ref: exclusionsRef },
                 "Исключения", h("span", { className: "bomzhikhi-filters-count" }, String(exclusionEntries.length + excludedCategoryIds.size))),
             h("div", { className: "bomzhikhi-filters-body" },
                 h("details", {
                     className: "bomzhikhi-exclusions bomzhikhi-category-exclusions",
-                    onToggle: event => setCategoriesOpen(event.currentTarget.open)
+                    onToggle: event => setCategoryExpanded(event.currentTarget.open)
                 },
                     h("summary", { ref: categorySummaryRef }, `Исключённые категории (${excludedCategoryIds.size})`),
                     categoriesOpen && (categories.length > 0
@@ -3382,6 +3393,20 @@ class BomzhikhiPanel {
         };
     }
 
+    setNamedExclusion(guildId, field, id, name, excluded) {
+        return this.updatePreferences(guildId, prefs => {
+            const names = prefs[field];
+            if (!isPreferenceId(id) || typeof excluded !== "boolean") return prefs;
+            if (excluded) {
+                if (typeof name !== "string" || (Object.hasOwn(names, id) && names[id] === name)) return prefs;
+                return {...prefs, [field]: {...names, [id]: name}};
+            }
+            if (!Object.hasOwn(names, id)) return prefs;
+            const {[id]: removed, ...remaining} = names;
+            return {...prefs, [field]: remaining};
+        });
+    }
+
     updatePreferences(guildId, update) {
         if (!this.panelMount || guildId !== this.guildId ||
             (this.adapter?.getGuildId && this.adapter.getGuildId() !== guildId)) return false;
@@ -3456,6 +3481,8 @@ class BomzhikhiPanel {
         }
         const userId = this.adapter?.getCurrentUserId?.();
         const favoriteGuildIds = this.getFavoriteGuildIds(userId);
+        const setFlag = key => value => this.updatePreferences(guildId, prefs =>
+            typeof value === "boolean" && value !== prefs[key] ? {...prefs, [key]: value} : prefs);
         this.panelMount.render(this.api.React.createElement(this.Panel, {
             key: guildId,
             guildId,
@@ -3497,24 +3524,18 @@ class BomzhikhiPanel {
             },
             onAutoRefreshChannels: enabled => this.savePanelPreference("autoRefreshChannels", enabled),
             onOpenSettings: event => this.openSettings(event.currentTarget),
-            onRole: roleId => this.updatePreferences(guildId, prefs => ({...prefs, roleId, roleFilterEnabled: true})),
-            onRoleFilter: roleFilterEnabled => this.updatePreferences(guildId, prefs => ({...prefs, roleFilterEnabled})),
-            onCameraOnly: cameraOnly => this.updatePreferences(guildId, prefs => ({...prefs, cameraOnly})),
-            onStreamOnly: streamOnly => this.updatePreferences(guildId, prefs => ({...prefs, streamOnly})),
-            onJoinableOnly: joinableOnly => this.updatePreferences(guildId, prefs => ({...prefs, joinableOnly})),
+            onRole: roleId => this.updatePreferences(guildId, prefs => prefs.roleId === roleId && prefs.roleFilterEnabled
+                ? prefs : {...prefs, roleId, roleFilterEnabled: true}),
+            onRoleFilter: setFlag("roleFilterEnabled"),
+            onCameraOnly: setFlag("cameraOnly"),
+            onStreamOnly: setFlag("streamOnly"),
+            onJoinableOnly: setFlag("joinableOnly"),
             onChannelSort: channelSort => this.updatePreferences(guildId, prefs => {
                 if (!Object.hasOwn(CHANNEL_SORTS, channelSort) || prefs.channelSort === channelSort) return prefs;
                 return {...prefs, channelSort};
             }),
-            onExclude: ({id, name}) => this.updatePreferences(guildId, prefs => ({
-                ...prefs,
-                excluded: {...prefs.excluded, [id]: name}
-            })),
-            onRestore: id => this.updatePreferences(guildId, prefs => {
-                if (!Object.hasOwn(prefs.excluded, id)) return prefs;
-                const {[id]: removed, ...excluded} = prefs.excluded;
-                return {...prefs, excluded};
-            }),
+            onExclude: ({id, name}) => this.setNamedExclusion(guildId, "excluded", id, name, true),
+            onRestore: id => this.setNamedExclusion(guildId, "excluded", id, null, false),
             onToggleFavorite: roleId => this.updatePreferences(guildId, prefs => {
                 if (!isPreferenceId(roleId)) return prefs;
                 const favoriteRoleIds = prefs.favoriteRoleIds.includes(roleId)
@@ -3522,17 +3543,7 @@ class BomzhikhiPanel {
                     : [...prefs.favoriteRoleIds, roleId];
                 return {...prefs, favoriteRoleIds};
             }),
-            onSetCategoryExcluded: ({id, name}, excluded) => this.updatePreferences(guildId, prefs => {
-                if (!isPreferenceId(id) || typeof excluded !== "boolean") return prefs;
-                if (excluded) {
-                    if (typeof name !== "string" ||
-                        (Object.hasOwn(prefs.excludedCategories, id) && prefs.excludedCategories[id] === name)) return prefs;
-                    return {...prefs, excludedCategories: {...prefs.excludedCategories, [id]: name}};
-                }
-                if (!Object.hasOwn(prefs.excludedCategories, id)) return prefs;
-                const {[id]: removed, ...excludedCategories} = prefs.excludedCategories;
-                return {...prefs, excludedCategories};
-            }),
+            onSetCategoryExcluded: ({id, name}, excluded) => this.setNamedExclusion(guildId, "excludedCategories", id, name, excluded),
             onRevealSidebar: this.revealSidebar && ((channelId, previousPath, targetGuildId) => {
                 this.cancelSidebarReveal?.();
                 this.cancelSidebarReveal = this.revealSidebar(targetGuildId, channelId, previousPath);

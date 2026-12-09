@@ -31,15 +31,29 @@ function instance(source,C,K) {
         VoiceStateStore:{getVoiceStatesForChannel:id=>rosters.get(id),addChangeListener:f=>watchers.add(f),removeChangeListener:f=>watchers.delete(f)}};
     const m=mount(stores,{roleId:C?"guild":null,favoriteRoleIds:[],excluded:{},excludedCategories:{}},undefined,{autoRefreshChannels:true});
     const real=m.adapter.getCategories;m.adapter.getCategories=id=>{categoryReads++;return real(id);};
-    let tree=m.render(),toggleElement;const clean=m.runEffects();
+    let tree=m.render(),outerElement,toggleElement;const clean=m.runEffects();
+    const outer = {open:false}, inner = {open:false};
     function draw(){tree=m.render();}
-    function toggle(open){toggleElement.props.onToggle({currentTarget:{open}});draw();}
+    function toggleOuter(open){
+        outer.open=open;
+        // Older baselines had no listener on the outer native <details>.
+        outerElement.props.onToggle?.({target:outer,currentTarget:outer});
+        draw();
+    }
+    function toggle(open){
+        assert.equal(outer.open,true,"the native outer disclosure must be open before toggling its child");
+        inner.open=open;
+        toggleElement.props.onToggle({target:inner,currentTarget:inner});
+        draw();
+    }
     function check(open){
         const cards=all(tree,n=>n.props?.["data-channel-id"]).map(n=>n.props["data-channel-id"]);
         assert.deepEqual(cards,rooms.map(r=>r.id));   // numeric Russian collation, no omitted/duplicate rows
         const options=all(tree,byClass("bomzhikhi-category-option"));
         assert.deepEqual(options.map(n=>n.props.title),open?cats.map(c=>"ID: "+c.id):[]);
+        [outerElement]=all(tree,byClass("bomzhikhi-filters"));assert.ok(outerElement);
         [toggleElement]=all(tree,byClass("bomzhikhi-category-exclusions"));assert.ok(toggleElement);
+        assert.equal(Boolean(outer.open && inner.open),open,"check the native visible disclosure state");
         return signature(tree);
     }
     async function unchanged(){
@@ -47,7 +61,7 @@ function instance(source,C,K) {
         for(const cb of watchers)cb();await Promise.resolve();assert.equal(m.flushFrames(),1);
         assert.deepEqual([m.stateWrites(),elements,svg],before);
     }
-    return {draw,toggle,check,unchanged,counts:()=>[elements,svg,categoryReads],stop:()=>clean.forEach(fn=>fn?.())};
+    return {draw,toggleOuter,toggle,check,unchanged,counts:()=>[elements,svg,categoryReads],stop:()=>clean.forEach(fn=>fn?.())};
 }
 function measure(label,subjects,action,batch=16,reset=()=>{}) {
     const samples=[[],[]], counts=[[],[]];
@@ -72,10 +86,13 @@ function measure(label,subjects,action,batch=16,reset=()=>{}) {
             if(c){for(const x of pair)await x.unchanged();same(false);console.log("unchanged store event: 0 state writes / 0 nodes, both");}
             measure("closed",pair,x=>x.draw());
             if(!c||k){
+                // Measure the same inner first-open work in both versions, with its ancestor already open.
+                for(const x of pair)x.toggleOuter(true);same(false);
                 for(const x of pair)x.toggle(true);same(true);for(const x of pair)x.toggle(false);same(false);
                 measure("first-open",pair,x=>x.toggle(true),1,x=>x.toggle(false));same(true);
                 measure("open-redraw",pair,x=>x.draw());same(true);
                 for(const x of pair)x.toggle(false);same(false);
+                for(const x of pair)x.toggleOuter(false);same(false);
             }
         } finally{for(const x of pair)x.stop();}
     }

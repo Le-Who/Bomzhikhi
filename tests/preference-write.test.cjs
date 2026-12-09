@@ -79,3 +79,61 @@ test("a stale exclusion control cannot write a former guild, even before its sel
     assert.deepEqual(Object.keys(s.disk.get("guildPreferences")), ["beta"]);
     assert.equal(s.messages.length, 0);
 });
+
+test("named exclusions save and redraw only for a real change; a renamed item keeps its new label", () => {
+    for (const kind of ["person", "category"]) {
+        const s = userSession(), c = s.open();
+        const field = kind === "person" ? "excluded" : "excludedCategories";
+        const put = (props, item) => kind === "person" ? props.onExclude(item) : props.onSetCategoryExcluded(item, true);
+        const drop = (props, item) => kind === "person" ? props.onRestore(item.id) : props.onSetCategoryExcluded(item, false);
+        const read = () => c.props().preferences[field];
+        const old = c.props(), renamed = {...entry, name:"Новая метка"};
+        let renders = 0; const render = c.plugin.panelMount.render;
+        c.plugin.panelMount.render = (...args) => { renders++; return render(...args); };
+        put(old, entry); assert.equal(read()[entry.id], entry.name);
+        put(old, {...entry});
+        s.mode("refuse"); put(old, {...entry}); // repeat a now-stale UI control, not a new save
+        assert.deepEqual([s.events.length, renders, s.messages.length], [1,1,0]);
+        put(c.props(), renamed); // a genuine rename must attempt storage and keep old label on failure
+        assert.equal(read()[entry.id], entry.name);
+        assert.deepEqual([s.events.length, renders, s.messages.length], [2,1,1]);
+        s.mode("ack"); put(c.props(), renamed); assert.equal(read()[entry.id], renamed.name);
+        put(c.props(), {...renamed}); assert.equal(s.open().props().preferences[field][entry.id], renamed.name);
+        drop(c.props(), renamed); drop(c.props(), renamed);
+        for (const item of [{id:"", name:"bad"}, {id:"   ", name:"bad"}, {id:"23", name:null}]) put(c.props(), item);
+        assert.equal(Object.hasOwn(read(),entry.id),false);
+        assert.deepEqual([s.events.length, renders, s.messages.length], [4,3,1]);
+    }
+});
+
+test("duplicate filter notifications stay quiet; selecting a disabled role still re-enables it", () => {
+    for (const [field, callback, initial] of [
+        ["roleFilterEnabled","onRoleFilter",true], ["cameraOnly","onCameraOnly",false],
+        ["streamOnly","onStreamOnly",false], ["joinableOnly","onJoinableOnly",false]
+    ]) {
+        const s = userSession(), c = s.open(), old = c.props();
+        old[callback](initial);  // includes an absent, implicitly default preference
+        assert.deepEqual(s.events, []);
+        old[callback](!initial); const changed = c.props();
+        s.mode("refuse"); old[callback](!initial);
+        assert.equal(c.props(), changed, "no redundant render");
+        assert.deepEqual([s.events.length,s.messages.length],[1,0]);
+        assert.equal(changed[callback](initial), false);
+        assert.equal(s.open().props().preferences[field], !initial);
+        s.mode("ack"); changed[callback](initial);
+        assert.equal(s.open().props().preferences[field], initial);
+        assert.deepEqual([s.events.length,s.messages.length],[3,1]);
+        s.guild("other"); old[callback](!initial); assert.equal(s.events.length,3);
+    }
+    const s = userSession(), c = s.open();
+    c.props().onRole("1001"); const selected=c.props();
+    s.mode("refuse"); selected.onRole("1001");
+    assert.equal(c.props(),selected); assert.deepEqual([s.events.length,s.messages.length],[1,0]);
+    s.mode("ack"); selected.onRoleFilter(false); c.props().onRole("1001");
+    let saved=s.open().props().preferences;
+    assert.deepEqual([saved.roleId,saved.roleFilterEnabled],["1001",true]);
+    c.props().onRole("1002"); c.props().onRoleFilter(false); c.props().onRole(null);
+    saved=s.open().props().preferences;
+    assert.deepEqual([saved.roleId,saved.roleFilterEnabled],[null,true]);
+    c.props().onRole(null); assert.equal(s.events.length,6);
+});

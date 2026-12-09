@@ -9,7 +9,7 @@ const createPanel = runInNewContext(readFileSync(path, "utf8") + "\ncreatePanel"
 
 // Render the two real pickers without a host client. Only focus, querySelectorAll,
 // and React's basic state/ref semantics matter to this keyboard contract.
-function openPicker(kind, query = "") {
+function openPicker(kind, query = "", saveRole) {
     let cursor = 0, focus = null;
     const slots = [], selected = [];
     function slot(init) {
@@ -31,7 +31,7 @@ function openPicker(kind, query = "") {
         getRoles: () => choices, sortRolesByMembership: (_, roles) => roles, getProblem: () => null
     });
     const props = {guildChoices: choices, guildId: "1", favoriteGuildIds: ["3"], onBrowseGuild: id => selected.push(id),
-        preferences: {favoriteRoleIds: ["3"], excluded: {}, excludedCategories: {}}, onRole: id => selected.push(id)};
+        preferences: {favoriteRoleIds: ["3"], excluded: {}, excludedCategories: {}}, onRole: id => { selected.push(id); return saveRole?.(id); }};
     const render = () => { cursor = 0; return panel(props); };
     function find(node, pred) {
         if (Array.isArray(node)) { for (const child of node) { const found = find(child, pred); if (found) return found; } }
@@ -63,7 +63,7 @@ function openPicker(kind, query = "") {
         picker.props.onKeyDown({key, target, nativeEvent: {}, ...flags, preventDefault() { handled = true; }});
         return [handled, focus];
     };
-    return {key, search, options, other, selected};
+    return {key, search, options, other, selected, getPicker, find, hasClass};
 }
 
 for (const kind of ["role", "guild"]) {
@@ -92,3 +92,19 @@ for (const kind of ["role", "guild"]) {
         assert.deepEqual(empty.selected, []);
     });
 }
+
+test("role choice preserves the filter after a refused save and closes only after a successful retry", () => {
+    for (const keypress of [false, true]) for (const ok of [true, undefined]) {
+        let outcome = false;
+        const h = openPicker("role", "et", () => outcome);
+        const choose = () => keypress ? h.key("Enter", h.search) :
+            h.find(h.getPicker(), node => h.hasClass(node, "role-option")).props.onClick();
+        choose();
+        assert.equal(h.find(h.getPicker(), node => node.type === "input")?.props.value, "et");
+        assert.deepEqual(h.selected, ["2"]);
+        outcome = ok;
+        choose();
+        assert.equal(h.getPicker(), undefined);
+        assert.deepEqual(h.selected, ["2", "2"]);
+    }
+});

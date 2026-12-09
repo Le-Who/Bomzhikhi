@@ -68,8 +68,8 @@ function mountPanel(stores, preferences, voiceConnect, handlers = {}, getByStrin
         },
         clearTimeout: id => timers.delete(id)
     };
-    const { createDiscordAdapter, createPanel } = vm.runInNewContext(
-        fs.readFileSync(filename, "utf8") + "\n({ createDiscordAdapter, createPanel })",
+    const { createDiscordAdapter, createPanel, CHANNEL_SORTS } = vm.runInNewContext(
+        fs.readFileSync(filename, "utf8") + "\n({ createDiscordAdapter, createPanel, CHANNEL_SORTS })",
         {module: {}, window, queueMicrotask},
         {filename}
     );
@@ -90,7 +90,7 @@ function mountPanel(stores, preferences, voiceConnect, handlers = {}, getByStrin
     };
     render();
     return {
-        api, adapter,
+        api, adapter, sortLabels: CHANNEL_SORTS,
         render,
         stateWrites: () => stateWrites,
         runEffects: () => effects.map(effect => effect()),
@@ -396,7 +396,7 @@ function mountVoiceSearch(t, {
         UserStore: {getCurrentUser: () => ({id: "self"}), getUser: id => ({username: id})}
     };
     const preferences = {roleId: "1005", channelSort: "name", favoriteRoleIds: [], excluded, excludedCategories: {}};
-    const {adapter, render, runEffects, flushFrames} = mountPanel(stores, preferences, {
+    const {adapter, render, runEffects, flushFrames, sortLabels} = mountPanel(stores, preferences, {
         handleVoiceConnect: ({channel}) => voiceCalls.push(channel.id)
     }, {
         expandRoleMembersByDefault,
@@ -424,7 +424,7 @@ function mountVoiceSearch(t, {
     t.after(() => cleanup.forEach(callback => callback?.()));
     flushFrames();
     return {
-        adapter, current, other, foreign, connection, preferences, render, voiceCalls,
+        adapter, current, other, foreign, connection, preferences, render, voiceCalls, sortLabels,
         async refresh() {
             for (const notify of listeners) notify();
             await Promise.resolve();
@@ -675,6 +675,24 @@ test("camera search matches role and webcam on the same person and rechecks the 
     assert.match(summaryLabel(panel), /Участники с камерой \(1\)/);
     assert.ok(action(panel, "Исключить из результатов: another-role"));
     assert.ok(action(panel, "Исключить из результатов: matching"));
+});
+
+test("unknown or newly listed room sort falls back to availability, then name", t => {
+    const {preferences, render, sortLabels} = mountVoiceSearch(t, {
+        additionalChannels: [{id: "z", name: "Zen", occupants: ["m"]}, {id: "b", name: "Beta", occupants: ["n"]}],
+        blockedChannels: ["other"]
+    });
+    const expected = ["Zulu", "Beta", "Zen", "Alpha"]; // pinned; joinable by name; blocked
+    for (const key of [null, "removed", "__proto__", "constructor", "future"]) {
+        preferences.channelSort = key;
+        assert.deepEqual(channelNames(render()), expected);
+    }
+    // Future visible mode added to the label registry without a matching implementation.
+    for (const key of ["future", "constructor"]) {
+        Object.defineProperty(sortLabels, key, {value: "Будущий режим", enumerable: true});
+        preferences.channelSort = key;
+        assert.deepEqual(channelNames(render()), expected);
+    }
 });
 
 test("role sorts put joinable channels ahead, then compare count or share of all occupants", t => {
@@ -2477,6 +2495,11 @@ test("room counters share only decorative glyphs, never their labels or live joi
     assert.deepEqual(voiceCalls, ["other"]);
 });
 
+function toggleExclusionDetails(render, name, open) {
+    const element = {open};
+    find(render(), node => hasClass(node, name)).props.onToggle?.({target: element, currentTarget: element});
+}
+
 test("category labels follow in-place store edits, checkbox changes and lost access; closed filters never read categories", async () => {
     const records = ["Берёза", "Берёза".normalize("NFD"), "Ель"].map((name,i) =>
         ({id: String(8001+i), type: 4, guild_id: "guild", name}));
@@ -2489,7 +2512,8 @@ test("category labels follow in-place store edits, checkbox changes and lost acc
             removeChangeListener:cb=>listeners.delete(cb)}
     },prefs,undefined,handlers);
     let reads=0;const read=adapter.getCategories;adapter.getCategories=id=>{reads++;return read(id);};
-    const toggle=open=>find(render(),n=>hasClass(n,"bomzhikhi-category-exclusions")).props.onToggle({currentTarget:{open}});
+    toggleExclusionDetails(render, "bomzhikhi-filters", true);
+    const toggle = open => toggleExclusionDetails(render, "bomzhikhi-category-exclusions", open);
     const options=()=>new Map(findAll(render(), n=>hasClass(n,"bomzhikhi-category-option")).map(n=>[n.props.title.slice(4),n]));
     const showsId=node=>Boolean(find(node,n=>hasClass(n,"bomzhikhi-role-id")));
     const checked=node=>find(node,n=>n.type==="input").props.checked;
@@ -2569,7 +2593,8 @@ test("category changed before the filter subscribed is corrected, but unchanged 
             GuildChannelStore: {getChannels: () => ({4: [{channel: {id: "4", type: 4, name, guild_id: "guild"}}]})},
             PermissionStore: {can: () => true}
         }, {favoriteRoleIds: [], excluded: {}, excludedCategories: {}});
-        find(render(), n => hasClass(n, "bomzhikhi-category-exclusions")).props.onToggle({currentTarget: {open: true}});
+        toggleExclusionDetails(render, "bomzhikhi-filters", true);
+        toggleExclusionDetails(render, "bomzhikhi-category-exclusions", true);
         const label = () => text(find(render(), n => hasClass(n, "bomzhikhi-category-label")));
         assert.equal(label(), "Original");
         if (mutate) name = "Renamed";
@@ -2578,4 +2603,66 @@ test("category changed before the filter subscribed is corrected, but unchanged 
         assert.equal(label(), name);
         cleanup.forEach(cancel => cancel?.());
     }
+});
+
+test("collapsing outer exclusions pauses category reads; reopening preserves disclosure and shows current choices", async () => {
+    let name = "Original";
+    const listeners = new Set();
+    const {adapter, render, runEffects, flushFrames} = mountPanel({
+        SelectedGuildStore: {getGuildId: () => "guild"},
+        GuildChannelStore: {getChannels: () => ({4: [{channel: {id: "4", type: 4, name, guild_id: "guild"}}]})},
+        PermissionStore: {can: () => true, addChangeListener: cb => listeners.add(cb), removeChangeListener: cb => listeners.delete(cb)}
+    }, {favoriteRoleIds: [], excluded: {}, excludedCategories: {}});
+    let reads = 0;
+    const get = adapter.getCategories;
+    adapter.getCategories = guild => { reads++; return get(guild); };
+    const open = (className, value) => toggleExclusionDetails(render, className, value);
+    const label = () => text(find(render(), node => hasClass(node, "bomzhikhi-category-label")));
+    open("bomzhikhi-filters", true);
+    assert.equal(reads, 0);
+    open("bomzhikhi-category-exclusions", true);
+    assert.equal(label(), "Original");
+    open("bomzhikhi-filters", false); // The nested <details> stays open in the DOM.
+    name = "Renamed while closed";
+    render();
+    const cleanup = runEffects();
+    const previous = reads;
+    try {
+        for (let i = 0; i < 8; i++) {
+            listeners.forEach(listener => listener());
+            await Promise.resolve();
+            flushFrames();
+        }
+        assert.equal(reads, previous, "events while the outer group is collapsed must not scan categories");
+    } finally { cleanup.forEach(cancel => cancel?.()); }
+    open("bomzhikhi-filters", true);
+    assert.equal(label(), name);
+    open("bomzhikhi-category-exclusions", false);
+    open("bomzhikhi-filters", false);
+    open("bomzhikhi-filters", true);
+    assert.equal(find(render(), node => hasClass(node, "bomzhikhi-category-label")), undefined);
+});
+
+test("filter key snapshots preserve sorted membership, don't reread on rename or reorder, and don't mutate prior guilds", () => {
+    const first=Object.create(null); for(const id of ["z","10","__proto__","02","constructor","a"]) first[id]=id;
+    Object.defineProperty(first,"nonenumerable",{value:"skip"});first[Symbol("not an ID")]="skip";
+    const categories={y:"Утро",x:"Вечер"}, prefs={roleId:null,cameraOnly:true,favoriteRoleIds:[],excluded:first,excludedCategories:categories};
+    const handlers={guildId:"old"}, calls=[];
+    const {adapter,render,runLayoutEffects}=mountPanel({},prefs,undefined,handlers);
+    adapter.getChannels=(guild,role,people,cats)=>{calls.push({guild,people,cats});return [];};
+    handlers.guildId="A";
+    const commit=()=>{const tree=render();runLayoutEffects();return tree;};
+    commit();const snap=calls.at(-1);assert.equal(snap.guild,"A");
+    assert.deepEqual([...snap.people],Object.keys(first).sort());assert.deepEqual([...snap.cats],["x","y"]);
+    const count=calls.length;first.z="Переименован";delete first.a;first.a="Другой";prefs.excludedCategories={x:"Утро",y:"Вечер"};
+    assert.match(text(commit()),/Переименован/);assert.equal(calls.length,count,"cosmetic edits must not force the channel reader");
+    delete first.z;first.r="Добавлен";commit();assert.equal(calls.length,count+1);
+    assert.equal(snap.people.has("r"),false);assert.equal(snap.people.has("z"),true);
+    assert.deepEqual([...calls.at(-1).people],Object.keys(first).sort());assert.equal(calls.at(-1).cats,snap.cats);
+    // Equal-size edits in another guild, on the same native object, cannot leave old IDs behind.
+    handlers.guildId="B";delete first.r;first.b="Б";delete prefs.excludedCategories.x;prefs.excludedCategories.w="Новое";
+    commit();const last=calls.at(-1);assert.equal(last.guild,"B");
+    assert.deepEqual([...last.people],Object.keys(first).sort());assert.deepEqual([...last.cats],["w","y"]);
+    assert.deepEqual([...snap.cats],["x","y"]);assert.equal(last.people.has("r"),false);
+    const after=calls.length;commit();assert.equal(calls.length,after);
 });
