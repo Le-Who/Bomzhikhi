@@ -19,7 +19,8 @@ function setup(userStore, data) {
     const saved = [];
     const api = {
         Webpack: {getStore: name => name === "UserStore" ? userStore : undefined, getByKeys: () => undefined},
-        Data: {save: (key, value) => saved.push({key, value: Object.fromEntries(Object.entries(value))}), ...data}
+        Data: {load: key => saved.findLast(entry => entry.key === key)?.value,
+            save: (key, value) => saved.push({key, value: Object.fromEntries(Object.entries(value))}), ...data}
     };
     const plugin = Object.assign(new BomzhikhiPanel(), {
         api, adapter: createDiscordAdapter(api), panelMount: {}, trackedUsers: {}, renderPanel() {}
@@ -96,4 +97,32 @@ test("manual tracking rejects an account switch and storage failure without chan
     });
     assert.equal(unavailable.add(target).status, "unavailable");
     assert.deepEqual(unavailable.plugin.trackedUsers, {});
+});
+
+test("a shared saved-name edit preserves the authoritative local document and can retry after refusal", () => {
+    const marker = {futureVersion:3}; let current = {[legacy]:"Original", nextSchema:marker}, writes=0, mode="throw";
+    const {plugin,add} = setup({getCurrentUser:()=>({id:self})},{
+        loadForUpdate() { if (mode==="throw") throw Error("synthetic failure"); return current; },
+        save(key,next) { assert.equal(key,"trackedUsers"); if(mode==="refuse") return false; current=next; writes++; }
+    });
+    assert.equal(add(target).status,"unavailable"); mode="refuse";
+    assert.equal(add(target).status,"unavailable"); assert.equal(plugin.trackedUsers[target],undefined); assert.equal(writes,0);
+    mode="ok"; assert.equal(add(target).status,"added");
+    assert.deepEqual(Object.entries(current),[[legacy,"Original"],["nextSchema",marker],[target,target]]);
+    assert.equal(Object.hasOwn(plugin.trackedUsers,"nextSchema"),false);
+    current = {...current,[legacy]:{notAnEditableName:true}};
+    assert.equal(plugin.updateTrackedUsers(legacy),false); assert.equal(writes,1);
+    current = null; assert.equal(plugin.updateTrackedUsers(target),false); assert.equal(writes,1);
+});
+
+test("a manual add distinguishes an already-saved name from this user's successful action", () => {
+    let current = {[target]:"Someone saved this before the click"}, writes=0;
+    const {plugin,add}=setup({getCurrentUser:()=>({id:self})},{
+        load:key=>current,save(key,next){writes++;current=next;}
+    });
+    assert.equal(add(target).status,"duplicate"); assert.equal(writes,0);
+    assert.equal(plugin.trackedUsers[target],current[target]);
+    current={[legacy]:"Separate mark"};
+    assert.equal(add(target).status,"added"); assert.equal(writes,1);
+    assert.deepEqual(Object.entries(current),[[legacy,"Separate mark"],[target,target]]);
 });

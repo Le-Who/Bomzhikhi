@@ -360,3 +360,36 @@ test("role stars follow the displayed intent and edits never discard unknown nei
     assert.equal(c.props().onSetCategoryExcluded({id:"known",name:"B"},true),false);
     assert.equal(s.disk.get(key),doc);
 });
+
+test("an unavailable presentation preference cannot block opening, write defaults, or turn on uncertain refresh", () => {
+    const keys = ["compactRows", "expandRoleMembersByDefault", "autoRefreshChannels", "channelRefreshSeconds"];
+    for (const key of keys) for (const originalAuto of [false, true]) {
+        const s = userSession();
+        for (const [k, value] of Object.entries({compactRows:true, expandRoleMembersByDefault:true,
+            autoRefreshChannels:originalAuto, channelRefreshSeconds:12})) s.disk.set(k, value);
+        const c = s.open(), data = c.plugin.api.Data, read = data.load;
+        data.load = k => { if (k === key) throw Error("unavailable"); return read(k); };
+        c.plugin.renderPanel(); // An existing mount can also redraw while a setting is unreadable.
+        const unknownRefresh = key === "autoRefreshChannels" || key === "channelRefreshSeconds";
+        assert.equal(c.props().autoRefreshChannels, unknownRefresh ? false : originalAuto);
+        assert.equal(c.props().channelRefreshSeconds, key === "channelRefreshSeconds" ? 0 : 12);
+        assert.equal(c.props().compactRows, key !== "compactRows");
+        assert.equal(c.props().expandRoleMembersByDefault, key !== "expandRoleMembersByDefault");
+        assert.deepEqual(s.events, [], "unreadable data was never replaced by a default");
+        if (key === "channelRefreshSeconds") {
+            s.mode("refuse");
+            assert.equal(c.props().onChannelRefreshSeconds(0), false, "unknown is not a confirmed zero");
+            assert.equal(s.disk.get(key), 12);
+            assert.equal(s.messages.length, 1);
+        }
+        data.load = read;
+        const again = s.open().props();
+        assert.equal(again.autoRefreshChannels, originalAuto);
+        assert.equal(again.channelRefreshSeconds, 12);
+        assert.equal(again.compactRows, true);
+        assert.equal(again.expandRoleMembersByDefault, true);
+    }
+    const missing = userSession().open().props();
+    assert.equal(missing.autoRefreshChannels, true);
+    assert.equal(missing.channelRefreshSeconds, 0);
+});

@@ -3366,6 +3366,14 @@ function loadUiPreference(data, key) {
     return typeof data.loadForUpdate === "function" ? data.loadForUpdate(key) : data.load(key);
 }
 
+// Unknown automatic-refresh policy stays paused; ordinary appearance flags keep a quiet fallback.
+function readUiFlag(data, key, defaultOn = false) {
+    try {
+        const value = loadUiPreference(data, key);
+        return defaultOn ? value !== false : value === true;
+    } catch { return false; }
+}
+
 // Data.save may return nothing on success. Only an explicit refusal or a thrown error signals failure.
 function saveUiPreference(api, key, value, failure = "Не удалось сохранить настройку. Попробуйте ещё раз.") {
     try {
@@ -3382,7 +3390,7 @@ class BomzhikhiPanel {
             this.adapter = this.createAdapter(api);
             this.Panel = createPanel(this.api, this.adapter, React);
             this.preferences = this.loadPreferences();
-            this.trackedUsers = normalizeSavedNames(this.api.Data.load("trackedUsers"));
+            this.trackedUsers = normalizeSavedNames(this.readSavedNames());
             this.activeView = "channels";
             this.api.DOM.addStyle(launcherCss + panelCss);
 
@@ -3427,7 +3435,7 @@ class BomzhikhiPanel {
         ];
         return api.UI.buildSettingsPanel({
             settings: [
-                ...appearance.map(([id, name]) => ({type: "switch", id, name, value: api.Data.load(id) === true})),
+                ...appearance.map(([id, name]) => ({type: "switch", id, name, value: readUiFlag(api.Data, id)})),
                 ...(this.getUpdateSettings?.(api) ?? [])
             ],
             onChange: (_category, id, enabled) => {
@@ -3540,37 +3548,55 @@ class BomzhikhiPanel {
         };
     }
 
-    updateTrackedUsers(id, name, failure = "Не удалось сохранить список. Попробуйте ещё раз.") {
-        if (!this.panelMount || !isPreferenceId(id)) return false;
-        const trackedUsers = this.trackedUsers;
-        const exists = Object.hasOwn(trackedUsers, id);
-        let updated;
-        if (typeof name === "string") {
-            if (exists) return false;
-            updated = {...trackedUsers, [id]: name};
-        } else {
-            if (!exists) return false;
-            const {[id]: removed, ...remaining} = trackedUsers;
-            updated = remaining;
-        }
-        if (!saveUiPreference(this.api, "trackedUsers", updated, failure)) return false;
-        this.trackedUsers = updated;
-        this.renderPanel();
-        return true;
+    readSavedNames() {
+        try {
+            const value = loadUiPreference(this.api.Data, "trackedUsers");
+            return value === undefined ? {} : isPreferenceRecord(value) ? value : null;
+        } catch { return null; }
     }
 
-    trackUserByQuery(query, accountId) {
-        if (!this.panelMount || !accountId || this.adapter?.getCurrentUserId?.() !== accountId) return {status: "unavailable"};
+    updateTrackedUsers(id, name, isCurrent) {
+        return this.editSavedName(id, name, "Не удалось сохранить список. Попробуйте ещё раз.", isCurrent) === "saved";
+    }
+
+    editSavedName(id, name, failure, isCurrent = () => Boolean(this.panelMount)) {
+        if (!isPreferenceId(id) || !isCurrent()) return "unavailable";
+        const stored = this.readSavedNames();
+        if (!isCurrent()) return "unavailable";
+        const exists = stored !== null && Object.hasOwn(stored, id);
+        if (stored === null || (exists && typeof stored[id] !== "string")) {
+            if (failure) this.api.UI?.showToast?.(failure, {type: "error"});
+            return "unavailable";
+        }
+        const adding = typeof name === "string";
+        if (adding === exists) {
+            if (Object.hasOwn(this.trackedUsers, id) !== exists || (exists && this.trackedUsers[id] !== stored[id])) {
+                this.trackedUsers = normalizeSavedNames(stored);
+                this.renderPanel();
+            }
+            return exists ? "duplicate" : "unavailable";
+        }
+        const updated = adding ? {...stored, [id]: name} : {...stored};
+        if (!adding) delete updated[id];
+        if (!saveUiPreference(this.api, "trackedUsers", updated, failure) || !isCurrent()) return "unavailable";
+        this.trackedUsers = normalizeSavedNames(updated);
+        this.renderPanel();
+        return "saved";
+    }
+
+    trackUserByQuery(query, accountId, panelCurrent = () => Boolean(this.panelMount)) {
+        const isCurrent = () => panelCurrent() && accountId && this.adapter?.getCurrentUserId?.() === accountId;
+        if (!isCurrent()) return {status: "unavailable"};
         try {
             const result = this.adapter.resolveTrackingUser(query);
             if (result?.status !== "found") return result ?? {status: "unavailable"};
             const {id, name} = result;
             if (!isDiscordUserId(id)) return {status: "invalid"};
-            if (this.adapter.getCurrentUserId() !== accountId) return {status: "unavailable"};
+            if (!isCurrent()) return {status: "unavailable"};
             if (id === accountId) return {status: "self"};
-            if (Object.hasOwn(this.trackedUsers, id)) return {status: "duplicate"};
             const label = typeof name === "string" && name.trim() ? name : id;
-            return this.updateTrackedUsers(id, label, null) ? {status: "added", name: label} : {status: "unavailable"};
+            const status = this.editSavedName(id, label, null, isCurrent);
+            return status === "saved" ? {status: "added", name: label} : {status};
         }
         catch {
             return {status: "unavailable"};
@@ -3578,8 +3604,10 @@ class BomzhikhiPanel {
     }
 
     getChannelRefreshSeconds() {
-        const seconds = this.api.Data.load("channelRefreshSeconds");
-        return isChannelRefreshInterval(seconds) ? seconds : 0;
+        try {
+            const seconds = loadUiPreference(this.api.Data, "channelRefreshSeconds");
+            return isChannelRefreshInterval(seconds) ? seconds : 0;
+        } catch { return null; }
     }
 
     getFavoriteGuildIds(userId, forUpdate = false) {
@@ -3608,6 +3636,7 @@ class BomzhikhiPanel {
         const userId = this.adapter?.getCurrentUserId?.();
         this.roomPanelOwner = this.activeView === "tracked" ? null : this.adapter?.getRoomSession?.(userId);
         const favoriteGuildIds = this.getFavoriteGuildIds(userId);
+        const refreshSeconds = this.getChannelRefreshSeconds();
         const mount = this.panelMount;
         const guildScope = this.panelGuildScope;
         const samePanel = () => this.panelMount === mount && this.panelGuildScope === guildScope && this.guildId === guildId;
@@ -3694,13 +3723,13 @@ class BomzhikhiPanel {
                 this.activeView = activeView;
                 this.renderPanel();
             },
-            onTrack: ({id, name}) => this.updateTrackedUsers(id, name),
-            onTrackByQuery: typeof this.adapter?.resolveTrackingUser === "function" ? query => this.trackUserByQuery(query, userId) : undefined,
-            onUntrack: id => this.updateTrackedUsers(id),
-            expandRoleMembersByDefault: this.api.Data.load("expandRoleMembersByDefault") === true,
-            compactRows: this.api.Data.load("compactRows") === true,
-            autoRefreshChannels: this.api.Data.load("autoRefreshChannels") !== false,
-            channelRefreshSeconds: this.getChannelRefreshSeconds(),
+            onTrack: ({id, name}) => this.updateTrackedUsers(id, name, isCurrent),
+            onTrackByQuery: typeof this.adapter?.resolveTrackingUser === "function" ? query => this.trackUserByQuery(query, userId, samePanel) : undefined,
+            onUntrack: id => this.updateTrackedUsers(id, undefined, isCurrent),
+            expandRoleMembersByDefault: readUiFlag(this.api.Data, "expandRoleMembersByDefault"),
+            compactRows: readUiFlag(this.api.Data, "compactRows"),
+            autoRefreshChannels: refreshSeconds !== null && readUiFlag(this.api.Data, "autoRefreshChannels", true),
+            channelRefreshSeconds: refreshSeconds ?? 0,
             onChannelRefreshSeconds: seconds => {
                 if (!isCurrent()) return false;
                 if (!isChannelRefreshInterval(seconds) || this.getChannelRefreshSeconds() === seconds) return;
