@@ -1,0 +1,72 @@
+name: Verify 1.12.0 plugin packages on Windows
+
+on:
+  push:
+    branches: [codex/bomzhikhi-preflight-1.12.0]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: 4a57c6b9ad1ee46c387a38efbbe811259fa1c5e8
+          persist-credentials: false
+      - name: Verify the release commit and tree
+        run: |
+          test "$(git rev-parse HEAD)" = "4a57c6b9ad1ee46c387a38efbbe811259fa1c5e8"
+          test "$(git rev-parse 'HEAD^{tree}')" = "024ab00de383bf9599e7243fa0a41c32f3603c3b"
+      - name: Check source and run the offline Node suite
+        run: |
+          node --version
+          python --version
+          node --check Bomzhikhi.plugin.js
+          node --test
+      - name: Exercise Windows update and recovery against isolated files
+        shell: powershell
+        run: .\tests\ptb-update.qa.ps1
+      - name: Build and inspect the two plugin archives
+        run: |
+          python moonlight/package-plugin.py
+          node --check dist/moonlight/bomzhikhi/webpackModules/bomzhikhi.js
+          python -I - <<'PY'
+          from hashlib import sha256
+          import json, re
+          from pathlib import Path
+          from zipfile import ZipFile, ZIP_DEFLATED
+
+          plugin = Path("Bomzhikhi.plugin.js")
+          version = Path("moonlight/version.txt").read_text(encoding="utf-8").strip()
+          assert version == "1.12.0"
+          assert sha256(plugin.read_bytes()).hexdigest() == "b7745fb86835491bd85485ff46a44f86b96d125fce67b07a2d6a2905a32f8a7a"
+          header = plugin.read_text(encoding="utf-8").partition("*/")[0]
+          assert re.findall(r"(?m)^\s*\* @version[ \t]+(\S+)[ \t]*$", header) == [version]
+          dist = Path("dist")
+          bd_zip = dist / f"Bomzhikhi-{version}.zip"
+          with ZipFile(bd_zip, "w", ZIP_DEFLATED) as bundle:
+              bundle.write(plugin, plugin.name)
+
+          def verify(archive, base, names):
+              with ZipFile(archive) as bundle:
+                  assert bundle.namelist() == list(names), archive
+                  assert bundle.testzip() is None, archive
+                  for name in names:
+                      assert bundle.read(name) == (base / name).read_bytes(), name
+              print(archive.name, sha256(archive.read_bytes()).hexdigest())
+
+          verify(bd_zip, Path("."), (plugin.name,))
+          ptb = dist / "moonlight" / "bomzhikhi"
+          names = ("manifest.json", "index.js", "webpackModules/bomzhikhi.js")
+          ptb_zip = dist / f"Bomzhikhi-PTB-Plugin-{version}.zip"
+          verify(ptb_zip, ptb, names)
+          assert sha256(ptb_zip.read_bytes()).hexdigest() == "41be8994996df5eac014864fe60d4445d44748ae3231ccc19ef149fb07578502"
+          manifest = json.loads((ptb / names[0]).read_text(encoding="utf-8"))
+          assert (manifest["id"], manifest["version"]) == ("bomzhikhi", version)
+          PY
