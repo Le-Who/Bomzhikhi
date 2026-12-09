@@ -81,3 +81,139 @@ test("role count ordering keeps equal and unknown roles stable; unusable counts 
     assert.deepEqual(reads, roles.map(r => r.id), "one count read per input role, even for duplicate IDs");
     [2, 5, 0, 3, 4, 6, 1].forEach((source, i) => assert.equal(sorted[i], roles[source]));
 });
+
+test("catalog failure is distinct from a known snapshot; same-data recovery notifies exactly once", async () => {
+    const listeners = new Set();
+    let unavailable = false, needsRetry = false, notices = 0;
+    const store = {
+        getGuilds() { if (unavailable) throw Error("synthetic read refusal"); return {a: guild("a")}; },
+        addChangeListener: f => listeners.add(f), removeChangeListener: f => listeners.delete(f)
+    };
+    const adapter = make({Webpack:{getStore:n=>n==="GuildStore"?store:undefined,getByKeys:()=>undefined}});
+    const stop = adapter.subscribeGuild(() => { notices++; needsRetry=false; }, () => needsRetry);
+    const event = async () => { for (const f of listeners) f(); await Promise.resolve(); };
+    await event(); assert.equal(notices,0);
+    unavailable=true; await event(); await event(); assert.equal(notices,1);
+    unavailable=false; await event(); await event(); assert.equal(notices,2);
+    needsRetry=true; await event(); await event(); assert.equal(notices,3,"a refusal first seen from the picker also recovers");
+    stop(); await event(); assert.equal(notices,3);
+});
+
+test("the first open reads the catalog only after looking up late host stores", () => {
+    const Plugin=require("../Bomzhikhi.plugin.js"); let registered=false,props;
+    const p=Object.assign(new Plugin(),{guildId:"a", preferences:{}, Panel(){},placeElements(){},
+        launcher:{setAttribute(){}},adapter:{refresh(){registered=true},getGuildChoices:()=>registered?[guild("a")]:[]},
+        api:{React:{createElement:(component,value)=>value},ReactDOM:{createRoot:()=>({render:value=>{props=value}})},Data:{load(){}}}});
+    p.renderPanel();
+    assert.deepEqual(props.guildChoices,[guild("a")]);
+});
+
+test("an open ordinary picker with a failed catalog offers retry; text, but not rows or stale actions, can survive", () => {
+    const Plugin = require("../Bomzhikhi.plugin.js");
+    for (const kind of ["guild", "role"]) for (const outcome of ["recover", "other guild", "other account", "close"]) {
+        let selected = "a", owner = {}, name = "Before", fail = false, ui, reads = 0, writes = 0;
+        const h = (type, props, ...children) => ({type, props, children});
+        const mount = {render: tree => { ui = tree; }, unmount: () => { ui = null; }};
+        const p = Object.assign(new Plugin(), {guildId:"a", activeView:"channels", preferences:{}, Panel(){}, placeElements(){},
+            launcher:{setAttribute(){}, focus(){}}, panelHost:{querySelector:() => ({value:"Сыр", parentElement:{id:`bomzhikhi-${kind}-picker`}})},
+            api:{React:{createElement:h}, ReactDOM:{createRoot:() => mount}, Data:{load(){}, save(){writes++;}}},
+            adapter:{refresh(){}, resetBrowsedGuild(){}, getRoomSession:() => owner, getCurrentUserId:() => "owned",
+                getGuildId(){if (fail) throw Error("test details must be private"); return selected;},
+                getGuildChoices(){reads++; return [{id:selected, name}];},
+                getGuildSnapshot(){return {guildId:this.getGuildId(), choices:this.getGuildChoices()};}}});
+        p.renderPanel(); const old = ui.props;
+        fail = true; p.updateGuild();
+        assert.equal(ui.type, "section");
+        const [status, retry, close] = ui.children;
+        assert.equal(status.props.role, "status"); assert.deepEqual(status.children, ["Список серверов временно недоступен."]);
+        assert.deepEqual(retry.children, ["Повторить"]); assert.deepEqual(close.children, ["Закрыть"]);
+        retry.props.onClick(); assert.equal(ui.children[1], retry);
+        if (outcome === "close") close.props.onClick();
+        if (outcome === "other account") owner = {};
+        if (outcome === "other guild") selected = "b";
+        fail = false; name = "After";
+        if (outcome === "close" || outcome === "other account") {
+            retry.props.onClick(); assert.equal(ui, null); p.updateGuild(); p.renderPanel();
+        } else retry.props.onClick();
+        assert.deepEqual(ui.props.guildChoices, [{id:selected, name:"After"}]);
+        assert.deepEqual(ui.props.searchDraft, outcome === "recover" ? {kind,text:"Сыр"} : null);
+        const count = reads; retry.props.onClick(); assert.equal(old.onBrowseGuild("a"), false);
+        assert.equal(reads, count); assert.equal(writes, 0);
+    }
+});
+
+test("a missing guild registry is not a thrown read: native selection supplies no list or room permission", () => {
+    const room = {id:"room", type:2, guild_id:"a", name:"Synthetic"};
+    const stores = {SelectedGuildStore:{getGuildId:()=>"a"}, UserStore:{getCurrentUser:()=>({id:"A"})},
+        GuildChannelStore:{getChannels:()=>({VOCAL:[{channel:room}]})}, ChannelStore:{getChannel:()=>room}};
+    const adapter = make({Webpack:{getStore:key=>stores[key], getByKeys:()=>undefined}});
+    assert.equal(adapter.getGuildId(), "a"); assert.equal(adapter.getGuildChoices().length, 0);
+    assert.equal(adapter.browseGuild("a"), false);
+    assert.equal(adapter.getChannels("a", null, {}, {}, {joinableOnly:true}).length, 0);
+    assert.equal(adapter.isVisibleSidebarChannel("a", "room"), false);
+    stores.GuildStore = {getGuilds:()=>({a:guild("a")})};
+    adapter.refresh(); assert.deepEqual(Array.from(adapter.getGuildChoices(), item=>item.id), ["a"]);
+    assert.equal(adapter.getChannels("a", null, {}, {}, {joinableOnly:true}).length, 0);
+});
+
+test("recovery chooses and lists from one snapshot; an unreadable reply is not a confirmed empty registry", () => {
+    let catalog = {a:guild("a"), b:guild("b")}, reads = 0, replace = false;
+    const registry = {getGuilds() { reads++; const value = catalog; if (replace) catalog = {a:guild("a")}; return value; }};
+    const stores = {GuildStore:registry, SelectedGuildStore:{getGuildId:()=>"a"}};
+    const adapter = make({Webpack:{getStore:key=>stores[key], getByKeys:()=>undefined}});
+    assert.ok(adapter.browseGuild("b"));
+    for (const invalid of [null, undefined, "", false]) {
+        catalog = invalid; assert.equal(adapter.getGuildSnapshot(), null);
+    }
+    catalog = {a:guild("a"), b:{id:"b", unavailable:false}};
+    assert.equal(adapter.getGuildSnapshot(), null, "a selected ID absent from the confirmed display list cannot restore a draft");
+    for (const empty of [[], {}]) {
+        catalog = empty; const snap = adapter.getGuildSnapshot();
+        assert.equal(snap.guildId, null); assert.equal(snap.choices.length, 0);
+    }
+    catalog = {a:guild("a"), b:guild("b")}; replace = true; reads = 0;
+    const first = adapter.getGuildSnapshot(), next = adapter.getGuildSnapshot();
+    assert.equal(reads, 2);
+    assert.equal(first.guildId, "b"); assert.deepEqual(Array.from(first.choices, g=>g.id), ["a","b"]);
+    assert.equal(next.guildId, "a"); assert.deepEqual(Array.from(next.choices, g=>g.id), ["a"]);
+});
+
+test("one ordinary event publishes one coherent catalog and retains no delivery after stop", async () => {
+    let counts=0, nativeReads=0, source, next, notices=0;
+    const a={a:guild("a")}, b={b:guild("b")}, events=new Set(), frames=[];
+    source=a;
+    const store={getGuilds(){counts++;const value=source;if(next){source=next;next=null;}return value;},
+        addChangeListener:f=>events.add(f),removeChangeListener:f=>events.delete(f)};
+    const api=make({Webpack:{getStore:n=>n==="GuildStore"?store:n==="SelectedGuildStore"?{getGuildId:()=>{nativeReads++;return "a";}}:undefined,
+        getByKeys:()=>undefined}});
+    const emit=async()=>{for(const cb of events)cb();await Promise.resolve()};
+    const stop=api.subscribeGuild(()=>{notices++;},undefined,frame=>frames.push(frame&&[frame.guildId,...frame.choices.map(g=>g.id)]));
+    counts=nativeReads=0; next=b;
+    await emit(); assert.equal(counts,1); assert.equal(nativeReads,1); assert.equal(frames.length,0,"unchanged sample does not mix the next one into its choices");
+    await emit(); assert.equal(JSON.stringify(frames),JSON.stringify([["b","b"]]));
+    source=null; await emit(); await emit(); assert.equal(frames.at(-1),null);
+    source={}; await emit(); assert.equal(JSON.stringify(frames.at(-1)),JSON.stringify([null]));
+    source=b; await emit(); assert.equal(JSON.stringify(frames.at(-1)),JSON.stringify(["b","b"]));
+    stop(); source=a; await emit(); assert.equal(frames.length,4); assert.equal(notices,0);
+});
+
+test("a second outage after a manual recovery is not suppressed by the earlier failed event", async () => {
+    let readable=true, showingFailure=false;
+    const handlers=new Set(), deliveries=[], cyclic={};cyclic.self=cyclic;
+    const store={getGuilds(){if(!readable)throw Error("unavailable");return {a:{...guild("a"), icon:9n, acronym:cyclic}};},
+        addChangeListener:f=>handlers.add(f),removeChangeListener:f=>handlers.delete(f)};
+    const adapter=make({Webpack:{getStore:n=>n==="GuildStore"?store:undefined,getByKeys:()=>undefined}});
+    const stop=adapter.subscribeGuild(()=>assert.fail("unexpected separate account signal"),()=>showingFailure,snapshot=>{
+        showingFailure=!snapshot; deliveries.push(snapshot?.guildId ?? null);
+    });
+    const event=async()=>{for(const fn of handlers)fn();await Promise.resolve()};
+    readable=false;await event();await event();
+    assert.deepEqual(deliveries,[null]);
+    readable=true;const restored=adapter.getGuildSnapshot();showingFailure=false;
+    assert.equal(restored.choices[0].name,"a");assert.equal(restored.choices[0].icon,undefined);
+    assert.equal(restored.choices[0].acronym,undefined);
+    readable=false;await event();await event();
+    assert.deepEqual(deliveries,[null,null]);
+    readable=true;await event();await event();stop();
+    assert.deepEqual(deliveries,[null,null,"a"]);
+});

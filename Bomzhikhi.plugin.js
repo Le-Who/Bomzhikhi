@@ -295,12 +295,14 @@ function createDiscordAdapter(api) {
     const isFunction = (value) => typeof value === "function";
     const hasVoiceAction = () => isFunction(voiceConnect?.handleVoiceConnect);
     const getNativeGuildId = () => selectedGuild?.getGuildId?.() || null;
-    function getGuildChoices() {
+    // Optional decoration must not prevent a usable server name from being listed.
+    const optionalGuildText = value => value == null || typeof value === "string" ? value : undefined;
+    function guildChoicesFrom(catalog) {
         const available = new Map();
-        for (const guild of Object.values(guilds?.getGuilds?.() ?? {})) {
+        for (const guild of Object.values(catalog ?? {})) {
             if (typeof guild?.id !== "string" || typeof guild.name !== "string" || guild.unavailable) continue;
             const {id, name, icon, acronym} = guild;
-            available.set(id, {id, name, icon, acronym});
+            available.set(id, {id, name, icon: optionalGuildText(icon), acronym: optionalGuildText(acronym)});
         }
         let order = sortedGuilds?.getFlattenedGuildIds?.();
         if (!Array.isArray(order) || !order.length) {
@@ -316,6 +318,8 @@ function createDiscordAdapter(api) {
         }
         return ordered.concat([...available.values()]);
     }
+
+    const getGuildChoices = () => guildChoicesFrom(guilds?.getGuilds?.());
 
     const getCurrentUserId = () => {
         try { return users?.getCurrentUser?.()?.id ?? null; }
@@ -360,9 +364,7 @@ function createDiscordAdapter(api) {
         return user ? {status: "found", id: user.id, name: user.globalName || user.username} : {status: "not-found"};
     }
 
-    function getGuildId() {
-        const nativeGuildId = getNativeGuildId();
-        const available = guilds?.getGuilds?.();
+    function guildIdFrom(nativeGuildId, available) {
         if (!available) return nativeGuildId;
         // A known enumerable guild proves this snapshot is not temporarily empty.
         const known = nativeGuildId || browsedGuildId || lastNativeGuildId;
@@ -375,6 +377,17 @@ function createDiscordAdapter(api) {
         browsedGuildId = null;
         if (lastNativeGuildId && available[lastNativeGuildId] && !available[lastNativeGuildId].unavailable) return lastNativeGuildId;
         return Object.values(available).find(guild => guild?.id && !guild.unavailable)?.id ?? null;
+    }
+
+    const getGuildId = () => guildIdFrom(getNativeGuildId(), guilds?.getGuilds?.());
+    function getGuildSnapshot() {
+        const native = getNativeGuildId(), hasCatalog = isFunction(guilds?.getGuilds);
+        const catalog = hasCatalog ? guilds.getGuilds() : undefined;
+        if (hasCatalog && (catalog === null || typeof catalog !== "object")) return null;
+        const choices = guildChoicesFrom(catalog); // Sorting may fail; do not change the browsed selection until it succeeds.
+        const guildId = guildIdFrom(native, catalog) || null;
+        if (hasCatalog && guildId && !choices.some(choice => choice.id === guildId)) return null;
+        return {native, guildId, choices};
     }
 
     function browseGuild(id) {
@@ -812,13 +825,14 @@ function createDiscordAdapter(api) {
         };
     }
 
-    function subscribeDistinct(stores, read, listener, rendered) {
-        let previous = rendered ?? read();
+    function subscribeDistinct(stores, read, listener, rendered, needsRecovery, key) {
+        const keyOf = key ?? (value => value);
+        let previous = rendered ?? keyOf(read());
         const check = () => {
-            const next = read();
-            if (next === previous) return;
+            const value = read(), next = keyOf(value);
+            if (next === previous && !needsRecovery?.(next)) return;
             previous = next;
-            listener();
+            if (key) listener(value); else listener();
         };
         const unsubscribe = subscribe(stores, check);
         if (rendered !== undefined) {
@@ -833,6 +847,7 @@ function createDiscordAdapter(api) {
         getGuildId,
         getNativeGuildId,
         getGuildChoices,
+        getGuildSnapshot,
         getCurrentUserId,
         getRoomSession,
         isCurrentRoomSession: owner => Boolean(owner && owner === ordinaryOwner),
@@ -867,9 +882,16 @@ function createDiscordAdapter(api) {
         },
         getChannels,
         keepVisibleChannels,
-        subscribeGuild(listener) {
+        subscribeGuild(listener, catalogUnavailable, onCatalogFrame) {
             const unsubscribeGuilds = subscribeDistinct([selectedGuild, guilds, sortedGuilds],
-                () => JSON.stringify([getNativeGuildId(), getGuildId(), getGuildChoices()]), listener);
+                () => {
+                    try {
+                        const frame = getGuildSnapshot();
+                        return frame && {frame, key: JSON.stringify(frame)};
+                    } catch { return null; }
+                }, sample => onCatalogFrame ? onCatalogFrame(sample?.frame ?? null) : listener(), undefined,
+                key => catalogUnavailable && (key !== null ? catalogUnavailable() : onCatalogFrame && !catalogUnavailable()),
+                sample => sample?.key ?? null);
             let previous = getRoomSession();
             const unsubscribeAccount = subscribe([users], () => {
                 if (previous !== ordinaryOwner) { previous = ordinaryOwner; listener(); }
@@ -1893,7 +1915,7 @@ function createPanel(api, adapter, React = api.React) {
     return function Panel({
         guildId, guildChoices = [], favoriteGuildIds = [], focusGuildButton, onBrowseGuild, onToggleFavoriteGuild,
         onRevealSidebar, isRoomPanelCurrent,
-        preferences, expandRoleMembersByDefault = false, compactRows = false, autoRefreshChannels = true,
+        preferences, focusOnOpen, searchDraft, expandRoleMembersByDefault = false, compactRows = false, autoRefreshChannels = true,
         onAutoRefreshChannels, channelRefreshSeconds = 0, onChannelRefreshSeconds, onOpenSettings,
         activeView = "channels", trackedUsers = {}, onViewChange, onTrack, onTrackByQuery, onUntrack,
         onRole, onExclude, onRestore, onClose, onToggleFavorite, onSetCategoryExcluded, onChannelSort,
@@ -1912,8 +1934,9 @@ function createPanel(api, adapter, React = api.React) {
         const [exclusionsOpen, setExclusionsOpen] = useState(false);
         const [categoryExpanded, setCategoryExpanded] = useState(false);
         const categoriesOpen = exclusionsOpen && categoryExpanded;
-        const [roleQuery, setRoleQuery] = useState(null);
-        const [guildQuery, setGuildQuery] = useState(null);
+        const [roleQuery, setRoleQuery] = useState(searchDraft?.kind === "role" ? searchDraft.text : null);
+        const [guildQuery, setGuildQuery] = useState(searchDraft?.kind === "guild" ? searchDraft.text : null);
+        const restoringSearch = useRef(searchDraft?.kind);
         const [joinStatus, setJoinStatus] = useState(null);
         const panelRef = useRef(null);
         const contentRef = useRef(null);
@@ -2436,7 +2459,7 @@ function createPanel(api, adapter, React = api.React) {
             const sizeObserver = new ResizeObserver(fitPanel);
             sizeObserver.observe(panel);
             fitPanel();
-            panel.focus();
+            if (!focusOnOpen || focusOnOpen()) panel.focus();
             const listeners = new AbortController();
             const { signal } = listeners;
             window.addEventListener("resize", fitPanel, { signal });
@@ -2453,8 +2476,16 @@ function createPanel(api, adapter, React = api.React) {
         }, []);
 
 
+        const focusSearch = (kind, ref) => {
+            if (restoringSearch.current === kind) {
+                restoringSearch.current = null;
+                if (!focusOnOpen?.()) return;
+            }
+            ref.current?.focus({preventScroll: true});
+        };
+
         useEffect(() => {
-            if (pickerOpen) searchRef.current?.focus({preventScroll: true});
+            if (pickerOpen) focusSearch("role", searchRef);
             else roleOpener.current = null;
         }, [pickerOpen]);
 
@@ -2473,7 +2504,7 @@ function createPanel(api, adapter, React = api.React) {
         }, [roleOrder]);
 
         useEffect(() => {
-            if (guildPickerOpen) guildSearchRef.current?.focus({preventScroll: true});
+            if (guildPickerOpen) focusSearch("guild", guildSearchRef);
         }, [guildPickerOpen]);
 
         useEffect(() => {
@@ -3406,14 +3437,16 @@ class BomzhikhiPanel {
                 if (this.panelMount) this.closePanel(true);
                 else {
                     this.updateGuild();
-                    if (this.guildId) this.renderPanel();
+                    if (this.catalogUnavailable) this.showCatalogUnavailable(true);
+                    else if (this.guildId) this.renderPanel();
                 }
             };
 
             this.panelHost = document.createElement("div");
             this.panelHost.id = "bomzhikhi-root";
             this.observeLayout?.();
-            this.unsubscribeGuild = this.adapter.subscribeGuild(() => this.updateGuild());
+            this.unsubscribeGuild = this.adapter.subscribeGuild(() => this.updateGuild(), () => this.catalogUnavailable,
+                frame => this.updateGuild(frame));
             this.updateGuild();
         } catch (error) {
             this.stop();
@@ -3467,6 +3500,7 @@ class BomzhikhiPanel {
         this.panelHost?.remove();
         this.api.DOM.removeStyle();
         this.guildId = null;
+        this.catalogUnavailable = false;
         this.launcher = null;
         this.panelHost = null;
         this.Panel = null;
@@ -3482,18 +3516,85 @@ class BomzhikhiPanel {
         return true;
     }
 
-    updateGuild() {
+    // A render can finish after the user tabs away or switches windows.
+    catalogFocusGuard() {
+        const host = this.panelHost, doc = host?.ownerDocument;
+        const owned = () => doc.activeElement === this.launcher || host.contains(doc.activeElement);
+        const restore = doc?.hasFocus() && owned();
+        return () => restore && doc.hasFocus() && (doc.activeElement === doc.body || owned());
+    }
+
+    readGuildUi(read, opening = false) {
+        try { return read(); }
+        catch { this.showCatalogUnavailable(opening); return undefined; }
+    }
+
+    showCatalogUnavailable(opening = false) {
+        if (this.catalogUnavailable && this.panelMount) return;
+        const mayFocus = this.catalogFocusGuard();
+        if (!this.catalogUnavailable) {
+            // Keep only what the user typed on this open screen; never cache results or write this to storage.
+            if (this.activeView === "channels" && this.roomPanelOwner && this.roomPanelOwner === this.adapter?.getRoomSession?.()) {
+                const input = this.panelHost?.querySelector("#bomzhikhi-role-picker input, #bomzhikhi-guild-picker input");
+                if (input?.value) this.catalogDraft = {owner:this.roomPanelOwner, guild:this.guildId,
+                    kind:input.parentElement.id === "bomzhikhi-role-picker" ? "role" : "guild", text:input.value};
+            }
+            this.catalogUnavailable = this.catalogEpoch = {};
+            this.panelGuildScope = {};
+            this.guildId = null;
+            this.cancelSidebarReveal?.();
+            this.cancelSidebarReveal = null;
+            this.placeElements();
+        }
+        if (!opening && !this.panelMount) return;
+        // React replaces the child during its normal commit; never synchronously unmount a root from a lifecycle callback.
+        const mount = this.panelMount ??= this.api.ReactDOM.createRoot(this.panelHost);
+        const epoch = this.catalogEpoch;
+        this.roomPanelOwner = this.adapter?.getRoomSession?.();
+        this.launcher.setAttribute("aria-expanded", "true");
+        const active = () => this.panelMount === mount && this.catalogUnavailable === epoch && !this.closeExpiredRoomPanel();
+        const h = this.api.React.createElement;
+        const close = () => { if (active()) this.closePanel(true); };
+        mount.render(h("section", {className:"bomzhikhi-panel", role:"dialog", "aria-label":"Бомжихи",
+            onKeyDown: event => { if (event.key === "Escape" && !event.repeat) close(); }},
+            h("p", {role:"status"}, "Список серверов временно недоступен."),
+            h("button", {className:"bomzhikhi-button", type:"button", ref: node => { if (node && mayFocus()) node.focus(); },
+                onClick: () => { if (active()) this.updateGuild(); }}, "Повторить"),
+            h("button", {className:"bomzhikhi-button", type:"button", onClick:close}, "Закрыть")));
+    }
+
+    updateGuild(frame) {
         if (!this.api) return;
         this.closeExpiredRoomPanel();
-        const guildId = this.adapter.getGuildId() || null;
-        if (this.guildId === guildId) {
-            if (this.panelMount) this.renderPanel();
+        if (frame === null) { this.showCatalogUnavailable(); return; }
+        const recovering = this.catalogUnavailable;
+        let guildId, choices;
+        const changedOpenGuild = frame?.guildId && this.panelMount && this.guildId !== frame.guildId;
+        if (recovering || changedOpenGuild) {
+            // Initial discovery, recovery, and an actual server change may attach a late host store.
+            const snapshot = this.readGuildUi(() => { this.adapter.refresh(); return this.adapter.getGuildSnapshot(); });
+            if (!snapshot) { this.showCatalogUnavailable(); return; }
+            ({guildId, choices} = snapshot);
+        } else if (frame) {
+            ({guildId, choices} = frame);
+        } else {
+            guildId = this.readGuildUi(() => this.adapter.getGuildId() || null);
+            if (guildId === undefined) return;
+        }
+        const restoring = recovering && guildId && this.panelMount;
+        const focusOnOpen = restoring ? this.catalogFocusGuard() : undefined;
+        const draft = this.catalogDraft;
+        this.catalogDraft = null;
+        this.catalogUnavailable = false;
+        if (!recovering && this.guildId === guildId) {
+            if (this.panelMount) this.renderPanel(undefined, choices);
             return;
         }
 
         this.panelGuildScope = {}; // A -> B -> A remounts the keyed panel within the same React root.
         this.guildId = guildId;
         if (!guildId) {
+            if (recovering) this.closePanel(false, false); // Empty is not a user request to forget a browsed server.
             this.launcher.remove();
             this.resetLayout?.();
             if (this.panelMount) this.placeElements();
@@ -3503,8 +3604,8 @@ class BomzhikhiPanel {
 
         this.placeElements();
         if (this.panelMount) {
-            this.adapter.refresh();
-            this.renderPanel();
+            if (!restoring && !changedOpenGuild) this.adapter.refresh();
+            this.renderPanel(focusOnOpen, choices, draft);
         }
     }
 
@@ -3621,14 +3722,16 @@ class BomzhikhiPanel {
         } catch { return null; }
     }
 
-    renderPanel() {
-        if (this.closeExpiredRoomPanel()) return;
+    renderPanel(focusOnOpen, confirmedChoices, draft) {
+        if (this.closeExpiredRoomPanel() || this.catalogUnavailable) return;
         const guildId = this.guildId;
         if (!guildId) return;
+        if (!this.panelMount) this.adapter.refresh(); // Optional host stores can become available after startup.
+        const guildChoices = confirmedChoices ?? this.readGuildUi(() => this.adapter?.getGuildChoices() ?? [], true);
+        if (guildChoices === undefined) return;
         if (!this.panelMount) {
             this.cancelSidebarReveal?.();
             this.cancelSidebarReveal = null;
-            this.adapter.refresh();
             this.placeElements();
             this.panelMount = this.api.ReactDOM.createRoot(this.panelHost);
             this.launcher.setAttribute("aria-expanded", "true");
@@ -3638,10 +3741,10 @@ class BomzhikhiPanel {
         const favoriteGuildIds = this.getFavoriteGuildIds(userId);
         const refreshSeconds = this.getChannelRefreshSeconds();
         const mount = this.panelMount;
-        const guildScope = this.panelGuildScope;
+        const guildScope = this.panelGuildScope, catalogEpoch = this.catalogEpoch;
         const samePanel = () => this.panelMount === mount && this.panelGuildScope === guildScope && this.guildId === guildId;
         const isCurrent = () => samePanel() &&
-            (!this.adapter?.getGuildId || this.adapter.getGuildId() === guildId) &&
+            (!this.adapter?.getGuildId || this.readGuildUi(() => this.adapter.getGuildId()) === guildId) &&
             this.adapter?.getCurrentUserId?.() === userId;
         const displayed = this.getPreferences(guildId);
         const update = change => {
@@ -3688,11 +3791,11 @@ class BomzhikhiPanel {
             key: guildId,
             isRoomPanelCurrent: samePanel,
             guildId,
-            guildChoices: this.adapter?.getGuildChoices(),
+            guildChoices, focusOnOpen, searchDraft: draft && draft.guild === guildId && draft.owner === this.roomPanelOwner ? {kind:draft.kind, text:draft.text} : null,
             favoriteGuildIds: favoriteGuildIds ?? [],
             onToggleFavoriteGuild: userId ? id => {
                 if (!isCurrent()) return false;
-                if (!this.adapter.getGuildChoices().some(guild => guild.id === id)) return false;
+                if (!this.readGuildUi(() => this.adapter.getGuildChoices().some(guild => guild.id === id))) return false;
                 const current = this.getFavoriteGuildIds(userId, true);
                 if (!isCurrent()) return false;
                 if (current === null) {
@@ -3709,7 +3812,7 @@ class BomzhikhiPanel {
             } : undefined,
             focusGuildButton: this.focusGuildButton,
             onBrowseGuild: id => {
-                if (!samePanel() || !this.adapter.browseGuild(id)) return false;
+                if (!samePanel() || !this.readGuildUi(() => this.adapter.browseGuild(id))) return false;
                 this.focusGuildButton = id !== guildId;
                 this.updateGuild();
                 this.focusGuildButton = false;
@@ -3767,7 +3870,7 @@ class BomzhikhiPanel {
             onSetCategoryExcluded: ({id, name}, excluded) => setNamedExclusion("excludedCategories", id, name, excluded),
             onRevealSidebar: this.revealSidebar && ((channelId, previousPath, targetGuildId) => {
                 // Navigation may already have switched guilds; only the originating open window may finish.
-                if (this.panelMount !== mount) return;
+                if (this.panelMount !== mount || this.catalogEpoch !== catalogEpoch) return;
                 this.cancelSidebarReveal?.();
                 this.cancelSidebarReveal = this.revealSidebar(targetGuildId, channelId, previousPath);
             }),
@@ -3777,14 +3880,15 @@ class BomzhikhiPanel {
         }));
     }
 
-    closePanel(restoreFocus) {
+    closePanel(restoreFocus, resetBrowse = true) {
+        this.catalogDraft = null;
         this.roomPanelOwner = null;
         this.cancelSidebarReveal?.();
         this.cancelSidebarReveal = null;
         if (!this.panelMount) return;
         this.panelMount.unmount();
         this.panelMount = null;
-        this.adapter?.resetBrowsedGuild();
+        if (resetBrowse) this.adapter?.resetBrowsedGuild();
         this.launcher.setAttribute("aria-expanded", "false");
         if (restoreFocus) {
             this.placeElements();
@@ -3900,11 +4004,11 @@ module.exports = class Bomzhikhi extends BomzhikhiPanel {
     }
 
     placeElements() {
-        if (!this.guildId && !this.panelMount) return;
+        if (!this.guildId && !this.catalogUnavailable && !this.panelMount) return;
         const app = document.getElementById("app-mount") || document.body;
         if (this.panelHost.parentNode !== app) app.append(this.panelHost);
-        this.panelHost.hidden = !this.guildId;
-        if (!this.guildId) return;
+        this.panelHost.hidden = !this.guildId && !this.catalogUnavailable;
+        if (this.panelHost.hidden) return;
 
         const channels = this.sidebar && app.contains(this.sidebar)
             ? this.sidebar
