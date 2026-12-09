@@ -31,3 +31,27 @@ test('appearance settings preserve order, strict booleans, and save-before-rende
     assert.deepEqual(settings.map(x=>x.value),[true,false]); // previously returned descriptor never mutated
     assert.deepEqual(plugin.getSettingsPanel().settings.map(x=>x.value),[false,true]);
 });
+
+test('unreadable automatic update settings do not block independent controls or invent a value', () => {
+    const p = new Plugin(), writes = [];
+    let missing = true, checks = 0;
+    p.releaseUpdater = {checkNow() { checks++; }};
+    p.api = {Data: {load(key) {
+        if (key === 'automaticUpdates' && missing) throw Error('synthetic read refusal');
+        return false;
+    }, save(key, v) { writes.push([key,v]); }}, UI: {buildSettingsPanel: spec => spec}};
+    const spec = p.getSettingsPanel();
+    assert.ok(spec.settings.find(s => s.id === 'compactRows'));
+    assert.equal(spec.settings.find(s => s.id === 'automaticUpdates'), undefined);
+    const manual = spec.settings.find(s => s.id === 'checkUpdates');
+    assert.equal(manual.disabled, false);
+    assert.match(manual.note, /установить/); assert.match(manual.note, /прочитать/); assert.doesNotMatch(manual.note, /synthetic/);
+    assert.deepEqual(writes, []); assert.equal(checks, 0);
+    spec.onChange(null,'compactRows',true);
+    assert.deepEqual(writes,[['compactRows',true]]);
+    p.releaseUpdater = undefined;
+    assert.equal(p.getSettingsPanel().settings.find(s => s.id === 'checkUpdates').disabled, true);
+    missing = false;
+    assert.equal(p.getSettingsPanel().settings.find(s => s.id === 'automaticUpdates').value, false);
+    assert.deepEqual(writes,[['compactRows',true]]); assert.equal(checks, 0);
+});

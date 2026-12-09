@@ -129,8 +129,13 @@ function buildSettingsPanel({settings, onChange}, showToast, setPreferenceStatus
     releases.rel = "noopener noreferrer";
     releases.textContent = "Выпуски на GitHub";
     version.append(`Установленная версия ${installedVersion}. `, releases);
-    const getOption = name => moonlight.getConfigOption("bomzhikhi", name);
-    const hasLauncher = getOption("ptbLauncherUpdates") === true;
+    const unreadable = Symbol();
+    const getOption = name => {
+        try { return moonlight.getConfigOption("bomzhikhi", name); } catch { return unreadable; }
+    };
+    const launcher = getOption("ptbLauncherUpdates");
+    const hasLauncher = launcher === true;
+    const readError = "Не удалось прочитать настройки обновлений. Откройте настройки ещё раз.";
     let updateControls = panel;
     if (!hasLauncher) {
         updateControls = document.createElement("details");
@@ -138,14 +143,21 @@ function buildSettingsPanel({settings, onChange}, showToast, setPreferenceStatus
         summary.textContent = "Обновления через ярлык Discord PTB с Бомжихами";
         updateControls.append(summary);
     }
-    const getAutomaticUpdates = () => getOption(automaticPluginUpdates) !== false;
-    const updates = addSwitch("Проверять обновления «Бомжих» при запуске", getAutomaticUpdates(), async checkbox => {
-        const saved = getAutomaticUpdates();
+    const initial = getOption(automaticPluginUpdates);
+    let lastShown = initial !== false;
+    const updates = initial === unreadable ? null : addSwitch("Проверять обновления «Бомжих» при запуске", lastShown, async checkbox => {
+        const saved = getOption(automaticPluginUpdates);
+        if (saved === unreadable) {
+            checkbox.checked = lastShown;
+            showToast(readError);
+            return;
+        }
         checkbox.disabled = true;
         try {
             await moonlight.setConfigOption("bomzhikhi", automaticPluginUpdates, checkbox.checked);
+            lastShown = checkbox.checked;
         } catch (error) {
-            checkbox.checked = saved;
+            checkbox.checked = lastShown = saved !== false;
             logger.warn("Не удалось сохранить настройку обновлений Бомжих.", error);
             showToast("Не удалось сохранить настройку обновлений «Бомжих».");
         } finally {
@@ -155,14 +167,18 @@ function buildSettingsPanel({settings, onChange}, showToast, setPreferenceStatus
     const note = document.createElement("p");
     note.id = "bomzhikhi-ptb-update-note";
     const restartHint = "Полностью выйдите из PTB и запустите его через ярлык «Discord PTB с Бомжихами».";
-    note.textContent = restartHint;
-    updates.setAttribute("aria-describedby", note.id);
+    note.textContent = launcher === unreadable
+        ? "Не удалось определить, поддерживает ли ярлык проверку обновлений. Откройте настройки ещё раз."
+        : initial === unreadable ? readError + " " + restartHint : restartHint;
+    updates?.setAttribute("aria-describedby", note.id);
     updateControls.append(note);
     panel.append(version);
     if (!hasLauncher) {
-        const upgrade = document.createElement("p");
-        upgrade.textContent = "Для разовой проверки обновите ярлык из последнего комплекта PTB.";
-        updateControls.append(upgrade);
+        if (launcher !== unreadable) {
+            const upgrade = document.createElement("p");
+            upgrade.textContent = "Для разовой проверки обновите ярлык из последнего комплекта PTB.";
+            updateControls.append(upgrade);
+        }
         panel.append(updateControls);
         return {panel};
     }

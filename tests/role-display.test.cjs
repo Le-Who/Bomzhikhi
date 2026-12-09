@@ -3025,6 +3025,34 @@ test("a paused ordinary panel drops its mounted snapshot on a notified identity 
     }
 });
 
+
+test("failed ordinary manual refresh replaces old success without a hidden retry", () => {
+    let reads = 0, refuse = false, current = true, actor = "A";
+    const stores = new Proxy({}, {get(_, name) {
+        if (name === "UserStore") return {getCurrentUser:() => ({id:actor})};
+        if (name === "SortedGuildStore") {
+            reads++;
+            if (refuse) throw Error("private lookup detail");
+        }
+    }});
+    const handlers = {autoRefreshChannels:false, isRoomPanelCurrent:() => current};
+    const {render, adapter} = mountPanel(stores, {excluded:{}, excludedCategories:{}, favoriteRoleIds:[]}, null, handlers);
+    handlers.panelOwner = adapter.getRoomSession();
+    const press = () => action(render(), "Обновить список каналов").props.onClick();
+    const status = () => text(find(find(render(), n => n.props?.id === "bomzhikhi-channel-view"),
+        n => hasClass(n, "bomzhikhi-refresh-feedback")));
+    reads = 0; press(); assert.match(status(), /обновлены частично|обновлён/);
+    refuse = true; press();
+    assert.equal(status(), "Не удалось обновить список каналов. Попробуйте ещё раз.");
+    assert.equal(reads, 2, "showing the error is not another manual attempt");
+    refuse = false; press(); assert.match(status(), /обновлены частично|обновлён/);
+    const oldPress = action(render(), "Обновить список каналов").props.onClick;
+    actor = "B"; oldPress(); press(); // The host has not notified the still-open panel, even after a local render.
+    assert.equal(reads, 3);
+    current = false; press();
+    assert.equal(reads, 3, "only a fresh click in the current panel can retry");
+});
+
 test("role source failures disable only the picker and recover by notification or manual refresh", async t => {
     const listeners = new Set();
     let phase = "throw";

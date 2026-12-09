@@ -1947,12 +1947,12 @@ function createPanel(api, adapter, React = api.React) {
     }
     function GuildAvatar({guild, lazy, iconUrl}) {
         const [failed, setFailed] = useState(false);
-        const initials = guild?.acronym || guild?.name.trim().split(/\s+/).map(word => Array.from(word)[0]).join("") || "?";
         return h("span", {className: "bomzhikhi-guild-avatar", "aria-hidden": true},
             iconUrl && !failed
                 ? h("img", {src: iconUrl, alt: "", draggable: false, loading: lazy ? "lazy" : "eager",
                     onError: () => setFailed(true)})
-                : Array.from(initials).slice(0, 3).join("").toLocaleUpperCase("ru"));
+                : Array.from(guild?.acronym || guild?.name.trim().split(/\s+/).map(word => Array.from(word)[0]).join("") || "?")
+                    .slice(0, 3).join("").toLocaleUpperCase("ru"));
     }
 
     function splitFavorites(items, favoriteIds) {
@@ -2045,7 +2045,7 @@ function createPanel(api, adapter, React = api.React) {
 
     return function Panel({
         guildId, guildChoices = [], favoriteGuildIds = [], focusGuildButton, onBrowseGuild, onToggleFavoriteGuild,
-        onRevealSidebar, isRoomPanelCurrent,
+        onRevealSidebar, isRoomPanelCurrent, panelOwner,
         preferences, focusOnOpen, searchDraft, intervalDraft, panelScope, expandRoleMembersByDefault = false, compactRows = false, autoRefreshChannels = true,
         onAutoRefreshChannels, channelRefreshSeconds = 0, onChannelRefreshSeconds, onOpenSettings,
         activeView = "channels", trackedUsers = {}, onViewChange, onTrack, onTrackByQuery, onUntrack,
@@ -2058,7 +2058,7 @@ function createPanel(api, adapter, React = api.React) {
         const [roleRevision, setRoleRevision] = useState(0);
         const [roleCountRevision, setRoleCountRevision] = useState(0);
         const [channelViewOpened, setChannelViewOpened] = useState(() => activeView !== "tracked");
-        const [manualRefresh, setManualRefresh] = useState(0);
+        const [{revision:manualRefresh, failed:refreshFailed}, setManualRefresh] = useState({revision:0, failed:false});
         const channelRefreshPending = useRef(false);
         const rolesChangedWhileHidden = useRef(false);
         const [exclusionsOpen, setExclusionsOpen] = useState(false);
@@ -2762,10 +2762,19 @@ function createPanel(api, adapter, React = api.React) {
         };
 
         const refreshResults = () => {
+            // An unrelated React update must not adopt an unannounced change of user.
+            const current = () => (panelOwner === undefined || roomOwner === panelOwner) && sameRoomScope();
+            if (!current()) return;
+            try { adapter.refresh(); }
+            catch {
+                if (current()) setManualRefresh(previous =>
+                    previous.failed ? previous : {...previous, failed:true});
+                return;
+            }
+            if (!current()) return;
             captureScroll();
-            adapter.refresh();
             channelRefreshPending.current = false;
-            setManualRefresh(current => current + 1);
+            setManualRefresh(({revision}) => ({revision:revision + 1, failed:false}));
         };
 
         const handlePickerKeys = event => pickerKeys(event, searchRef, rolePickerRef,
@@ -3240,7 +3249,8 @@ function createPanel(api, adapter, React = api.React) {
                 channelSort === "perspective" && !searchRoleId && h("p", {className: "bomzhikhi-muted"},
                     "Фильтр роли выключен. Каналы отсортированы по доступности и названию."),
                 h("p", { className: "bomzhikhi-muted bomzhikhi-refresh-feedback", role: "status" },
-                    manualRefresh > 0 && h("span", { key: manualRefresh },
+                    refreshFailed ? "Не удалось обновить список каналов. Попробуйте ещё раз."
+                        : manualRefresh > 0 && h("span", { key: manualRefresh },
                         problem ? "Данные обновлены частично." : "Список обновлён.")),
                 problem && h("p", { className: "bomzhikhi-muted bomzhikhi-error", role: "status" }, problem),
                 visibleJoinStatus && h("p", {
@@ -3936,7 +3946,7 @@ class BomzhikhiPanel {
         const recovery = guildScope?.recovery;
         this.panelMount.render(this.api.React.createElement(this.Panel, {
             key: guildId,
-            isRoomPanelCurrent: samePanel,
+            isRoomPanelCurrent: samePanel, panelOwner:this.roomPanelOwner,
             guildId,
             guildChoices, focusOnOpen: recovery?.focusOnOpen, searchDraft: recovery?.draft?.search ?? null,
             intervalDraft: recovery?.draft?.interval, panelScope: guildScope,
@@ -4074,19 +4084,23 @@ module.exports = class Bomzhikhi extends BomzhikhiPanel {
     }
 
     getUpdateSettings(api) {
+        let automatic;
+        try { automatic = api.Data.load("automaticUpdates") !== false; }
+        catch { /* The manual check and ordinary settings remain independent. */ }
         return [
-            {
+            ...(automatic === undefined ? [] : [{
                 type: "switch",
                 id: "automaticUpdates",
                 name: "Автоматические обновления",
                 note: "Проверять GitHub Releases и устанавливать новые стабильные версии плагина.",
-                value: api.Data.load("automaticUpdates") !== false
-            },
+                value: automatic
+            }]),
             {
                 type: "button",
                 id: "checkUpdates",
                 name: "Проверка обновлений",
-                note: "Проверить GitHub Releases и установить новый стабильный выпуск, если он доступен.",
+                note: "Проверить GitHub Releases и установить новый стабильный выпуск, если он доступен." +
+                    (automatic === undefined ? " Не удалось прочитать настройку автообновлений. Откройте настройки ещё раз." : ""),
                 children: "Проверить обновления",
                 disabled: !this.releaseUpdater,
                 onClick: () => this.releaseUpdater?.checkNow()

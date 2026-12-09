@@ -227,6 +227,38 @@ test("Moonlight loads the built extension, preserves its update setting and clea
     assert.equal(rendered.props.guildId, "1001");
     assert.equal(launcher.attributes.get("aria-expanded"), "true");
 
+    // Failing optional host configuration must not remove independent, local appearance controls.
+    const ml = ptbContext.moonlight, readOption = ml.getConfigOption, writeOption = ml.setConfigOption;
+    let missingOption, configWrites = 0;
+    ml.getConfigOption = (id, key) => {
+        if (missingOption === key || missingOption === "both") throw Error("synthetic read refusal");
+        return readOption(id,key);
+    };
+    ml.setConfigOption = (...args) => { configWrites++; return writeOption(...args); };
+    const descendants = n => [n, ...(n?.children ?? []).flatMap(descendants)];
+    for (missingOption of ["ptbLauncherUpdates", "automaticPluginUpdates", "both"]) {
+        assert.doesNotThrow(() => rendered.props.onOpenSettings({currentTarget: launcher}));
+        const partial = document.body.children.find(n => n.tagName === "dialog" && n.open);
+        const nodes = descendants(partial);
+        assert.equal(nodes.filter(n => n?.tagName === "input").length, missingOption === "ptbLauncherUpdates" ? 3 : 2);
+        assert.equal(nodes.some(n => n?.textContent === "Проверить при следующем запуске"), missingOption === "automaticPluginUpdates");
+        const notes = nodes.filter(n => n?.tagName === "p").map(n => n.textContent ?? "").join(" ");
+        assert.equal((notes.match(/Откройте настройки ещё раз/g) ?? []).length, 1);
+        if (missingOption === "automaticPluginUpdates") assert.match(notes, /Полностью выйдите из PTB/);
+        else {
+            assert.match(notes, /Не удалось определить, поддерживает ли ярлык/);
+            assert.doesNotMatch(notes, /выйдите|запустите|обновите ярлык/i);
+        }
+        assert.ok(!nodes.some(n => /synthetic/.test(n?.textContent)));
+        const compact = partial.children[1].children[1].children[0];
+        for (const value of [true,false]) {
+            compact.checked = value; compact.onchange();
+            assert.equal(rendered.props.compactRows, value);
+        }
+        partial.close();
+    }
+    missingOption = null;
+    assert.equal(configWrites, 0);
     rendered.props.onOpenSettings({currentTarget: launcher});
     const dialog = document.body.children.find(element => element.tagName === "dialog");
     assert.equal(dialog.open, true);
@@ -246,12 +278,20 @@ test("Moonlight loads the built extension, preserves its update setting and clea
     assert.ok(controls.some(node => node.children[0]?.includes?.(manifest.version)));
     const [updateCheckbox] = controls[2].children;
     assert.equal(updateCheckbox.checked, true);
+    assert.match(controls[3].textContent, /Полностью выйдите из PTB.*через ярлык/);
     assert.equal(updateCheckbox.attributes.get("aria-describedby"), controls[3].id);
     updateCheckbox.checked = false;
     const save = updateCheckbox.onchange();
     assert.equal(updateCheckbox.disabled, true);
     await save;
     assert.equal(updateCheckbox.disabled, false);
+    // A settings read can also fail between opening and clicking. Keep the last displayed
+    // successful choice and do not overwrite an unknown preference.
+    missingOption = "automaticPluginUpdates";
+    updateCheckbox.checked = true; await updateCheckbox.onchange();
+    assert.equal(configWrites, 1); assert.equal(updateCheckbox.checked, false);
+    assert.match(modalStatus.textContent, /Не удалось прочитать/);
+    missingOption = null; ml.getConfigOption = readOption; ml.setConfigOption = writeOption;
     assert.deepEqual(JSON.parse(storedConfig), {
         extensions: {common: true, bomzhikhi: {enabled: true, config: {ptbLauncherUpdates: true, automaticPluginUpdates: false}}}
     });
@@ -329,6 +369,7 @@ test("Moonlight loads the built extension, preserves its update setting and clea
     const legacyControls = unmanaged.children[1].children.find(node => node.tagName === "details");
     assert.match(legacyControls.children[0].textContent, /ярлык Discord PTB/);
     assert.equal(legacyControls.children[1].children[0].checked, false);
+    assert.ok(legacyControls.children.some(n => /обновите ярлык из последнего комплекта/.test(n?.textContent)));
 
     // An ordinary setting must reflect committed storage, including a late retry after reopening.
     const compactKey = "bomzhikhi:compactRows";
