@@ -31,6 +31,9 @@ internal static class ShortcutGate
     [DllImport("user32.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern IntPtr SendMessageTimeout(IntPtr window,uint message,UIntPtr wParam,IntPtr lParam,uint flags,uint milliseconds,out UIntPtr result);
     [DllImport("advapi32.dll",SetLastError=true)] static extern bool GetTokenInformation(IntPtr token,int kind,out int elevation,int size,out int used);
 
+    static string phase="initialization";
+    static void Mark(string value){phase=value;Console.WriteLine("PHASE: "+value);}
+    static string Detail(Exception e){return e.GetType().Name+" HRESULT=0x"+e.HResult.ToString("X8")+": "+e.Message;}
     static void Require(bool b,string msg){if(!b)throw new InvalidOperationException(msg);}
     static bool Same(string a,string b){return string.Equals(a,b,StringComparison.OrdinalIgnoreCase);}
     static string Digest(Stream stream){using(var sha=SHA256.Create())return BitConverter.ToString(sha.ComputeHash(stream)).Replace("-","").ToLowerInvariant();}
@@ -55,7 +58,8 @@ internal static class ShortcutGate
             reason=Decision(true,true,Digest(exe)==Expected);if(reason!=null)return false;
             ReadLink(root);
             var si=new ProcessStartInfo(Path.Combine(root,Link)){UseShellExecute=true,Verb="open",WorkingDirectory=root};
-            starts++;using(var unused=Process.Start(si)){} // A link may hand off without returning the target's process handle.
+            Mark("round "+(starts+1)+" verified link and file; Shell open");
+            starts++;using(var started=Process.Start(si)){Console.WriteLine("Shell open returned PID="+(started==null?"none":started.Id.ToString()));} // A link may hand off without returning the target's process handle.
             return true;
         }
     }
@@ -68,8 +72,11 @@ internal static class ShortcutGate
         }while(wait.ElapsedMilliseconds<8000);throw new InvalidOperationException("Не появилось окно ожидаемой справки.");
     }
     static void Round(string root,ref int starts) {
-        string status;Require(Ready(root,true,ref starts,out status),status);
+        string operation="round "+(starts+1)+" ";
+        Mark(operation+"before Ready");string status;Require(Ready(root,true,ref starts,out status),status);
+        Mark(operation+"locate exact fixture window");
         using(var p=FindOwnWindow(Path.Combine(root,App))) {
+            Mark(operation+"verified fixture window, PID="+p.Id+"; recheck dialog and IDOK");
             p.Refresh();
             IntPtr dialog=p.MainWindowHandle;uint parentPid,buttonPid;
             Require(dialog!=IntPtr.Zero && GetWindowThreadProcessId(dialog,out parentPid)!=0 && parentPid==(uint)p.Id &&
@@ -80,8 +87,12 @@ internal static class ShortcutGate
                 GetWindowThreadProcessId(button,out buttonPid)!=0 && buttonPid==(uint)p.Id &&
                 GetClassName(button,cls,cls.Capacity)>0 && Same(cls.ToString(),"Button") && IsWindowVisible(button) && IsWindowEnabled(button),
                 "Не найдена штатная кнопка ОК в проверенном окне.");
-            Require(SendMessageTimeout(button,BM_CLICK,UIntPtr.Zero,IntPtr.Zero,SMTO_BLOCK_ABORTIFHUNG,2000,out ignored)!=IntPtr.Zero &&
-                p.WaitForExit(5000) && p.ExitCode==0,"Собственная кнопка ОК не завершила проверенное приложение с кодом 0.");
+            Mark(operation+"verified HWND/PID/button; activate IDOK");
+            if(SendMessageTimeout(button,BM_CLICK,UIntPtr.Zero,IntPtr.Zero,SMTO_BLOCK_ABORTIFHUNG,2000,out ignored)==IntPtr.Zero)
+                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(),"Не удалось активировать собственную кнопку ОК.");
+            Mark(operation+"WaitForExit on verified PID="+p.Id);
+            Require(p.WaitForExit(5000),"Проверенное приложение не завершилось за 5 секунд.");
+            Require(p.ExitCode==0,"Проверенное приложение завершилось с кодом "+p.ExitCode+".");
             Console.WriteLine("Observed exact application exit code 0 after activating its own visible native IDOK button.");
         }
     }
@@ -113,7 +124,7 @@ internal static class ShortcutGate
             string root=Path.Combine(temp,"Проверка ярлыка Ж № "+Guid.NewGuid().ToString("N"));
             Require(!Directory.Exists(root),"Unexpected existing fixture.");Directory.CreateDirectory(root);
             string target=Path.Combine(root,App),receipt=Path.Combine(root,"пользовательская заметка.txt");
-            int starts=0;string note="Данные пользователя • ѣ "+Guid.NewGuid().ToString("N");
+            Exception primary=null;int starts=0;string note="Данные пользователя • ѣ "+Guid.NewGuid().ToString("N");
             try {
                 using(var source=Assembly.GetExecutingAssembly().GetManifestResourceStream(Resource)) {
                     Require(source!=null && source.Length>0,"No embedded neutral fixture; no shell dispatch.");Expected=Digest(source);
@@ -128,7 +139,7 @@ internal static class ShortcutGate
                     Round(root,ref starts);Require(Convert.ToBase64String(File.ReadAllBytes(receipt))==Convert.ToBase64String(original),"Changed note after reopen.");
                     Console.WriteLine("B=PASS two Shell dispatches of the actual COM-authored link, exact visible window and path, clean closes, unchanged user note.");
                 } else Console.WriteLine(comOnly?"B=NOT_REQUESTED metadata-only gate.":"B=UNVERIFIED no usable interactive desktop.");
-                Refusal(root,false,Refused,ref starts); // explicitly simulated refusal, not real corporate policy.
+                Mark("refusal controls");Refusal(root,false,Refused,ref starts); // explicitly simulated refusal, not real corporate policy.
                 using(var f=File.Open(target,FileMode.Open,FileAccess.Write,FileShare.None)){f.SetLength(0);} // only the isolated disposable test copy.
                 Refusal(root,true,Wrong,ref starts);
                 File.Delete(target);Refusal(root,true,Missing,ref starts);
@@ -136,11 +147,18 @@ internal static class ShortcutGate
                 if(comOnly){Console.WriteLine("C=NOT_REQUESTED metadata-only gate.");return 0;}
                 Console.WriteLine(standard&&interactive ? "C=PASS observed non-elevated default standard effective token; permanent account membership not inferred." : "C=UNVERIFIED standard non-elevated default interactive token not observed.");
                 return standard&&interactive?0:77;
+            } catch(Exception e) {
+                primary=e;Console.Error.WriteLine("PRIMARY ["+phase+"]: "+Detail(e));throw;
             } finally {
-                // Delete only our fixed known files. Never recursively delete an arbitrary tree.
-                foreach(var path in new[]{Path.Combine(root,Link),target,receipt})if(File.Exists(path))File.Delete(path);
-                Directory.Delete(root,false);
+                // Best-effort once per known owned item; report cleanup failures separately.
+                Exception cleanup=null;
+                foreach(string name in new[]{Link,App,Path.GetFileName(receipt),"."}) {
+                    try {Console.WriteLine("CLEANUP attempt: "+name);
+                        if(name==".")Directory.Delete(root,false);else File.Delete(Path.Combine(root,name));
+                    } catch(Exception e){if(cleanup==null)cleanup=e;Console.Error.WriteLine("CLEANUP ["+name+"]: "+Detail(e));}
+                }
+                if(cleanup!=null && primary==null)throw new IOException("Не завершена очистка только проверочной папки.",cleanup);
             }
-        }catch(Exception ex){Console.Error.WriteLine("FAIL: "+ex.Message);return 1;}
+        }catch(Exception ex){Console.Error.WriteLine("FAIL: "+Detail(ex));return 1;}
     }
 }
