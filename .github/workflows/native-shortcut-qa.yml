@@ -1,0 +1,28 @@
+name: Native shortcut qualification (neutral fixture only)
+on:
+  push:
+    branches: ['codex/bomzhikhi-native-launch-check']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  shell:
+    if: github.ref == 'refs/heads/codex/bomzhikhi-native-launch-check'
+    runs-on: windows-2022
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: A and negative controls; no app launch, independent of elevation
+        shell: cmd
+        run: |
+          call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+          if errorlevel 1 exit /b 1
+          python -I -B qa\native-shortcut\run_gate.py --com-only
+      - name: Independent B and C qualification; 77 means not qualified, never full green
+        shell: cmd
+        run: |
+          call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+          if errorlevel 1 exit /b 1
+          python -I -B qa\native-shortcut\run_gate.py
