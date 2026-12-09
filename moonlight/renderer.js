@@ -203,6 +203,7 @@ function createBdApi(ReactDOM) {
             dialog.showModal();
         },
         showToast(message) {
+            if (!style) return; // An asynchronous settings write may finish after unload.
             if (!toast) {
                 toast = document.createElement("div");
                 toast.className = "bomzhikhi-moonlight-toast";

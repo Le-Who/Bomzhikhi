@@ -632,7 +632,7 @@ function createDiscordAdapter(api) {
     }
 
     function getMatchingOccupants(guildId, roleId, occupants, selfId, excludedIds, {cameraOnly, streamOnly}) {
-        const roster = [];
+        const roleRoster = [], otherRoster = [];
         let roleMatchCount = 0;
         let matchCount = 0;
         let excludedMatchCount = 0;
@@ -647,13 +647,14 @@ function createDiscordAdapter(api) {
             const hasRole = Boolean(roleId && (roleId === guildId || member?.roles?.includes(roleId)));
             const self = id === selfId;
             const excluded = !self && excludedIds?.has(id);
-            if (!excluded) roster.push({id, member, hasRole, self, ...media});
+            if (!excluded) (hasRole ? roleRoster : otherRoster).push({id, member, hasRole, self, media});
             if (hasRole) roleMatchCount++;
             if ((roleId && !hasRole) || (cameraOnly && !camera) || (streamOnly && !stream)) continue;
             matchCount++;
             if (excluded) excludedMatchCount++;
             else if (!self) visibleMatchCount++;
         }
+        const roster = roleRoster.length && otherRoster.length ? roleRoster.concat(otherRoster) : roleRoster.length ? roleRoster : otherRoster;
         return {roster, roleMatchCount, matchCount, excludedMatchCount, visibleMatchCount, cameraCount, streamCount};
     }
 
@@ -702,33 +703,36 @@ function createDiscordAdapter(api) {
         if (!selfId) return [];
         const currentChannelId = selectedChannel?.getVoiceChannelId?.();
         const candidates = getVoiceCandidates(guildId);
-        const currentChannel = currentChannelId
-            ? channels?.getChannel?.(currentChannelId) ?? candidates.find(channel => channel?.id === currentChannelId)
-            : null;
-        const voiceChannels = currentChannel
-            ? [currentChannel, ...candidates.filter(channel => channel?.id !== currentChannelId)]
+        const currentChannel = currentChannelId ? channels?.getChannel?.(currentChannelId) : null;
+        const voiceChannels = currentChannelId
+            ? (currentChannel ? [currentChannel] : candidates.filter(channel => channel?.id === currentChannelId))
+                .concat(candidates.filter(channel => channel?.id !== currentChannelId))
             : candidates;
         const results = [];
+        const emittedIds = voiceChannels.length > 1 ? new Set() : null;
 
         for (const channel of voiceChannels) {
             if (isExcludedCategory(channel, excludedCategoryIds) || !isVisibleVoice(channel, guildId)) continue;
+            if (emittedIds?.has(channel.id)) continue;
             const connected = currentChannelId === channel.id;
             const occupants = getVoiceOccupants(channel.id);
             const occupantCount = occupants.size;
             const userLimit = getUserLimit(channel);
             const joinable = !connected && canJoin(channel, occupantCount, userLimit);
             if (!connected && filters.joinableOnly && !joinable) continue;
-            const {roster, visibleMatchCount, ...matches} = getMatchingOccupants(guildId, roleId, occupants, selfId, excludedIds, filters);
-            if (connected ? mediaFiltered && !matches.matchCount : matchingRequired && !visibleMatchCount) continue;
-            const members = roster.sort((a, b) => Number(b.hasRole) - Number(a.hasRole)).map(({id, member, ...status}) => {
-                let name = status.self ? "Вы" : member?.nick;
+            const match = getMatchingOccupants(guildId, roleId, occupants, selfId, excludedIds, filters);
+            if (connected ? mediaFiltered && !match.matchCount : matchingRequired && !match.visibleMatchCount) continue;
+            const {roster, visibleMatchCount, ...matches} = match;
+            const members = roster.map(({id, member, hasRole, self, media}) => {
+                let name = self ? "Вы" : member?.nick;
                 if (!name) {
                     name = getRosterUserName(id);
                     rosterUserNames.set(id, name);
                 }
-                return {id, name, ...status};
+                return {id, name, hasRole, self, camera: media.camera, stream: media.stream, mute: media.mute, deaf: media.deaf};
             });
             const category = getVisibleCategory(guildId, channel.parent_id);
+            emittedIds?.add(channel.id);
             results.push({
                 id: channel.id,
                 name: channel.name,
@@ -1713,6 +1717,30 @@ function createPanel(api, adapter, React = api.React) {
         ""
     );
 
+    const pickerKeys = (event, search, container, selector, first, select) => {
+        if (event.nativeEvent.isComposing || event.defaultPrevented) return;
+        const inSearch = event.target === search.current;
+        if (inSearch && event.key === "Enter" && first) {
+            event.preventDefault();
+            select(first.id);
+            return;
+        }
+        if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key) ||
+            (inSearch && (event.key === "Home" || event.key === "End"))) return;
+
+        const options = [...container.current.querySelectorAll(selector)];
+        if (!options.length) return;
+        const index = options.indexOf(event.target);
+        if (!inSearch && index < 0) return;
+
+        event.preventDefault();
+        if (event.key === "Home") options[0].focus();
+        else if (event.key === "End") options.at(-1).focus();
+        else if (event.key === "ArrowDown") options[Math.min(index + 1, options.length - 1)].focus();
+        else if (inSearch) options.at(-1).focus();
+        else (options[index - 1] ?? search.current).focus();
+    };
+
     function RoleLabel({role}) {
         const [failedIcon, setFailedIcon] = useState(null);
         const icon = role?.iconUrl && role.iconUrl !== failedIcon ? role.iconUrl : null;
@@ -2346,29 +2374,8 @@ function createPanel(api, adapter, React = api.React) {
             if (seconds > 0 && isChannelRefreshInterval(seconds)) onChannelRefreshSeconds(seconds);
         };
 
-        const handlePickerKeys = event => {
-            if (event.nativeEvent.isComposing || event.defaultPrevented) return;
-            const inSearch = event.target === searchRef.current;
-            if (inSearch && event.key === "Enter" && matchingRoles.length) {
-                event.preventDefault();
-                selectRole((favoriteRoles[0] ?? matchingRoles[0]).id);
-                return;
-            }
-            if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key) ||
-                (inSearch && (event.key === "Home" || event.key === "End"))) return;
-
-            const options = [...rolePickerRef.current.querySelectorAll(".bomzhikhi-role-option")];
-            if (!options.length) return;
-            const index = options.indexOf(event.target);
-            if (!inSearch && index < 0) return;
-
-            event.preventDefault();
-            if (event.key === "Home") options[0].focus();
-            else if (event.key === "End") options.at(-1).focus();
-            else if (event.key === "ArrowDown") options[Math.min(index + 1, options.length - 1)].focus();
-            else if (inSearch) options.at(-1).focus();
-            else (options[index - 1] ?? searchRef.current).focus();
-        };
+        const handlePickerKeys = event => pickerKeys(event, searchRef, rolePickerRef,
+            ".bomzhikhi-role-option", favoriteRoles[0] ?? matchingRoles[0], selectRole);
 
         const renderRoleList = list => h("ul", { className: "bomzhikhi-role-list" }, list.map(role =>
             h("li", { key: role.id },
@@ -2389,25 +2396,8 @@ function createPanel(api, adapter, React = api.React) {
             if (onBrowseGuild?.(id)) closeGuildPicker();
         };
 
-        const handleGuildPickerKeys = event => {
-            if (event.nativeEvent.isComposing || event.defaultPrevented) return;
-            const inSearch = event.target === guildSearchRef.current;
-            const firstGuild = favoriteGuilds[0] ?? otherGuilds[0];
-            if (inSearch && event.key === "Enter" && firstGuild) {
-                event.preventDefault();
-                selectGuild(firstGuild.id);
-                return;
-            }
-            if (!["ArrowDown", "ArrowUp"].includes(event.key)) return;
-            const options = [...guildPickerRef.current.querySelectorAll(".bomzhikhi-guild-option")];
-            if (!options.length) return;
-            const index = options.indexOf(event.target);
-            if (!inSearch && index < 0) return;
-            event.preventDefault();
-            if (event.key === "ArrowDown") options[Math.min(index + 1, options.length - 1)].focus();
-            else if (inSearch) options.at(-1).focus();
-            else (options[index - 1] ?? guildSearchRef.current).focus();
-        };
+        const handleGuildPickerKeys = event => pickerKeys(event, guildSearchRef, guildPickerRef,
+            ".bomzhikhi-guild-option", favoriteGuilds[0] ?? otherGuilds[0], selectGuild);
 
         const renderGuildRow = guild => {
             const saved = favoriteGuildIdSet.has(guild.id);

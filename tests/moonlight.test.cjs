@@ -54,6 +54,7 @@ test("Moonlight loads the built extension, preserves its update setting and clea
     const config = {extensions: {common: true, bomzhikhi: {enabled: true, config: {ptbLauncherUpdates: true}}}};
     let storedConfig = JSON.stringify(config);
     let refuseConfigSave = false;
+    let waitForConfigWrite;
     const events = new Map();
     const moonlightEvents = new Map();
     const scheduled = new Map();
@@ -114,6 +115,7 @@ test("Moonlight loads the built extension, preserves its update setting and clea
             },
             async setConfigOption(extensionId, option, value) {
                 assert.equal(extensionId, "bomzhikhi");
+                if (waitForConfigWrite) await waitForConfigWrite(option);
                 if (refuseConfigSave) throw new Error("Could not save configuration");
                 config.extensions.bomzhikhi.config[option] = value;
                 storedConfig = JSON.stringify(config);
@@ -207,7 +209,31 @@ test("Moonlight loads the built extension, preserves its update setting and clea
     assert.match(legacyControls.children[0].textContent, /ярлык Discord PTB/);
     assert.equal(legacyControls.children[1].children[0].checked, false);
 
+    // Unload while two genuine UI actions are waiting on independent writes.
+    config.extensions.bomzhikhi.config.ptbLauncherUpdates = true;
+    rendered.props.onOpenSettings({currentTarget: launcher});
+    const pendingDialog = document.body.children.find(element => element.tagName === "dialog");
+    const pendingToggle = pendingDialog.children[1].children[2].children[0];
+    const pendingCheck = pendingDialog.children[2].children[0];
+    const deferred = new Map();
+    refuseConfigSave = false;
+    waitForConfigWrite = key => new Promise((resolve, reject) => deferred.set(key, {resolve, reject}));
+    pendingToggle.checked = true;
+    const saving = pendingToggle.onchange();
+    const checking = pendingCheck.onclick();
+    assert.equal(deferred.size, 2);
     events.get("pagehide")();
+    for (const [settle, completion] of [
+        [() => deferred.get("automaticPluginUpdates").reject(new Error("write failed")), saving],
+        [() => deferred.get("ptbUpdateRequestedAt").resolve(), checking]
+    ]) {
+        settle();
+        await completion;
+        assert.ok(!document.body.children.some(node => node.attributes.get("role") === "status"),
+            "a settings write must not show a notification after unload");
+        assert.equal(scheduled.size, 0, "a settings write must not recreate the dismissal timer");
+    }
+    assert.equal(pendingDialog.parentNode, null);
     assert.equal(rendered, undefined);
     assert.equal(launcher.parentNode, null);
     assert.equal(document.head.children.length, 0);
