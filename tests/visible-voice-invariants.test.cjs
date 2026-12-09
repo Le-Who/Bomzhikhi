@@ -20,9 +20,9 @@ function fixture() {
     VoiceStateStore:{getVoiceStatesForChannel:id=>{f.reads++;return f.states;}},
     UserStore:{getCurrentUser:()=>({id:'self'})},
     GuildMemberStore:{getMember:(_,id)=>{f.memberReads++;return {nick:id,roles:f.roles[id]?['r']:[]}}},
-    PermissionStore:{can:(perm,ch)=>({1024:ch.visible===false?false:f.canView,1048576:f.canConnect,16777216:f.canMove})[String(perm)]}
+    PermissionStore:{can:(perm,ch)=>{const key=String(perm);if(key==='1048576') f.connectReads++;return ({1024:ch.visible===false?false:f.canView,1048576:f.canConnect,16777216:f.canMove})[key]}}
   };
-  f.reads=0;f.memberReads=0;f.api=make({Webpack:{getStore:name=>stores[name],getByKeys:()=>({handleVoiceConnect(){}})}});
+  f.reads=0;f.memberReads=0;f.connectReads=0;f.api=make({Webpack:{getStore:name=>stores[name],getByKeys:()=>({handleVoiceConnect(){}})}});
   return f;
 }
 const mask=(id,n)=>({userId:id,selfVideo:!!(n&2),selfStream:!!(n&4)});
@@ -107,4 +107,18 @@ test('impossible media profiles skip enrichment only after per-person deduplicat
    const rows=read();assert.equal(rows.length,1);assert.equal(f.memberReads,2);
    assert.deepEqual(Array.from(rows[0].members,m=>m.id),['peer','other']);
  }
+});
+
+test('empty rooms cannot match people; connected rooms and joinable-only mode keep their exceptions',()=>{
+ const f=fixture();
+ for(const role of [null,'r'])for(let bits=0;bits<16;bits++)for(const connected of [false,true])for(const allowed of [false,true]){
+  const camera=Boolean(bits&1),stream=Boolean(bits&2),browse=Boolean(bits&4),join=Boolean(bits&8);
+  const match=Boolean(role||camera||stream||(browse&&!join)),active=match||join;
+  f.current=connected?'voice':null;f.canConnect=allowed;f.connectReads=0;
+  const rows=f.api.getChannels('g',role,null,null,{cameraOnly:camera,streamOnly:stream,browseOccupied:browse,joinableOnly:join});
+  assert.equal(rows.length,Number(active&&(connected?!(camera||stream):!match&&join&&allowed)));
+  assert.equal(f.connectReads,Number(active&&!connected&&!match),'a room already ruled out by matching need not ask if it can be joined');
+ }
+ f.current=null;f.canView=false;f.reads=0;
+ assert.equal(f.api.getChannels('g','r',null,null,{}).length,0);assert.equal(f.reads,0);
 });

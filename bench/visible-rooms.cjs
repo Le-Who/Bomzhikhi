@@ -14,7 +14,7 @@ function load(filename) {
     const plugin = new module.exports(); // No client startup, network, or platform stores.
     return {sha256: hash(bytes), make: api => plugin.createAdapter(api)};
 }
-function setup(channels, perChannel, period) {
+function setup(channels, perChannel, period, occupiedEvery = 1) {
     const members = new Map(), states = new Map(), byId = new Map(), vocal = [];
     const membership = {g: {id: 'g', name: 'G'}};
     const expected = [];
@@ -24,7 +24,7 @@ function setup(channels, perChannel, period) {
         byId.set(cat, {type: 4, id: cat, guild_id: 'g', name: cat});
         byId.set(id, room); vocal.push({channel: room}); states.set(id, group);
         let cameras = 0, streams = 0;
-        for (let j = 0; j < perChannel; ++j) {
+        for (let j = 0, count = i % occupiedEvery ? 0 : perChannel; j < count; ++j) {
             const u = 'u'+i+'_'+j;
             const hasRole = period > 0 && i % period === 0 && j % 2 === 0;
             const camera = j % 2 === 0, stream = j % 3 === 1;
@@ -62,23 +62,25 @@ function measure(work, inner) {
     for(let i=0;i<inner;i++)sink ^= work[i % work.length]().length;
     return Number(process.hrtime.bigint()-start)/1e6/inner;
 }
-function main(files) {
-    assert.ok(files.length===1 || files.length===2, 'Usage: node visible-rooms.cjs BASE.plugin.js [CANDIDATE.plugin.js]');
+function main(files, scale) {
+    assert.ok(files.length===1 || files.length===2, 'Usage: node visible-rooms.cjs [--scale] BASE.plugin.js [CANDIDATE.plugin.js]');
     const variants=files.map(load), blocks=11;
     console.log(JSON.stringify({engine:process.version,v8:process.versions.v8,platform:process.platform,arch:process.arch,
         sha256:variants.map(v=>v.sha256),blocks,orders:'AB/BA alternating',
         first:'first getChannels per fresh adapter; pre-parsed source, JIT warm; setup excluded',
         repeat:'same adapter, public getChannels, unchanged visible snapshot, no React cache'}));
-    for (const [scenario,channels,per,period] of [
-        ['empty',256,0,1],['rejected',256,16,0],['normal',32,5,5],['sparse',256,16,41],['dense',256,16,1],['crowded',12,200,1]]) {
-        const f=setup(channels,per,period), inner = channels*per>1000 ? 5 : 32;
+    const cases = scale
+        ? [150,250,500].flatMap(n => [['empty',n,0,1],['mostly-empty',n,4,17,8],['dense',n,4,1]])
+        : [['empty',256,0,1],['rejected',256,16,0],['normal',32,5,5],['sparse',256,16,41],['dense',256,16,1],['crowded',12,200,1]];
+    for (const [scenario,channels,per,period,occupiedEvery = 1] of cases) {
+        const f=setup(channels,per,period,occupiedEvery), inner = channels*per>1000 ? 5 : 32;
         const mk = variant => {
             const adapter=variant.make(f.api);
             return () => adapter.getChannels('g','r',null,null,{});
         };
         const hot=variants.map(mk);
         const reads=variants.map((v,i)=>{
-            const fresh=setup(channels,per,period), a=v.make(fresh.api);
+            const fresh=setup(channels,per,period,occupiedEvery), a=v.make(fresh.api);
             const counters=fresh.count(()=>assert.deepEqual(a.getChannels('g','r',null,null,{}),fresh.expected));
             assert.deepEqual(hot[i](), f.expected);
             return counters;
@@ -95,7 +97,7 @@ function main(files) {
                 }
             }
             const ratios = times.length===2 ? times[0].map((a,j)=>a/times[1][j]) : null;
-            console.log(JSON.stringify({scenario,mode,channels,per,rows:f.expected.length,inner,
+            console.log(JSON.stringify({scenario,mode,channels,per,occupiedEvery,rows:f.expected.length,inner,
                 expectSha256:hash(JSON.stringify(f.expected)),storeReadsPerCall:reads,
                 ms:times.map(x=>x.map(tidy)),medianMs:times.map(x=>tidy(median(x))),
                 ...(ratios?{pairedRatio:tidy(median(ratios)),candidateWins:ratios.filter(x=>x>1).length}:{})}));
@@ -103,7 +105,9 @@ function main(files) {
     }
 }
 const args = process.argv.slice(2);
-const usage = 'Usage: node visible-rooms.cjs BASE.plugin.js [CANDIDATE.plugin.js]\n' +
+const scale = args[0] === '--scale';
+if (scale) args.shift();
+const usage = 'Usage: node visible-rooms.cjs [--scale] BASE.plugin.js [CANDIDATE.plugin.js]\n' +
     'Paths are relative to your current directory or absolute. Trusted plugin files only.\n' +
     'One file: baseline. Two: paired A/B. Output: JSONL on stdout. See README.md.';
 if (args.length === 1 && (args[0] === '--help' || args[0] === '-h')) {
@@ -112,5 +116,5 @@ if (args.length === 1 && (args[0] === '--help' || args[0] === '-h')) {
     console.error(usage);
     process.exitCode = 2;
 } else {
-    main(args);
+    main(args, scale);
 }

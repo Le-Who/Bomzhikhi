@@ -2797,3 +2797,30 @@ test("excluded names keep Russian lexical order and stable equivalent labels aft
     prefs.excluded = Object.fromEntries(Object.entries(prefs.excluded).slice(0, 7));
     check();
 });
+
+test("a server star follows a successful reorder without reclaiming focus from another window or dialog", () => {
+    for (const saved of [false, true]) for (const destination of ["dialog", "window", "reordered"]) {
+        const handlers = {guildChoices: [{id: "guild", name: "Example"}], favoriteGuildIds: [],
+            onToggleFavoriteGuild: () => saved};
+        const {render, runLayoutEffects} = mountPanel({}, {favoriteRoleIds: [], excluded: {}, excludedCategories: {}}, null, handlers);
+        find(render(), n => hasClass(n, "bomzhikhi-guild-button")).props.onClick();
+        let picker;
+        const draw = () => { picker = find(render(), n => hasClass(n, "bomzhikhi-guild-picker")); };
+        const body = {}, dialog = {}, doc = {body, hasFocus: () => destination !== "window"};
+        const old = {ownerDocument: doc, isConnected: true, dataset: {guildFavoriteId: "guild"}};
+        const next = {...old, focus() { doc.activeElement = next; picker.props.onFocus({target: next}); }};
+        draw();
+        picker.props.ref.current = {querySelectorAll: () => [next]};
+        runLayoutEffects();
+        doc.activeElement = old;
+        picker.props.onFocus({target: old});
+        find(picker, n => n.props?.["data-guild-favorite-id"] === "guild").props.onClick({currentTarget: old});
+        doc.activeElement = destination === "dialog" ? dialog : body;
+        if (destination !== "reordered") picker.props.onBlur({target: old, relatedTarget: destination === "dialog" ? dialog : null,
+            currentTarget: {contains: () => false}});
+        if (destination === "reordered" && saved) old.isConnected = false;
+        handlers.favoriteGuildIds = saved ? ["guild"] : []; // real parent supplies a fresh array, even on unrelated redraw
+        draw(); runLayoutEffects();
+        assert.equal(doc.activeElement, destination === "dialog" ? dialog : destination === "reordered" && saved ? next : body);
+    }
+});

@@ -164,3 +164,57 @@ test("a stale picker cannot save a deleted role; a rename retains identity and c
     assert.equal(s.disk.get("guildPreferences").alpha.roleId, null);
     assert.deepEqual(s.messages, []);
 });
+
+test("a departed panel cannot save ordinary controls, even in the same guild after reopening", () => {
+    const invalid = [];
+    for (const cause of ["guild", "account", "closed", "reopened"]) {
+        const s = userSession(), c = s.open(), p = c.plugin;
+        const old = c.props(); let live = old, reads = 0;
+        p.adapter.getRoles = () => { reads++; return [{id:"1001"},{id:"1002"}]; };
+        Object.assign(p.adapter, {refresh(){}, resetBrowsedGuild(){}});
+        Object.assign(p, {placeElements(){}, launcher:{setAttribute(){}}});
+        p.panelMount.unmount = () => {};
+        p.api.ReactDOM = {createRoot: () => ({render(v){live=v;},unmount(){}})};
+        if (cause === "guild") s.guild("beta"); // before the selection notification
+        if (cause === "account") p.adapter.getCurrentUserId = () => "second";
+        if (cause === "closed" || cause === "reopened") p.closePanel(false);
+        if (cause === "reopened") p.renderPanel();
+        for (const [key, ...args] of [
+            ["onRole","1001"], ["onChannelSort","name"], ["onToggleFavorite","1001"],
+            ["onCameraOnly",true], ["onExclude",entry], ["onSetCategoryExcluded",entry,true],
+            ["onToggleFavoriteGuild","alpha"], ["onAutoRefreshChannels",false], ["onChannelRefreshSeconds",12]
+        ]) {
+            const before=s.events.length;
+            if (old[key](...args) !== false || s.events.length !== before) invalid.push(cause + ":" + key);
+        }
+        if (reads !== 0) invalid.push(cause + ":read roles");
+        if (cause === "reopened") {
+            assert.equal(live.onRole("1002"),true,"the new mount can still commit a present role");
+            assert.equal(live.onExclude({id:"18",name:"Другая"}),true);
+        }
+    }
+    assert.deepEqual(invalid, []);
+});
+
+test("no-op scalar controls need no excluded names; a real write uses the latest normalized data", () => {
+    for (const size of [4,256]) {
+        const s = userSession(), c = s.open(), p = c.plugin, control = c.props();
+        const names = Object.fromEntries(Array.from({length:size},(_,i)=>["u"+i,"Имя "+i]));
+        let scans = 0, reads = 0;
+        const raw = {roleId:"1001", roleFilterEnabled:0, cameraOnly:1, favoriteRoleIds:["x","x",null],
+            excluded:new Proxy(names, {ownKeys(t){scans++;return Reflect.ownKeys(t);}}), excludedCategories:{c:"До"}};
+        p.preferences.alpha = raw;
+        p.adapter.getRoles = () => { reads++; return [{id:"1001"}]; };
+        control.onRole("1001"); control.onCameraOnly(false); control.onRoleFilter(true);
+        assert.equal(reads,1,"unchanged role still revalidates against the role source");
+        assert.equal(scans,0,"unchanged scalars did not enumerate unrelated names");
+        assert.equal(p.preferences.alpha,raw);
+        names.u0="После"; raw.cameraOnly=true; raw.excludedCategories.c="Сейчас"; names.invalid=3;
+        s.mode("refuse"); assert.equal(control.onCameraOnly(false),false); assert.equal(p.preferences.alpha,raw);
+        s.mode("ack"); assert.equal(control.onCameraOnly(false),true);
+        const saved=s.disk.get("guildPreferences").alpha;
+        assert.deepEqual([saved.cameraOnly,saved.excluded.u0,saved.excludedCategories.c,saved.favoriteRoleIds],[false,"После","Сейчас",["x"]]);
+        assert.equal(Object.hasOwn(saved.excluded,"invalid"),false);
+        assert.deepEqual([s.events.length,s.messages.length],[2,1]);
+    }
+});
