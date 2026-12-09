@@ -501,15 +501,20 @@ function createDiscordAdapter(api) {
         return channel?.type === GUILD_VOICE && channel.guild_id === guildId && can(VIEW_CHANNEL, channel);
     }
 
+    // Presentation only: keep a valid host label verbatim; never stringify a partially loaded field.
+    const roomLabel = value => typeof value === "string" &&
+        /[^\p{White_Space}\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}\u115f\u1160\u2800\u3164\uffa0]/u.test(value) ? value : null;
     function keepVisibleChannels(guildId, results) {
         if (guildId !== getGuildId()) return [];
         const visible = [];
         for (const result of results) {
-            const channel = channels?.getChannel?.(result.id);
-            if (!isVisibleVoice(channel, guildId)) continue;
+            const id = result?.id;
+            if (!isNonblankId(id)) continue;
+            const channel = channels?.getChannel?.(id);
+            if (channel?.id !== id || !isVisibleVoice(channel, guildId)) continue;
             const category = getVisibleCategory(guildId, channel.parent_id);
             const categoryId = category?.id ?? null;
-            const categoryName = category?.name ?? null;
+            const categoryName = roomLabel(category?.name);
             visible.push(result.categoryId === categoryId && result.category === categoryName ? result
                 : {...result, categoryId, category: categoryName});
         }
@@ -679,7 +684,7 @@ function createDiscordAdapter(api) {
         const categories = new Map();
         for (const category of candidates) {
             if (isVisibleCategory(category, guildId) && !categories.has(category.id)) {
-                categories.set(category.id, {id: category.id, name: category.name});
+                categories.set(category.id, {id: category.id, name: typeof category.name === "string" ? category.name : ""});
             }
         }
         return [...categories.values()];
@@ -779,21 +784,23 @@ function createDiscordAdapter(api) {
         if ((!matchingRequired && !filters.joinableOnly) || !guildId || guildId !== getGuildId()) return [];
         const selfId = getCurrentUserId();
         if (!selfId) return [];
-        const currentChannelId = selectedChannel?.getVoiceChannelId?.();
+        const selected = selectedChannel?.getVoiceChannelId?.();
+        const currentChannelId = isNonblankId(selected) ? selected : null;
         const candidates = getVoiceCandidates(guildId);
         const currentChannel = currentChannelId ? channels?.getChannel?.(currentChannelId) : null;
         const voiceChannels = currentChannelId
-            ? (currentChannel ? [currentChannel] : candidates.filter(channel => channel?.id === currentChannelId))
+            ? (currentChannel?.id === currentChannelId ? [currentChannel] : candidates.filter(channel => channel?.id === currentChannelId))
                 .concat(candidates.filter(channel => channel?.id !== currentChannelId))
             : candidates;
         const results = [];
         const emittedIds = voiceChannels.length > 1 ? new Set() : null;
 
         for (const channel of voiceChannels) {
-            if (isExcludedCategory(channel, excludedCategoryIds) || !isVisibleVoice(channel, guildId)) continue;
-            if (emittedIds?.has(channel.id)) continue;
-            const connected = currentChannelId === channel.id;
-            const occupants = getVoiceOccupants(channel.id);
+            const id = channel?.id;
+            if (!isNonblankId(id) || isExcludedCategory(channel, excludedCategoryIds) || !isVisibleVoice(channel, guildId)) continue;
+            if (emittedIds?.has(id)) continue;
+            const connected = currentChannelId === id;
+            const occupants = getVoiceOccupants(id);
             const occupantCount = occupants.size;
             if (!occupantCount && matchingRequired && !connected) continue;
             const userLimit = getUserLimit(channel);
@@ -812,11 +819,11 @@ function createDiscordAdapter(api) {
                 return {id, name, hasRole, self, camera: media.camera, stream: media.stream, mute: media.mute, deaf: media.deaf};
             });
             const category = getVisibleCategory(guildId, channel.parent_id);
-            emittedIds?.add(channel.id);
+            emittedIds?.add(id);
             results.push({
-                id: channel.id,
-                name: channel.name,
-                category: category?.name ?? null,
+                id,
+                name: roomLabel(channel.name) ?? `Название недоступно · ID ${id}`,
+                category: roomLabel(category?.name),
                 categoryId: category?.id ?? null,
                 connected,
                 occupantCount,
@@ -986,9 +993,10 @@ function createDiscordAdapter(api) {
             return true;
         },
         openChannelOnServer(guildId, channelId) {
-            if (!guildId || guildId !== getGuildId()) return false;
+            if (!isNonblankId(channelId) || !guildId || guildId !== getGuildId()) return false;
             try {
                 const channel = channels?.getChannel?.(channelId);
+                if (channel?.id !== channelId) return false;
                 if (!isVisibleVoice(channel, guildId)) return false;
                 return navigateToChannel(guildId, channelId);
             } catch {
@@ -1040,9 +1048,10 @@ function createDiscordAdapter(api) {
             }
         },
         join(guildId, channelId, roleId, excludedIds, excludedCategoryIds, filters = {}, feedbackCurrent) {
-            if (!guildId || guildId !== getGuildId()) return false;
+            if (!isNonblankId(channelId) || !guildId || guildId !== getGuildId()) return false;
             try {
                 const channel = channels?.getChannel?.(channelId);
+                if (channel?.id !== channelId) return false;
                 if (isExcludedCategory(channel, excludedCategoryIds) || !isVisibleVoice(channel, guildId)) return false;
                 if (selectedChannel?.getVoiceChannelId?.() === channelId) return false;
                 const userLimit = getUserLimit(channel);
@@ -1955,6 +1964,36 @@ function createPanel(api, adapter, React = api.React) {
                     .slice(0, 3).join("").toLocaleUpperCase("ru"));
     }
 
+    // Mark only indistinguishable button names; decorative avatars do not supply an accessible name.
+    function guildChoiceHints(items) {
+        if (items.length < 2) return;
+        const names = new Map(), collisions = [];
+        for (const {id, name} of items) {
+            const key = trimRolePadding(name).normalize("NFC").replace(/\p{White_Space}+/gu, " ");
+            const previous = names.get(key);
+            if (previous === undefined) names.set(key, id);
+            else if (Array.isArray(previous)) previous.push(id);
+            else {
+                const ids = [previous, id];
+                names.set(key, ids); collisions.push([key, ids]);
+            }
+        }
+        if (!collisions.length) return;
+        const hints = new Map();
+        for (const [name, ids] of collisions) {
+            let width = 4;
+            const suffix = id => id.length > width ? "…" + id.slice(-width) : id;
+            while (ids.some(id => id.length > width) && new Set(ids.map(suffix)).size < ids.length) width++;
+            for (const id of ids) {
+                let hint = suffix(id);
+                // A server can have a genuine name that already looks like our generated label.
+                while (names.has(name + " · " + hint)) hint = "(" + hint + ")";
+                hints.set(id, hint);
+            }
+        }
+        return hints;
+    }
+
     function splitFavorites(items, favoriteIds) {
         if (!items.length || !favoriteIds?.length) return [[], items];
         const ids = new Set(favoriteIds), favorites = [], others = [];
@@ -2117,6 +2156,7 @@ function createPanel(api, adapter, React = api.React) {
         const matchingGuilds = !guildPickerOpen ? [] : !guildSearch ? guildChoices
             : guildChoices.filter(({name}) => (guildNames.get(name) ?? normalizeRoleName(name)).includes(guildSearch));
         const [favoriteGuilds, otherGuilds] = splitFavorites(matchingGuilds, favoriteGuildIds);
+        const guildHints = matchingGuilds.length ? guildChoiceHints(guildChoices) : undefined;
         const channelSort = normalizeChannelSort(preferences.channelSort);
         const cameraOnly = preferences.cameraOnly === true;
         const streamOnly = preferences.streamOnly === true;
@@ -2798,14 +2838,16 @@ function createPanel(api, adapter, React = api.React) {
             ".bomzhikhi-guild-option", favoriteGuilds[0] ?? otherGuilds[0], selectGuild);
 
         const renderGuildGroup = (group, saved) => group.map(guild => {
+            const hint = guildHints?.get(guild.id);
+            const label = hint ? guild.name + " · " + hint : guild.name;
             return h("li", {key: guild.id, className: "bomzhikhi-guild-row"},
                 h("button", {
                     type: "button", className: "bomzhikhi-button bomzhikhi-guild-option",
                     "aria-pressed": guild.id === guildId, onClick: () => selectGuild(guild.id)
-                }, guildAvatar(guild, true), guild.name),
+                }, guildAvatar(guild, true), label),
                 h("button", {
                     type: "button", className: "bomzhikhi-button bomzhikhi-favorite-button",
-                    "aria-label": `Избранный сервер: ${guild.name}`, "aria-pressed": saved,
+                    "aria-label": `Избранный сервер: ${label}`, "aria-pressed": saved,
                     title: saved ? "Убрать сервер из избранного" : "Добавить сервер в избранное",
                     disabled: !onToggleFavoriteGuild, "data-guild-favorite-id": guild.id,
                     onClick: () => {
@@ -3523,7 +3565,8 @@ function readPanelRoles(read, guildId) {
     catch { return null; }
 }
 
-function isPreferenceId(id) {
+// IDs are opaque: validate presence without rewriting their original key.
+function isNonblankId(id) {
     return typeof id === "string" && id.trim().length > 0;
 }
 
@@ -3539,7 +3582,7 @@ function isPreferenceRecord(value) {
 function normalizeSavedNames(value) {
     if (!isPreferenceRecord(value)) return {};
     return Object.fromEntries(Object.entries(value).filter(([id, name]) =>
-        isPreferenceId(id) && typeof name === "string"));
+        isNonblankId(id) && typeof name === "string"));
 }
 
 // Read-modify-write must distinguish a missing key from a failed storage read.
@@ -3548,9 +3591,9 @@ function loadUiPreference(data, key) {
 }
 
 // Unknown automatic-refresh policy stays paused; ordinary appearance flags keep a quiet fallback.
-function readUiFlag(data, key, defaultOn = false) {
+function readUiFlag(api, key, defaultOn = false) {
     try {
-        const value = loadUiPreference(data, key);
+        const value = loadUiPreference(api.Data, key);
         return value === undefined ? defaultOn : value === true;
     } catch { return false; }
 }
@@ -3618,7 +3661,7 @@ class BomzhikhiPanel {
         ];
         return api.UI.buildSettingsPanel({
             settings: [
-                ...appearance.map(([id, name]) => ({type: "switch", id, name, value: readUiFlag(api.Data, id)})),
+                ...appearance.map(([id, name]) => ({type: "switch", id, name, value: readUiFlag(api, id)})),
                 ...(this.getUpdateSettings?.(api) ?? [])
             ],
             onChange: (_category, id, enabled) => {
@@ -3786,11 +3829,11 @@ class BomzhikhiPanel {
         const raw = Object.hasOwn(this.preferences, guildId) ? this.preferences[guildId] : null;
         const saved = isPreferenceRecord(raw) ? raw : {};
         const favoriteRoleIds = Array.isArray(saved.favoriteRoleIds)
-            ? [...new Set(saved.favoriteRoleIds.filter(isPreferenceId))]
+            ? [...new Set(saved.favoriteRoleIds.filter(isNonblankId))]
             : [];
         return {
             ...saved,
-            roleId: isPreferenceId(saved.roleId) ? saved.roleId : null,
+            roleId: isNonblankId(saved.roleId) ? saved.roleId : null,
             roleFilterEnabled: saved.roleFilterEnabled !== false,
             channelSort: normalizeChannelSort(saved.channelSort),
             cameraOnly: saved.cameraOnly === true,
@@ -3814,7 +3857,7 @@ class BomzhikhiPanel {
     }
 
     editSavedName(id, name, failure, isCurrent = () => Boolean(this.panelMount)) {
-        if (!isPreferenceId(id) || !isCurrent()) return "unavailable";
+        if (!isNonblankId(id) || !isCurrent()) return "unavailable";
         const stored = this.readSavedNames();
         if (!isCurrent()) return "unavailable";
         const exists = stored !== null && Object.hasOwn(stored, id);
@@ -3870,7 +3913,7 @@ class BomzhikhiPanel {
             const saved = loadUiPreference(this.api.Data, `favoriteGuildIds-${userId}`);
             if (saved === undefined) return []; // Only a known absent key starts empty.
             if (!Array.isArray(saved)) return null;
-            const ids = saved.filter(isPreferenceId);
+            const ids = saved.filter(isNonblankId);
             return forUpdate && ids.length !== saved.length ? null : [...new Set(ids)];
         } catch { return null; }
     }
@@ -3901,7 +3944,7 @@ class BomzhikhiPanel {
             this.adapter?.getCurrentUserId?.() === userId;
         const displayed = this.getPreferences(guildId);
         const update = change => {
-            if (!isCurrent() || !isPreferenceId(guildId)) return false;
+            if (!isCurrent() || !isNonblankId(guildId)) return false;
             const latest = this.readGuildPreferences();
             if (!isCurrent()) return false;
             const raw = latest && (Object.hasOwn(latest, guildId) ? latest[guildId] : {});
@@ -3929,7 +3972,7 @@ class BomzhikhiPanel {
             typeof value === "boolean" && (key === "roleFilterEnabled" ? raw[key] !== false : raw[key] === true) !== value
                 ? {[key]: value} : undefined);
         const setNamedExclusion = (field, id, name, excluded) => update(raw => {
-            if (!isPreferenceId(id) || typeof excluded !== "boolean") return;
+            if (!isNonblankId(id) || typeof excluded !== "boolean") return;
             const names = raw[field] === undefined ? {} : raw[field];
             if (!isPreferenceRecord(names)) return null;
             if (excluded) {
@@ -3987,9 +4030,9 @@ class BomzhikhiPanel {
             onTrack: ({id, name}) => this.updateTrackedUsers(id, name, isCurrent),
             onTrackByQuery: typeof this.adapter?.resolveTrackingUser === "function" ? query => this.trackUserByQuery(query, userId, samePanel) : undefined,
             onUntrack: id => this.updateTrackedUsers(id, undefined, isCurrent),
-            expandRoleMembersByDefault: readUiFlag(this.api.Data, "expandRoleMembersByDefault"),
-            compactRows: readUiFlag(this.api.Data, "compactRows"),
-            autoRefreshChannels: refreshSeconds !== null && readUiFlag(this.api.Data, "autoRefreshChannels", true),
+            expandRoleMembersByDefault: readUiFlag(this.api, "expandRoleMembersByDefault"),
+            compactRows: readUiFlag(this.api, "compactRows"),
+            autoRefreshChannels: refreshSeconds !== null && readUiFlag(this.api, "autoRefreshChannels", true),
             channelRefreshSeconds: refreshSeconds,
             onChannelRefreshSeconds: seconds => {
                 if (!isCurrent()) return false;
@@ -4005,7 +4048,7 @@ class BomzhikhiPanel {
                     try { if (this.adapter?.hasRole(guildId, roleId) !== true) return false; }
                     catch { return false; } // An unavailable role source cannot confirm the old choice.
                 }
-                return update(raw => raw.roleFilterEnabled === false || (isPreferenceId(raw.roleId) ? raw.roleId : null) !== roleId
+                return update(raw => raw.roleFilterEnabled === false || (isNonblankId(raw.roleId) ? raw.roleId : null) !== roleId
                     ? {roleId, roleFilterEnabled: true} : undefined);
             },
             onRoleFilter: setFlag("roleFilterEnabled"),
@@ -4018,7 +4061,7 @@ class BomzhikhiPanel {
             onExclude: ({id, name}) => setNamedExclusion("excluded", id, name, true),
             onRestore: id => setNamedExclusion("excluded", id, null, false),
             onToggleFavorite: roleId => update(raw => {
-                if (!isPreferenceId(roleId)) return;
+                if (!isNonblankId(roleId)) return;
                 const ids = raw.favoriteRoleIds === undefined ? [] : raw.favoriteRoleIds;
                 if (!Array.isArray(ids)) return null;
                 const remove = displayed.favoriteRoleIds.includes(roleId);

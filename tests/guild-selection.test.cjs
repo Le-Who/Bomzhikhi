@@ -1,3 +1,4 @@
+const changeSource = require("../test-support/change-source.cjs");
 const {test} = require("node:test");
 const assert = require("node:assert/strict");
 const {readFileSync} = require("node:fs");
@@ -83,15 +84,15 @@ test("role count ordering keeps equal and unknown roles stable; unusable counts 
 });
 
 test("catalog failure is distinct from a known snapshot; same-data recovery notifies exactly once", async () => {
-    const listeners = new Set();
+    const listeners = changeSource();
     let unavailable = false, needsRetry = false, notices = 0;
     const store = {
         getGuilds() { if (unavailable) throw Error("synthetic read refusal"); return {a: guild("a")}; },
-        addChangeListener: f => listeners.add(f), removeChangeListener: f => listeners.delete(f)
+        ...listeners.store()
     };
     const adapter = make({Webpack:{getStore:n=>n==="GuildStore"?store:undefined,getByKeys:()=>undefined}});
     const stop = adapter.subscribeGuild(() => { notices++; needsRetry=false; }, () => needsRetry);
-    const event = async () => { for (const f of listeners) f(); await Promise.resolve(); };
+    const event = async () => { await listeners.emitThenTick(); };
     await event(); assert.equal(notices,0);
     unavailable=true; await event(); await event(); assert.equal(notices,1);
     unavailable=false; await event(); await event(); assert.equal(notices,2);
@@ -187,13 +188,13 @@ test("recovery chooses and lists from one snapshot; an unreadable reply is not a
 
 test("one ordinary event publishes one coherent catalog and retains no delivery after stop", async () => {
     let counts=0, nativeReads=0, source, next, notices=0;
-    const a={a:guild("a")}, b={b:guild("b")}, events=new Set(), frames=[];
+    const a={a:guild("a")}, b={b:guild("b")}, events=changeSource(), frames=[];
     source=a;
     const store={getGuilds(){counts++;const value=source;if(next){source=next;next=null;}return value;},
-        addChangeListener:f=>events.add(f),removeChangeListener:f=>events.delete(f)};
+        ...events.store()};
     const api=make({Webpack:{getStore:n=>n==="GuildStore"?store:n==="SelectedGuildStore"?{getGuildId:()=>{nativeReads++;return "a";}}:undefined,
         getByKeys:()=>undefined}});
-    const emit=async()=>{for(const cb of events)cb();await Promise.resolve()};
+    const emit=async()=>{await events.emitThenTick()};
     const stop=api.subscribeGuild(()=>{notices++;},undefined,frame=>frames.push(frame&&[frame.guildId,...frame.choices.map(g=>g.id)]));
     counts=nativeReads=0; next=b;
     await emit(); assert.equal(counts,1); assert.equal(nativeReads,1); assert.equal(frames.length,0,"unchanged sample does not mix the next one into its choices");
@@ -206,14 +207,14 @@ test("one ordinary event publishes one coherent catalog and retains no delivery 
 
 test("a second outage after a manual recovery is not suppressed by the earlier failed event", async () => {
     let readable=true, showingFailure=false;
-    const handlers=new Set(), deliveries=[], cyclic={};cyclic.self=cyclic;
+    const handlers=changeSource(), deliveries=[], cyclic={};cyclic.self=cyclic;
     const store={getGuilds(){if(!readable)throw Error("unavailable");return {a:{...guild("a"), icon:9n, acronym:cyclic}};},
-        addChangeListener:f=>handlers.add(f),removeChangeListener:f=>handlers.delete(f)};
+        ...handlers.store()};
     const adapter=make({Webpack:{getStore:n=>n==="GuildStore"?store:undefined,getByKeys:()=>undefined}});
     const stop=adapter.subscribeGuild(()=>assert.fail("unexpected separate account signal"),()=>showingFailure,snapshot=>{
         showingFailure=!snapshot; deliveries.push(snapshot?.guildId ?? null);
     });
-    const event=async()=>{for(const fn of handlers)fn();await Promise.resolve()};
+    const event=async()=>{await handlers.emitThenTick()};
     readable=false;await event();await event();
     assert.deepEqual(deliveries,[null]);
     readable=true;const restored=adapter.getGuildSnapshot();showingFailure=false;
@@ -268,12 +269,12 @@ test("a refusing source cannot leave later independent listeners active after st
 });
 
 test("role subscriptions read only their own selected catalogue and clear a retired catalogue once", async t => {
-    let active="a",version=0;const reads=[],calls=[],listeners=new Set;
+    let active="a",version=0;const reads=[],calls=[],listeners=changeSource();
     const data={SelectedGuildStore:{getGuildId:()=>active},GuildRoleStore:{
         getSortedRoles:id=>{reads.push(id);return [{id:id+"r",name:id+version}]},
-        addChangeListener:f=>listeners.add(f),removeChangeListener:f=>listeners.delete(f)}};
+        ...listeners.store()}};
     const client=make({Webpack:{getStore:id=>data[id],getByKeys:()=>undefined}});
-    const take=()=>[reads.splice(0),calls.splice(0)], fire=()=>listeners.forEach(f=>f());
+    const take=()=>[reads.splice(0),calls.splice(0)], fire=()=>listeners.emit();
     const sub=(id,previous)=>{const done=client.subscribeRoles(()=>calls.push(id),previous,id);t.after(done);return done;};
     const known=JSON.stringify(client.getRoles("a"));reads.length=0;
     const offA=sub("a",known),offB=sub("b","[]");assert.deepEqual(take(),[["a"],[]]);

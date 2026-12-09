@@ -6,7 +6,7 @@ const {join} = require('node:path');
 const {runInNewContext} = require('node:vm');
 const path = join(__dirname, '..', 'Bomzhikhi.plugin.js');
 const make = runInNewContext(readFileSync(path,'utf8') + '\n;createDiscordAdapter', {module:{exports:{}}});
-function fixture() {
+function fixture(action = () => {}, allowed = () => true) {
   const f = {states:{},roles:{},rows:[],channels:new Map(),counts:{},current:null,canView:true,canConnect:true,canMove:false};
   f.voice = {id:'voice',guild_id:'g',type:2,name:'Voice',userLimit:2,parent_id:'cat'};
   f.cat = {id:'cat',guild_id:'g',type:4,name:'Category'};
@@ -20,9 +20,9 @@ function fixture() {
     VoiceStateStore:{getVoiceStatesForChannel:id=>{f.reads++;return f.states;}},
     UserStore:{getCurrentUser:()=>({id:'self'})},
     GuildMemberStore:{getMember:(_,id)=>{f.memberReads++;return {nick:id,roles:f.roles[id]?['r']:[]}}},
-    PermissionStore:{can:(perm,ch)=>{const key=String(perm);if(key==='1048576') f.connectReads++;return ({1024:ch.visible===false?false:f.canView,1048576:f.canConnect,16777216:f.canMove})[key]}}
+    PermissionStore:{can:(perm,ch)=>{const key=String(perm);if(key==='1048576') f.connectReads++;return ({1024:ch.visible===false||!allowed(ch.id)?false:f.canView,1048576:f.canConnect,16777216:f.canMove})[key]}}
   };
-  f.reads=0;f.memberReads=0;f.connectReads=0;f.api=make({Webpack:{getStore:name=>stores[name],getByKeys:()=>({handleVoiceConnect(){}})}});
+  f.reads=0;f.memberReads=0;f.connectReads=0;f.api=make({Webpack:{getStore:name=>stores[name],getByKeys:()=>({handleVoiceConnect(){action('join')},transitionTo(){action('open')}})}});
   return f;
 }
 const mask=(id,n)=>({userId:id,selfVideo:!!(n&2),selfStream:!!(n&4)});
@@ -121,4 +121,71 @@ test('empty rooms cannot match people; connected rooms and joinable-only mode ke
  }
  f.current=null;f.canView=false;f.reads=0;
  assert.equal(f.api.getChannels('g','r',null,null,{}).length,0);assert.equal(f.reads,0);
+});
+
+test('ordinary results reject unaddressable rooms without looking them up or consuming their state',()=>{
+ const f=fixture(), a={...f.voice,id:'A/1'}, b={...f.voice,id:' B '}, hidden={...f.voice,id:'hide',visible:false};
+ const bad=[null,undefined,'','  ',3,{}], malformed=bad.map(id=>({...f.voice,id}));
+ const lookups=[], cached=f.channels.get.bind(f.channels); f.channels.get=id=>(lookups.push(id),cached(id));
+ for(const ch of [a,b,hidden,...malformed]) f.channels.set(ch.id,ch);
+ const rows=()=>f.api.getChannels('g',null,null,null,{joinableOnly:true});
+ const keys=xs=>Array.from(xs,x=>[x.id,x.connected]);
+ for(const selected of bad){
+   f.current=selected; f.rows=[a,...malformed,b,hidden]; f.reads=0; lookups.length=0;
+   assert.deepEqual(keys(rows()),[['A/1',false],[' B ',false]]);assert.equal(f.reads,2);
+   assert.ok(!lookups.some(id=>bad.includes(id)),'no selected or row lookup using a malformed ID');
+ }
+ f.current=' B ';f.rows=[a,b,b];f.reads=0;const saved=rows();assert.equal(f.reads,2);
+ // The exact current key, including spaces, is not the other valid opaque key 'B'.
+ const twin={...b,id:'B'};f.channels.set(twin.id,twin);f.rows=[a,twin,b,b];
+ assert.deepEqual(keys(rows()),[[' B ',true],['A/1',false],['B',false]]);
+ f.current=null;assert.deepEqual(keys(rows()),[['A/1',false],['B',false],[' B ',false]]);
+ // A store keyed by the selected ID may transiently return some other room, even one not listed.
+ f.current=a.id;f.rows=[b,a];f.channels.set(a.id,twin);
+ assert.deepEqual(keys(rows()),[['A/1',true],[' B ',false]]); // use A from the valid listing; never insert the wrong B.
+ f.rows=[b];assert.deepEqual(keys(rows()),[[' B ',false]]);
+ f.rows=[b,twin,a];assert.deepEqual(keys(rows()),[['A/1',true],[' B ',false],['B',false]]);
+ f.current=null;
+ assert.deepEqual(keys(saved),[[' B ',true],['A/1',false]]);
+ f.channels.set(a.id,{...a,visible:false});lookups.length=0;
+ assert.deepEqual(keys(f.api.keepVisibleChannels('g',[...malformed,...saved])),[[' B ',true]]);
+ assert.ok(!lookups.some(id=>bad.includes(id)),'a paused malformed row must not trigger an address lookup');
+ f.channels.set(b.id,{...b,id:'other'});assert.deepEqual(keys(f.api.keepVisibleChannels('g',saved)),[]);
+ f.current=null;f.rows=malformed;f.reads=0;assert.deepEqual(keys(rows()),[]);assert.equal(f.reads,0);
+});
+
+test('ordinary presentation remains addressable when a visible room or category label is temporarily malformed',()=>{
+ const f=fixture(), a={...f.voice,id:'one1234',name:''}, b={...f.voice,id:'two1234',name:'\u200B'};
+ f.rows=[a,b];for(const c of f.rows) f.channels.set(c.id,c);
+ const get=()=>f.api.getChannels('g',null,null,null,{joinableOnly:true});
+ for(const invalid of [undefined,null,'',' \t','\u200B',{},17n]){
+   a.name=f.cat.name=invalid;const rows=get();
+   assert.deepEqual(Array.from(rows,x=>[x.id,x.name,x.category]),
+     [['one1234','Название недоступно · ID one1234',null],['two1234','Название недоступно · ID two1234',null]]);
+   assert.doesNotThrow(()=>JSON.stringify(rows));assert.equal(a.name,invalid);
+ }
+ a.name='  🪶 Берёза  ';b.name='Вернулась';f.cat.name='Группа';const before=get();
+ assert.deepEqual(Array.from(before,x=>x.name),['  🪶 Берёза  ','Вернулась']);
+ f.cat.name={temporary:true};const paused=f.api.keepVisibleChannels('g',before);
+ assert.deepEqual(Array.from(paused,x=>[x.name,x.category]),[['  🪶 Берёза  ',null],['Вернулась',null]]);
+ f.cat.name='Новая группа';assert.deepEqual(Array.from(f.api.keepVisibleChannels('g',paused),x=>x.category),['Новая группа','Новая группа']);
+});
+
+test('ordinary actions require a fresh exact row, irrespective of labels or previous visibility',()=>{
+ const denied=new Set(), calls=[], f=fixture(type=>calls.push(type),id=>!denied.has(id));
+ const a={...f.voice,id:'a',name:'Одинаковое'}, b={...a,id:'b'};
+ const rows=()=>f.api.getChannels('g',null,null,null,{joinableOnly:true}), ids=xs=>Array.from(xs,r=>r.id);
+ const act=id=>[f.api.openChannelOnServer('g',id),f.api.join('g',id,null,null,null,{joinableOnly:true})];
+ f.rows=[a,b];f.channels.set(a.id,a);f.channels.set(b.id,b);
+ const saved=rows();assert.deepEqual(ids(saved),['a','b']);assert.deepEqual(act(a.id),[true,true]);
+ for(const scenario of ['removed','denied']){
+   f.rows=scenario==='removed'?[b]:[a,b];if(scenario==='denied')denied.add(a.id);
+   f.channels.set(a.id,b);f.current=a.id;
+   assert.deepEqual(ids(rows()),['b']);assert.deepEqual(ids(f.api.keepVisibleChannels('g',saved)),['b']);
+   f.current=null;calls.length=0;const reads=f.reads;
+   assert.deepEqual(act(saved[0].id),[false,false]);assert.deepEqual(calls,[]);assert.equal(f.reads,reads);
+   assert.deepEqual(act(b.id),[true,true]);assert.deepEqual(calls,['open','join']);
+ }
+ f.channels.set(a.id,a);calls.length=0;assert.deepEqual(act(a.id),[false,false]);assert.deepEqual(calls,[]);
+ denied.clear();assert.deepEqual(act(a.id),[true,true]);assert.deepEqual(calls,['open','join']);
 });

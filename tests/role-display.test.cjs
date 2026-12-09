@@ -1,3 +1,4 @@
+const changeSource = require("../test-support/change-source.cjs");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -33,6 +34,11 @@ function openRolePicker(selectedId) {
             hasClass(node, "bomzhikhi-role-option") && node.props.title === `ID: ${id}`),
         favorites: find(panel, node => node.props?.["aria-labelledby"] === "bomzhikhi-favorites-heading")
     };
+}
+
+async function expectChangeFrames(source, flushFrames, expected) {
+    await source.emitThenTick();
+    assert.equal(flushFrames(), expected);
 }
 
 function hasClass(node, value) {
@@ -146,8 +152,8 @@ test("voice channel rows show total occupancy, capacity, and store updates", asy
         blocked: ["matching"],
         moderator: ["matching"]
     };
-    const listeners = new Set();
-    const userListeners = new Set();
+    const listeners = changeSource();
+    const userListeners = changeSource();
     const usernames = {};
     const stores = {
         SelectedGuildStore: {getGuildId: () => "guild"},
@@ -159,8 +165,7 @@ test("voice channel rows show total occupancy, capacity, and store updates", asy
         ChannelStore: {getChannel: () => undefined},
         VoiceStateStore: {
             getVoiceStatesForChannel: id => activeUsers[id].map(userId => ({userId})),
-            addChangeListener: callback => listeners.add(callback),
-            removeChangeListener: callback => listeners.delete(callback)
+            ...listeners.store()
         },
         GuildMemberStore: {getMember: (_, id) => ({roles: id === "another-role" ? [] : ["1005"]})},
         PermissionStore: {can: (permission, channel) => {
@@ -171,8 +176,7 @@ test("voice channel rows show total occupancy, capacity, and store updates", asy
         UserStore: {
             getCurrentUser: () => ({id: "self"}),
             getUser: id => ({username: usernames[id] ?? id}),
-            addChangeListener: listener => userListeners.add(listener),
-            removeChangeListener: listener => userListeners.delete(listener)
+            ...userListeners.store()
         }
     };
     const preferences = {roleId: "1005", favoriteRoleIds: [], excluded: {excluded: "excluded"}, excludedCategories: {}};
@@ -197,12 +201,10 @@ test("voice channel rows show total occupancy, capacity, and store updates", asy
     assert.ok(action(row("moderator"), "Подключиться к каналу «Moderator»"));
 
     usernames.unrelated = "Someone else";
-    for (const notify of userListeners) notify();
-    await Promise.resolve();
+    await userListeners.emitThenTick();
     assert.equal(flushFrames(), 0);
     usernames.matching = "Updated name";
-    for (const notify of userListeners) notify();
-    await Promise.resolve();
+    await userListeners.emitThenTick();
     assert.equal(flushFrames(), 1);
     assert.equal(text(find(row("limited"), node => hasClass(node, "bomzhikhi-member-name"))), "Updated name");
 
@@ -218,7 +220,7 @@ test("voice channel rows show total occupancy, capacity, and store updates", asy
     };
     const writesBeforeBurst = stateWrites();
     for (let i = 0; i < 500; i++) {
-        for (const notify of listeners) notify();
+        listeners.emit();
     }
     await Promise.resolve();
     assert.equal(flushFrames(), 1);
@@ -227,8 +229,7 @@ test("voice channel rows show total occupancy, capacity, and store updates", asy
 
     activeUsers.limited = activeUsers.limited.filter(id => id !== "excluded");
     activeUsers.unlimited.push("excluded");
-    for (const notify of listeners) notify();
-    await Promise.resolve();
+    await listeners.emitThenTick();
     assert.equal(occupancy("limited"), "4/4");
     assert.equal(flushFrames(), 1);
     assert.equal(occupancy("limited"), "3/4");
@@ -262,15 +263,14 @@ function mountVoiceSearch(t, {
     const connection = {id: current.id, listed: [...(includeCurrent ? [current, other] : [other]), ...extra]};
     const occupants = {current: currentOccupants, other: otherOccupants, foreign: ["matching"],
         ...Object.fromEntries(additionalChannels.map(({id, occupants}) => [id, occupants]))};
-    const listeners = new Set();
+    const listeners = changeSource();
     const voiceCalls = [];
     const channels = new Map([current, other, category, foreign, ...extra].map(channel => [channel.id, channel]));
     const stores = {
         SelectedGuildStore: {getGuildId: () => "guild"},
         SelectedChannelStore: {
             getVoiceChannelId: () => connection.id,
-            addChangeListener: callback => listeners.add(callback),
-            removeChangeListener: callback => listeners.delete(callback)
+            ...listeners.store()
         },
         GuildRoleStore: {getSortedRoles: () => [{id: "guild", name: "@everyone"}, ...roles]},
         GuildChannelStore: {getChannels: () => ({VOCAL: connection.listed.map(channel => ({channel}))})},
@@ -279,8 +279,7 @@ function mountVoiceSearch(t, {
             getVoiceStatesForChannel: id => (occupants[id] ?? []).map(userId => ({
                 userId, selfVideo: cameraUsers.includes(userId), selfStream: streamUsers.includes(userId), ...voiceFlags[userId]
             })),
-            addChangeListener: callback => listeners.add(callback),
-            removeChangeListener: callback => listeners.delete(callback)
+            ...listeners.store()
         },
         GuildMemberStore: {getMember: (_, id) => uncachedMembers.includes(id) ? undefined :
             {roles: [membersWithOtherRole.includes(id) ? "1003" : "1005"]}},
@@ -321,11 +320,7 @@ function mountVoiceSearch(t, {
     flushFrames();
     return {
         adapter, current, other, foreign, connection, preferences, render, runLayoutEffects, voiceCalls, sortLabels,
-        async refresh() {
-            for (const notify of listeners) notify();
-            await Promise.resolve();
-            assert.equal(flushFrames(), 1);
-        }
+        refresh: () => expectChangeFrames(listeners, flushFrames, 1)
     };
 }
 
@@ -704,7 +699,7 @@ test("an empty pinned channel displays no percentage in perspective mode", t => 
 });
 
 test("the role picker keeps Discord order while counts load and sorts using one guild request", async t => {
-    const listeners = new Set();
+    const listeners = changeSource();
     const counts = {};
     let resolveRequest;
     let requests = 0;
@@ -724,8 +719,7 @@ test("the role picker keeps Discord order while counts load and sorts using one 
         GuildRoleMemberCountStore: {
             getRoleMemberCount() { countReads++; return counts; },
             shouldFetch: () => !Object.hasOwn(counts, "1001"),
-            addChangeListener: callback => listeners.add(callback),
-            removeChangeListener: callback => listeners.delete(callback)
+            ...listeners.store()
         }
     };
     const preferences = {roleId: "1005", favoriteRoleIds: ["1004", "1006"], excluded: {}, excludedCategories: {}};
@@ -734,7 +728,7 @@ test("the role picker keeps Discord order while counts load and sorts using one 
         requests++;
         await request;
         Object.assign(counts, {"1001": 4, "1003": 50, "1006": 0});
-        for (const notify of listeners) notify();
+        listeners.emit();
     });
     find(render(), node => hasClass(node, "bomzhikhi-role-button")).props.onClick();
     render();
@@ -887,15 +881,12 @@ test("camera and free-slot sorting put joinable rooms first and filter out unava
 
 test("tracked names survive leaving voice or losing server/channel visibility", async t => {
     const id = "1152889909363875900";
-    const listeners = new Set();
+    const listeners = changeSource();
     let underTest = {channelId: "voice"};
     let allowed = true;
     let guildPresent = true;
     let queries = 0;
-    const subscriptions = {
-        addChangeListener: listener => listeners.add(listener),
-        removeChangeListener: listener => listeners.delete(listener)
-    };
+    const subscriptions = listeners.store();
     const channels = {
         voice: {id: "voice", name: "Green room", type: 2, guild_id: "second"},
         stage: {id: "stage", name: "Stage", type: 13, guild_id: "second"},
@@ -929,11 +920,7 @@ test("tracked names survive leaving voice or losing server/channel visibility", 
     assert.match(text(watched()), /Current nameSecond server \/ Green room/);
     assert.equal(findAll(watched(), node => node.type === "a").length, 2);
 
-    const refresh = async () => {
-        for (const notify of listeners) notify();
-        await Promise.resolve();
-        assert.equal(flushFrames(), 1);
-    };
+    const refresh = () => expectChangeFrames(listeners, flushFrames, 1);
     for (const state of [{channelId: "dm"}, {channelId: "voice", discoverable: false}, undefined]) {
         underTest = state;
         await refresh();
@@ -1238,12 +1225,8 @@ test("pausing channel refresh keeps rows and rosters in place while tracking sta
     const occupants = {Alpha: ["tracked"], Beta: ["one", "two"], Gamma: []};
     const muted = new Set(["tracked"]);
     const hidden = new Set();
-    const voiceSubscriptions = new Set();
-    const accessSubscriptions = new Set();
-    const observable = subscriptions => ({
-        addChangeListener: listener => subscriptions.add(listener),
-        removeChangeListener: listener => subscriptions.delete(listener)
-    });
+    const voiceSubscriptions = changeSource();
+    const accessSubscriptions = changeSource();
     const voiceCalls = [];
     let reads = 0;
     const stores = {
@@ -1251,10 +1234,10 @@ test("pausing channel refresh keeps rows and rosters in place while tracking sta
         SelectedChannelStore: {getVoiceChannelId: () => null},
         GuildStore: {getGuild: () => ({name: "Server"})},
         GuildRoleStore: {getSortedRoles: () => roles},
-        GuildChannelStore: {...observable(accessSubscriptions), getChannels: () => ({VOCAL: [...channels.values()].map(channel => ({channel}))})},
-        ChannelStore: {...observable(accessSubscriptions), getChannel: id => channels.get(id)},
+        GuildChannelStore: {...accessSubscriptions.store(), getChannels: () => ({VOCAL: [...channels.values()].map(channel => ({channel}))})},
+        ChannelStore: {...accessSubscriptions.store(), getChannel: id => channels.get(id)},
         VoiceStateStore: {
-            ...observable(voiceSubscriptions),
+            ...voiceSubscriptions.store(),
             getVoiceStatesForChannel: id => {
                 reads++;
                 return (occupants[id] ?? []).map(userId => ({userId, selfMute: muted.has(userId)}));
@@ -1264,7 +1247,7 @@ test("pausing channel refresh keeps rows and rosters in place while tracking sta
                 return channelId ? {channelId} : null;
             }
         },
-        PermissionStore: {...observable(accessSubscriptions), can: (permission, channel) =>
+        PermissionStore: {...accessSubscriptions.store(), can: (permission, channel) =>
             permission !== (1n << 10n) || !hidden.has(channel.id)},
         GuildMemberStore: {getMember: () => ({roles: ["1005"]})},
         UserStore: {getCurrentUser: () => ({id: "self"}), getUser: id => ({username: id})}
@@ -1288,11 +1271,7 @@ test("pausing channel refresh keeps rows and rosters in place while tracking sta
         cleanups = runEffects();
         flushFrames();
     };
-    const change = async (subscriptions, frames) => {
-        for (const notify of subscriptions) notify();
-        await Promise.resolve();
-        assert.equal(flushFrames(), frames);
-    };
+    const change = (subscriptions, frames) => expectChangeFrames(subscriptions, flushFrames, frames);
     const toggle = () => find(render(), node => hasClass(node, "bomzhikhi-list-auto-refresh")).children[0];
     const selectTab = label => find(render(), node => node.type === "button" &&
         Object.hasOwn(node.props, "aria-pressed") && text(node) === label).props.onClick();
@@ -1425,12 +1404,8 @@ test("an ordinary list subscription does not dispatch already-current state on m
 
 test("timed channel refresh coalesces events, keeps access live and cancels scheduled reads", async t => {
     const channel = {id: "voice", name: "Voice", guild_id: "guild", type: 2};
-    const voice = new Set();
-    const access = new Set();
-    const subscribe = listeners => ({
-        addChangeListener: listener => listeners.add(listener),
-        removeChangeListener: listener => listeners.delete(listener)
-    });
+    const voice = changeSource();
+    const access = changeSource();
     let occupants = ["one"];
     let allowed = true;
     let reads = 0;
@@ -1440,10 +1415,10 @@ test("timed channel refresh coalesces events, keeps access live and cancels sche
         GuildRoleStore: {getSortedRoles: () => roles},
         GuildChannelStore: {getChannels: () => ({VOCAL: [{channel}]})},
         ChannelStore: {getChannel: () => channel},
-        PermissionStore: {...subscribe(access), can: () => allowed},
+        PermissionStore: {...access.store(), can: () => allowed},
         UserStore: {getCurrentUser: () => ({id: "self"}), getUser: id => ({username: id})},
         GuildMemberStore: {getMember: () => ({roles: ["1005"]})},
-        VoiceStateStore: {...subscribe(voice), getVoiceStatesForChannel: () => {
+        VoiceStateStore: {...voice.store(), getVoiceStatesForChannel: () => {
             reads++;
             return occupants.map(userId => ({userId}));
         }}
@@ -1465,8 +1440,7 @@ test("timed channel refresh coalesces events, keeps access live and cancels sche
         flushFrames();
     };
     const emit = async (listeners = voice) => {
-        for (const notify of listeners) notify();
-        await Promise.resolve();
+        await listeners.emitThenTick();
     };
     const counts = () => findAll(render(), node => node.props?.["data-kind"] === "role").map(text);
     const toggle = enabled => find(render(), node => hasClass(node, "bomzhikhi-list-auto-refresh"))
@@ -1619,16 +1593,12 @@ test("browsing another server keeps Discord navigation unchanged and verifies me
     let allowConnect = true;
     const requests = [];
     const nextView = [];
-    const membershipListeners = new Set();
-    const nativeListeners = new Set();
-    const observe = listeners => ({
-        addChangeListener: callback => listeners.add(callback),
-        removeChangeListener: callback => listeners.delete(callback)
-    });
+    const membershipListeners = changeSource();
+    const nativeListeners = changeSource();
     const stores = {
-        SelectedGuildStore: {...observe(nativeListeners), getGuildId: () => nativeGuildId},
+        SelectedGuildStore: {...nativeListeners.store(), getGuildId: () => nativeGuildId},
         SelectedChannelStore: {getVoiceChannelId: () => "firstVoice"},
-        GuildStore: {...observe(membershipListeners), getGuilds: () => available},
+        GuildStore: {...membershipListeners.store(), getGuilds: () => available},
         ChannelStore: {getChannel: id => channels[id]},
         GuildChannelStore: {getChannels: id => ({
             VOCAL: Object.values(channels).filter(channel => channel.guild_id === id).map(channel => ({channel}))
@@ -1668,8 +1638,7 @@ test("browsing another server keeps Discord navigation unchanged and verifies me
 
     const unsubscribe = adapter.subscribeGuild(() => nextView.push(adapter.getGuildId()));
     nativeGuildId = "third";
-    for (const notify of nativeListeners) notify();
-    await Promise.resolve();
+    await nativeListeners.emitThenTick();
     assert.equal(adapter.getGuildId(), "second");
     const savedMembership = {...available};
     for (const id of Object.keys(available)) delete available[id];
@@ -1677,8 +1646,7 @@ test("browsing another server keeps Discord navigation unchanged and verifies me
     Object.assign(available, savedMembership);
     assert.equal(adapter.getGuildId(), "second", "temporary empty membership preserves the manual selection");
     delete available.second;
-    for (const notify of membershipListeners) notify();
-    await Promise.resolve();
+    await membershipListeners.emitThenTick();
     assert.deepEqual(nextView, ["second", "third"]);
     assert.equal(adapter.join("second", "secondVoice", "role:second", ids, ids), false);
     assert.equal(adapter.browseGuild("second"), false);
@@ -1717,14 +1685,13 @@ test("opening the role picker reveals its selected favorite once and respects su
     const favoriteRoles = Array.from({length: 25}, (_, index) => ({id: String(2000 + index), name: `Роль ${index}`}));
     const selected = favoriteRoles.at(-1).id;
     let counts = {};
-    const listeners = new Set();
+    const listeners = changeSource();
     const stores = {
         SelectedGuildStore: {getGuildId: () => "guild"},
         GuildRoleStore: {getSortedRoles: () => [...favoriteRoles, ...roles]},
         GuildRoleMemberCountStore: {
             getRoleMemberCount: () => counts,
-            addChangeListener: callback => listeners.add(callback),
-            removeChangeListener: callback => listeners.delete(callback)
+            ...listeners.store()
         }
     };
     const preferences = {roleId: selected, favoriteRoleIds: favoriteRoles.map(role => role.id), excluded: {}, excludedCategories: {}};
@@ -1761,11 +1728,7 @@ test("opening the role picker reveals its selected favorite once and respects su
     layout();
     assert.equal(geometryReads, 1, "unchanged order does not remeasure the selected role");
 
-    const notify = async () => {
-        for (const listener of listeners) listener();
-        await Promise.resolve();
-        assert.equal(flushFrames(), 1);
-    };
+    const notify = () => expectChangeFrames(listeners, flushFrames, 1);
     counts = {[selected]: 25};
     await notify();
     const roleScroll = layout();
@@ -1789,7 +1752,7 @@ test("the guild picker follows Discord's sidebar order within favorites and sear
     };
     let flatIds = ["middle", "last", "favorite", "outside", "last", "offline"];
     const folders = [{guildIds: ["favorite", "middle"]}, {guildIds: ["last"]}];
-    const listeners = new Set();
+    const listeners = changeSource();
     const preferences = {roleId: null, favoriteRoleIds: [], excluded: {}, excludedCategories: {}};
     const handlers = {
         favoriteGuildIds: ["favorite", "last", "outside"],
@@ -1805,8 +1768,7 @@ test("the guild picker follows Discord's sidebar order within favorites and sear
         SortedGuildStore: {
             getFlattenedGuildIds: () => flatIds,
             getGuildFolders: () => folders,
-            addChangeListener: listener => listeners.add(listener),
-            removeChangeListener: listener => listeners.delete(listener)
+            ...listeners.store()
         }
     };
     const {adapter, render} = mountPanel(stores, preferences, undefined, handlers);
@@ -1831,17 +1793,14 @@ test("the guild picker follows Discord's sidebar order within favorites and sear
     search().props.onChange({target: {value: "a"}});
     assert.deepEqual(ordered(), ["Beta", "Yankee", "Alpha"]);
 
-    for (const notify of listeners) notify();
-    await Promise.resolve();
+    await listeners.emitThenTick();
     assert.equal(guildUpdates, 0);
 
     flatIds = undefined;
-    for (const notify of listeners) notify();
-    await Promise.resolve();
+    await listeners.emitThenTick();
     assert.deepEqual(ordered(), ["Yankee", "Beta", "Alpha"]);
     delete available.favorite;
-    for (const notify of listeners) notify();
-    await Promise.resolve();
+    await listeners.emitThenTick();
     assert.deepEqual(ordered(), ["Beta", "Alpha"]);
 });
 
@@ -2314,7 +2273,7 @@ test("a deferred native dialog reports a refusal only for the current ordinary a
 
 test("profile cache updates only refresh tracking when a watched display name changes", async t => {
     const id = "1152889909363875900";
-    const userListeners = new Set();
+    const userListeners = changeSource();
     let cachedUser = {username: "Участник"};
     let indexReads = 0;
     const stores = {
@@ -2323,15 +2282,12 @@ test("profile cache updates only refresh tracking when a watched display name ch
         UserStore: {
             getCurrentUser: () => ({id: "self"}),
             getUser: key => key === id ? cachedUser : null,
-            addChangeListener: listener => userListeners.add(listener),
-            removeChangeListener: listener => userListeners.delete(listener)
+            ...userListeners.store()
         },
         VoiceStateStore: {getAllVoiceStates: () => (++indexReads, {})}
     };
     const preferences = {roleId: null, favoriteRoleIds: [], excluded: {}, excludedCategories: {}};
-    const emitProfileUpdate = () => {
-        for (const notify of userListeners) notify();
-    };
+    const emitProfileUpdate = userListeners.emit;
     const {render, runEffects, flushFrames} = mountPanel(
         stores, preferences, {openUserProfileModal: emitProfileUpdate},
         {activeView: "tracked", trackedUsers: {[id]: "Участник"}}
@@ -2653,13 +2609,12 @@ function toggleExclusionDetails(render, name, open) {
 test("category labels follow in-place store edits, checkbox changes and lost access; closed filters never read categories", async () => {
     const records = ["Берёза", "Берёза".normalize("NFD"), "Ель"].map((name,i) =>
         ({id: String(8001+i), type: 4, guild_id: "guild", name}));
-    const entries=records.map(channel=>({channel})); const listeners=new Set(), denied=new Set();
+    const entries=records.map(channel=>({channel})); const listeners=changeSource(), denied=new Set();
     const prefs={roleId:null,favoriteRoleIds:[],excluded:{},excludedCategories:{}};
     const calls=[], handlers={onSetCategoryExcluded:(category,value)=>calls.push([category.id,category.name,value])};
     const {adapter,render,runEffects,flushFrames}=mountPanel({
         SelectedGuildStore:{getGuildId:()=>"guild"},GuildChannelStore:{getChannels:()=>({4:entries})},
-        PermissionStore:{can:(_,channel)=>!denied.has(channel.id), addChangeListener:cb=>listeners.add(cb),
-            removeChangeListener:cb=>listeners.delete(cb)}
+        PermissionStore:{can:(_,channel)=>!denied.has(channel.id), ...listeners.store()}
     },prefs,undefined,handlers);
     let reads=0;const read=adapter.getCategories;adapter.getCategories=id=>{reads++;return read(id);};
     toggleExclusionDetails(render, "bomzhikhi-filters", true);
@@ -2681,7 +2636,7 @@ test("category labels follow in-place store edits, checkbox changes and lost acc
         prefs.excludedCategories["8002"]=records[1].name;
         rows=options();assert.equal(checked(rows.get("8002")),true);
         records[0].name="Осина";denied.add("8002");entries.reverse();
-        for(const cb of listeners)cb();await Promise.resolve();assert.ok(flushFrames());
+        await listeners.emitThenTick();assert.ok(flushFrames());
         rows=options();assert.deepEqual([...rows.keys()],["8003","8001","8002"]);
         assert.deepEqual([...rows.values()].map(showsId),[false,false,false]);
         const unavailable=rows.get("8002");assert.match(text(unavailable),/Недоступна/);assert.ok(checked(unavailable));
@@ -2694,9 +2649,9 @@ test("category labels follow in-place store edits, checkbox changes and lost acc
 
 test("role changed between render and subscription is shown without waiting for another edit", async () => {
     let name = "Before";
-    const listeners = new Set();
+    const listeners = changeSource();
     const roleStore = {getSortedRoles: () => [{id: "r", name}],
-        addChangeListener: fn => listeners.add(fn), removeChangeListener: fn => listeners.delete(fn)};
+        ...listeners.store()};
     const {render, runEffects, flushFrames} = mountPanel(
         {SelectedGuildStore: {getGuildId: () => "guild"}, GuildRoleStore: roleStore},
         {roleId: "r", favoriteRoleIds: [], excluded: {}, excludedCategories: {}});
@@ -2704,12 +2659,11 @@ test("role changed between render and subscription is shown without waiting for 
     assert.equal(selectedName(), "Before");
     name = "After";
     const cleanup = runEffects();
-    listeners.forEach(fn => fn()); // same new payload, already observed while subscribing
+    listeners.emit(); // same new payload, already observed while subscribing
     await Promise.resolve();
     assert.equal(flushFrames(), 1);
     assert.equal(selectedName(), "After");
-    listeners.forEach(fn => fn());
-    await Promise.resolve();
+    await listeners.emitThenTick();
     assert.equal(flushFrames(), 0);
     cleanup.forEach(stop => stop?.());
 });
@@ -2789,11 +2743,11 @@ test("category changed before the filter subscribed is corrected, but unchanged 
 
 test("collapsing outer exclusions pauses category reads; reopening preserves disclosure and shows current choices", async () => {
     let name = "Original";
-    const listeners = new Set();
+    const listeners = changeSource();
     const {adapter, render, runEffects, flushFrames} = mountPanel({
         SelectedGuildStore: {getGuildId: () => "guild"},
         GuildChannelStore: {getChannels: () => ({4: [{channel: {id: "4", type: 4, name, guild_id: "guild"}}]})},
-        PermissionStore: {can: () => true, addChangeListener: cb => listeners.add(cb), removeChangeListener: cb => listeners.delete(cb)}
+        PermissionStore: {can: () => true, ...listeners.store()}
     }, {favoriteRoleIds: [], excluded: {}, excludedCategories: {}});
     let reads = 0;
     const get = adapter.getCategories;
@@ -2811,8 +2765,7 @@ test("collapsing outer exclusions pauses category reads; reopening preserves dis
     const previous = reads;
     try {
         for (let i = 0; i < 8; i++) {
-            listeners.forEach(listener => listener());
-            await Promise.resolve();
+            await listeners.emitThenTick();
             flushFrames();
         }
         assert.equal(reads, previous, "events while the outer group is collapsed must not scan categories");
@@ -3005,10 +2958,9 @@ test("a server star follows a successful reorder without reclaiming focus from a
 test("a paused ordinary panel drops its mounted snapshot on a notified identity change, including coalesced A-B-A", async () => {
     for (const ids of [["A","A"], ["B"], [null], ["B","A"]]) {
         let user = "A", paints = 0, unmounts = 0;
-        const listeners = new Set();
+        const listeners = changeSource();
         const {adapter} = mountPanel({SelectedGuildStore: {getGuildId: () => "guild"}, UserStore: {
-            getCurrentUser: () => user && {id:user}, addChangeListener: f => listeners.add(f),
-            removeChangeListener: f => listeners.delete(f)
+            getCurrentUser: () => user && {id:user}, ...listeners.store()
         }}, {favoriteRoleIds: [], excluded: {}, excludedCategories: {}});
         const Plugin = vm.runInNewContext(fs.readFileSync(filename, "utf8") + "\nmodule.exports", {module:{}});
         const plugin = Object.assign(new Plugin(), {adapter, guildId: "guild", activeView:"channels", preferences: {},
@@ -3017,7 +2969,7 @@ test("a paused ordinary panel drops its mounted snapshot on a notified identity 
         const stop = adapter.subscribeGuild(() => plugin.updateGuild());
         try {
             plugin.renderPanel();
-            for (const id of ids) { user = id; listeners.forEach(f => f()); }
+            for (const id of ids) { user = id; listeners.emit(); }
             await Promise.resolve();
             assert.equal(unmounts, Number(ids.includes(null)||ids.includes("B")));
             assert.equal(paints,1,"no automatic replacement or old-account repaint");
@@ -3054,7 +3006,7 @@ test("failed ordinary manual refresh replaces old success without a hidden retry
 });
 
 test("role source failures disable only the picker and recover by notification or manual refresh", async t => {
-    const listeners = new Set();
+    const listeners = changeSource();
     let phase = "throw";
     const native = [{id:"1", name:"Альфа"}, {id:"2", name:"Бета"}];
     const stores = {
@@ -3064,14 +3016,14 @@ test("role source failures disable only the picker and recover by notification o
                 if (phase === "throw") throw Error("private test detail");
                 return phase === "ready" ? native : phase === "empty" ? [] : undefined;
             },
-            addChangeListener: fn => listeners.add(fn), removeChangeListener: fn => listeners.delete(fn)
+            ...listeners.store()
         }
     };
     const saved = {roleId:"2", favoriteRoleIds:[], excluded:{}, excludedCategories:{}};
     const p = mountPanel(stores, saved), draw = p.render, byClass = c => find(draw(), n => hasClass(n,"bomzhikhi-"+c));
     const status = () => findAll(draw(), n => n.props?.role === "status").map(text)
         .filter(line => line.includes("Роли временно недоступны."));
-    const change = async value => {phase=value; for (const notify of listeners) notify(); await Promise.resolve(); p.flushFrames();};
+    const change = async value => {phase=value; await listeners.emitThenTick(); p.flushFrames();};
     const clean = p.runEffects(); t.after(() => clean.forEach(fn => fn?.()));
     assert.equal(byClass("role-button").props.disabled,true); assert.equal(status().length,1);
     assert.match(status()[0],/Обновить список каналов/); assert.doesNotMatch(text(draw()),/private test detail/);
@@ -3090,7 +3042,7 @@ test("role source failures disable only the picker and recover by notification o
 });
 
 test("a throwing optional count store keeps native picker order and later accepts fresh counts", async t => {
-    const listeners = new Set(), native=[{id:"1", name:"Альфа"}, {id:"2", name:"Бета"}];
+    const listeners = changeSource(), native=[{id:"1", name:"Альфа"}, {id:"2", name:"Бета"}];
     let phase = "throw", remoteLookups = 0;
     const p = mountPanel({
         SelectedGuildStore:{getGuildId:()=>"guild"}, GuildRoleStore:{getSortedRoles:()=>native},
@@ -3101,7 +3053,7 @@ test("a throwing optional count store keeps native picker order and later accept
                 return {1:0,2:9};
             },
             shouldFetch(){throw Error("counts not ready");},
-            addChangeListener:fn=>listeners.add(fn),removeChangeListener:fn=>listeners.delete(fn)
+            ...listeners.store()
         }
     }, {roleId:"2", favoriteRoleIds:[], excluded:{}, excludedCategories:{}}, undefined, {}, () => {remoteLookups++;});
     const order=()=>findAll(p.render(),n=>hasClass(n,"bomzhikhi-role-option")).map(n=>n.props.title);
@@ -3109,7 +3061,7 @@ test("a throwing optional count store keeps native picker order and later accept
     const clean=p.runEffects();t.after(()=>clean.forEach(fn=>fn?.()));
     await p.adapter.requestRoleMemberCounts("guild"); assert.equal(remoteLookups,0);
     for (const [mode,expected] of [["entry",["ID: 1","ID: 2"]],["ready",["ID: 2","ID: 1"]]]) {
-        phase=mode;for(const fn of listeners)fn();await Promise.resolve();p.flushFrames();assert.deepEqual(order(),expected);
+        phase=mode;await listeners.emitThenTick();p.flushFrames();assert.deepEqual(order(),expected);
     }
 });
 
@@ -3135,11 +3087,11 @@ test("the optional count predicate cannot admit a second request or release anot
 test("queued view work commits only while its original mount and observed session still own it", () => {
     for (const mode of ["current", "closed", "session-round-trip"]) {
         let current = "A", mounted = true, queued, samples = 0, steps = 0, identityReads = 0;
-        const listeners = new Set();
+        const listeners = changeSource();
         const props = {activeView: "channels", trackedUsers: {item: "Fixture"}, isRoomPanelCurrent: () => mounted};
         const f = mountPanel({UserStore: {
             getCurrentUser: () => (++identityReads, {id: current}),
-            addChangeListener: cb => listeners.add(cb), removeChangeListener: cb => listeners.delete(cb)
+            ...listeners.store()
         }}, {excluded: {}, excludedCategories: {}, favoriteRoleIds: []}, null, props);
         const stop = f.adapter.subscribeGuild(() => {});
         f.adapter.getTrackingSnapshot = () => (++samples, {entries: [], guildCount: 0});
@@ -3152,7 +3104,7 @@ test("queued view work commits only while its original mount and observed sessio
         if (mode === "closed") mounted = false;
         if (mode === "session-round-trip") for (const id of ["B", "A"]) {
             current = id;
-            for (const cb of listeners) cb();
+            listeners.emit();
         }
         samples = steps = identityReads = 0;
         const before = f.stateWrites();
@@ -3286,4 +3238,56 @@ test("an icon failure lasts for the unchanged asset, not a subsequent return to 
     for(const kind of kinds)assert.match(image(kind)?.props.src??"",/\/aa\.webp/);
     assert.equal(image(kinds[0]).props.alt,"");
     assert.equal(image(kinds[1]).props.alt,"Роль со значком");
+});
+
+test('a partially loaded category keeps the picker usable and does not write without a choice', () => {
+    const partial = {id:'a1234', name:{temporary:true}, guild_id:'guild', type:4};
+    const normal = {id:'b1234', name:'  Секция 🚀 ', guild_id:'guild', type:4};
+    const writes = [];
+    const {render} = mountPanel({SelectedGuildStore:{getGuildId:()=> 'guild'}, PermissionStore:{can:()=>true},
+        GuildChannelStore:{getChannels:()=>({4:[partial, normal].map(channel=>({channel}))})}},
+        {roleId:null,favoriteRoleIds:[],excluded:{},excludedCategories:{}}, undefined,
+        {onSetCategoryExcluded:(row,on)=>writes.push([row.id,row.name,on])});
+    toggleExclusionDetails(render, 'bomzhikhi-filters', true);
+    const open = value => toggleExclusionDetails(render, 'bomzhikhi-category-exclusions', value);
+    const options = () => findAll(render(), n=>hasClass(n, 'bomzhikhi-category-option'));
+    open(true);
+    let rows = options();
+    assert.deepEqual(rows.map(text), ['Категория без видимого названияa1234', 'Секция 🚀']);
+    assert.deepEqual(writes, []);
+    find(rows[1], n=>n.type==='input').props.onChange({target:{checked:true}});
+    open(false); partial.name='Вернулась'; open(true);
+    assert.equal(text(options()[0]), partial.name);
+    assert.deepEqual(writes, [[normal.id,normal.name,true]]);
+});
+
+test("same-name guild choices and their stars stay distinguishable without labeling unique names", () => {
+    const guild = (id, name) => ({id, name});
+    const a = guild("1000011234", "Йога Маяк"), b = guild("1000021234", "И\u0306ога\u00a0Маяк"), literal = guild("77","Йога  Маяк · …11234");
+    const choices = [a, b, literal], handlers = {guildChoices: choices, favoriteGuildIds: [b.id]};
+    const {render} = mountPanel({}, {roleId:null, favoriteRoleIds:[], excluded:{}, excludedCategories:{}}, undefined, handlers);
+    find(render(), n => hasClass(n, "bomzhikhi-guild-button")).props.onClick();
+    const labelRows = () => findAll(render(), n => hasClass(n, "bomzhikhi-guild-row")).map(row => {
+        const button = find(row, n => hasClass(n, "bomzhikhi-guild-option"));
+        const name = text(button.children.at(-1));
+        const star = find(row, n => n.props?.["data-guild-favorite-id"] !== undefined);
+        assert.equal(star.props["aria-label"], "Избранный сервер: " + name);
+        return [star.props["data-guild-favorite-id"], name];
+    });
+    const first = labelRows();
+    assert.deepEqual(first.map(([id])=>id), [b.id,a.id,literal.id]);
+    assert.equal(new Set(first.map(([,name])=>name.normalize("NFC").replace(/\p{White_Space}+/gu," "))).size, 3);
+    assert.equal(first[2][1], literal.name);
+    for (const [id,name] of first.slice(0,2)) {
+        assert.ok(name.includes(id.slice(-5)) && !name.includes(id));
+    }
+    const query = value => find(render(), n => n.props?.["aria-label"] === "Поиск сервера").props.onChange({target:{value}});
+    query("И\u0306ОГА"); assert.deepEqual(labelRows(), first);
+    query("11234"); assert.deepEqual(labelRows(), [[literal.id,literal.name]]); // search actual names, never generated tags
+    query("маяк"); assert.deepEqual(labelRows(), first);
+    query("");
+    choices.reverse(); handlers.favoriteGuildIds = [];
+    assert.deepEqual(labelRows(), [first[2],first[0],first[1]]);
+    a.name = "Новое";
+    assert.deepEqual(labelRows(), [[literal.id,literal.name],[b.id,b.name],[a.id,a.name]]);
 });

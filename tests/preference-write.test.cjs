@@ -415,3 +415,24 @@ test("malformed refresh policy stays paused until the user repairs the specific 
         assert.equal(c.props().channelRefreshSeconds, 0);
     }
 });
+
+test("a temporarily unavailable settings service does not hide the ordinary panel or overwrite its flags", () => {
+    const session = userSession(), {plugin, props} = session.open(), data = plugin.api.Data;
+    session.disk.set("compactRows", true);
+    session.disk.set("autoRefreshChannels", false);
+    plugin.getUpdateSettings = undefined; // This check is independent of the optional release controls.
+    let refused = true;
+    Object.defineProperty(plugin.api, "Data", {get() {
+        if (refused) throw Error("temporary settings service failure");
+        return data;
+    }});
+    const compact = () => plugin.getSettingsPanel().settings.find(setting => setting.id === "compactRows").value;
+    plugin.renderPanel();
+    assert.deepEqual([compact(), props().compactRows, props().autoRefreshChannels, props().channelRefreshSeconds],
+        [false, false, false, null]);
+    refused = false;
+    plugin.renderPanel();
+    assert.deepEqual([compact(), props().compactRows, props().autoRefreshChannels, props().channelRefreshSeconds],
+        [true, true, false, 0]);
+    assert.deepEqual(session.events, []);
+});

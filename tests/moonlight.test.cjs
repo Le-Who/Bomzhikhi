@@ -1,3 +1,4 @@
+const changeSource = require("../test-support/change-source.cjs");
 const assert = require("node:assert/strict");
 const {execFileSync} = require("node:child_process");
 const {readFileSync} = require("node:fs");
@@ -104,9 +105,8 @@ test("Moonlight loads the built extension, preserves its update setting and clea
     const room = {id: "room", guild_id: "1001", name: "Fixture room", type: 2};
     let canView = true, cameraA = false, reads = 0;
     function store(methods) {
-        const listeners = new Set();
-        return {...methods, addChangeListener: f => listeners.add(f), removeChangeListener: f => listeners.delete(f),
-            emit: () => listeners.forEach(f => f()), listenerCount: () => listeners.size};
+        const changes = changeSource();
+        return {...methods, ...changes.store(), emit: changes.emit, listenerCount: () => changes.size};
     }
     const stores = {
         SelectedChannelStore: {getVoiceChannelId: () => null},
