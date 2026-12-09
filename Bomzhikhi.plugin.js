@@ -710,11 +710,12 @@ function createDiscordAdapter(api) {
         return canJoin(channel, userLimit > 0 ? getVoiceOccupants(channelId).size : 0, userLimit);
     }
 
-    function connectToVoice(channel) {
+    function connectToVoice(channel, feedbackCurrent) {
         const request = voiceConnect.handleVoiceConnect({channel, connected: false});
         // The native confirmation promise can remain pending when its dialog is dismissed.
         Promise.resolve(request).catch((error) => {
             console.warn("[Bomzhikhi]", error);
+            if (feedbackCurrent && !feedbackCurrent()) return;
             api.UI?.showToast?.("Не удалось подключиться к голосовому каналу.", {type: "error"});
         });
         return request !== false;
@@ -993,7 +994,7 @@ function createDiscordAdapter(api) {
                 return false;
             }
         },
-        join(guildId, channelId, roleId, excludedIds, excludedCategoryIds, filters = {}) {
+        join(guildId, channelId, roleId, excludedIds, excludedCategoryIds, filters = {}, feedbackCurrent) {
             if (!guildId || guildId !== getGuildId()) return false;
             try {
                 const channel = channels?.getChannel?.(channelId);
@@ -1011,7 +1012,7 @@ function createDiscordAdapter(api) {
                         return false;
                     }
                 }
-                return connectToVoice(channel);
+                return connectToVoice(channel, feedbackCurrent);
             } catch {
                 return false;
             }
@@ -1805,7 +1806,13 @@ function createPanel(api, adapter, React = api.React) {
     const memberMedia = (type, label, source) => h("span", {
         "data-kind": type, "data-source": source, role: "img", "aria-label": label, title: label
     }, icon(type));
-    const renderMemberIdentity = ({id, name, self, camera, stream, mute, deaf}, contextGuildId, contextChannelId, canAct) =>
+    // A native dialog may never settle. Pending callbacks retain only the slot and token, not its old panel.
+    function beginFeedback(slot, inScope) {
+        const token = Symbol();
+        slot.current = {token, inScope};
+        return () => slot.current?.token === token && slot.current.inScope();
+    }
+    const renderMemberIdentity = ({id, name, self, camera, stream, mute, deaf}, contextGuildId, contextChannelId, canAct, profileFeedback) =>
         h("span", {className: "bomzhikhi-member-identity"},
         isDiscordUserId(id) ? h("button", {
             type: "button", className: "bomzhikhi-member-name bomzhikhi-member-open",
@@ -1814,15 +1821,16 @@ function createPanel(api, adapter, React = api.React) {
             onClick: async event => {
                 event.stopPropagation();
                 if (canAct && !canAct()) return;
+                const current = profileFeedback ? beginFeedback(profileFeedback, canAct) : canAct;
                 const button = event.currentTarget;
                 const panel = button.closest(".bomzhikhi-panel");
                 const opened = await adapter.openMemberProfile(id, {
                     guildId: contextGuildId, channelId: contextChannelId,
                     onModalClose: () => window.requestAnimationFrame(() => {
-                        if (button.isConnected && (!canAct || canAct())) button.focus({preventScroll: true});
+                        if (button.isConnected && (!current || current())) button.focus({preventScroll: true});
                     })
                 });
-                if (!opened && panel?.isConnected && (!canAct || canAct())) api.UI?.showToast?.("Не удалось открыть профиль в Discord.", {type: "error"});
+                if (!opened && panel?.isConnected && (!current || current())) api.UI?.showToast?.("Не удалось открыть профиль в Discord.", {type: "error"});
             }
         }, name) : h("span", {className: "bomzhikhi-member-name"}, name),
         (camera || stream || mute || deaf) && h("span", {className: "bomzhikhi-member-media"},
@@ -1931,6 +1939,7 @@ function createPanel(api, adapter, React = api.React) {
         const exclusionsRef = useRef(null);
         const categorySummaryRef = useRef(null);
         const pendingJoin = useRef(null);
+        const voiceFeedback = useRef(null), profileFeedback = useRef(null);
         const roleId = preferences.roleId;
         const displayedGuild = guildChoices.find(guild => guild.id === guildId);
         const guildPickerOpen = guildQuery !== null;
@@ -2465,6 +2474,9 @@ function createPanel(api, adapter, React = api.React) {
         useEffect(() => () => {
             pendingJoin.current = null;
         }, [guildId]);
+        useLayoutEffect(() => () => {
+            voiceFeedback.current = profileFeedback.current = null;
+        }, [guildId, roomOwner]);
 
         const focusScopes = useMemo(() => {
             const scope = anchor => ({
@@ -2639,8 +2651,8 @@ function createPanel(api, adapter, React = api.React) {
             "data-kind": type, "data-empty": count === 0, title: label, "aria-hidden": true}, icon(type), value);
         const exclusionEntries = useMemo(() => Object.entries(excluded)
             .sort(exclusionNameOrder(excludedIds.size))
-            .map(([id, name]) => ({id, name, identity: renderMemberIdentity({id, name}, guildId)})),
-        [guildId, JSON.stringify(excluded)]);
+            .map(([id, name]) => ({id, name, identity: renderMemberIdentity({id, name}, guildId, undefined, sameRoomScope, profileFeedback)})),
+        [guildId, roomOwner, JSON.stringify(excluded)]);
 
         const renderChannel = (channel, heading) => {
             const expanded = memberDisclosures.get(channel.id) ?? expandRoleMembersByDefault;
@@ -2708,7 +2720,8 @@ function createPanel(api, adapter, React = api.React) {
                         }, icon(channel.connected ? "check" : full ? "exclude" : "lock"),
                         h("span", {className: "bomzhikhi-sr-only"}, status))
                         : joinChannelAction(joinLabel, () => joinChannel({guildId, channelId: channel.id},
-                            () => ownsRoom() && adapter.join(guildId, channel.id, searchRoleId, excludedIds, excludedCategoryIds, filters))))),
+                            () => ownsRoom() && adapter.join(guildId, channel.id, searchRoleId, excludedIds, excludedCategoryIds, filters,
+                                beginFeedback(voiceFeedback, ownsRoom)))))),
                 h("div", {className: "bomzhikhi-channel-counters"},
                     searchRoleId && counter("role", channel.roleMatchCount, roleCounterLabel, shareMode ? roleShare : undefined),
                     counter("camera", channel.cameraCount, cameraCounterLabel),
@@ -2724,7 +2737,7 @@ function createPanel(api, adapter, React = api.React) {
                             h("span", {className: "bomzhikhi-member-identity"},
                                 member.hasRole && h("span", {className: "bomzhikhi-member-role",
                                     title: "Есть выбранная роль", role: "img", "aria-label": "Есть выбранная роль"}, icon("role")),
-                                renderMemberIdentity(member, guildId, channel.id, ownsRoom)),
+                                renderMemberIdentity(member, guildId, channel.id, ownsRoom, profileFeedback)),
                             !member.self && h("div", {className: "bomzhikhi-member-actions"},
                                 !Object.hasOwn(trackedUsers, member.id) && h("button", {
                                     type: "button", className: "bomzhikhi-button",

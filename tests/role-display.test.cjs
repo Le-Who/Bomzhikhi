@@ -5,6 +5,7 @@ const test = require("node:test");
 const vm = require("node:vm");
 
 const filename = path.join(__dirname, "..", "Bomzhikhi.plugin.js");
+const mountPanel = require("../test-support/panel-fixture.cjs").bind(null, {source: fs.readFileSync(filename, "utf8"), filename});
 const crew = "👩‍🚀";
 const iconHash = "0123456789abcdef0123456789abcdef";
 const roles = [
@@ -15,111 +16,6 @@ const roles = [
     {id: "1005", name: "Участники"},
     {id: "1006", name: "\u200B"}
 ];
-
-function mountPanel(stores, preferences, voiceConnect, handlers = {}, getByStrings) {
-    const state = [];
-    const effects = [];
-    const layoutEffects = [], committedLayoutDeps = [];
-    const frames = new Map();
-    const timers = new Map();
-    let time = 0;
-    let nextTimer = 0;
-    let nextFrame = 0;
-    let cursor = 0;
-    let stateWrites = 0;
-    const React = {
-        createElement: (type, props, ...children) => ({type, props, children}),
-        useState(initial) {
-            const index = cursor++;
-            if (!(index in state)) state[index] = typeof initial === "function" ? initial() : initial;
-            return [state[index], value => {
-                const next = typeof value === "function" ? value(state[index]) : value;
-                if (!Object.is(state[index], next)) stateWrites++;
-                state[index] = next;
-            }];
-        },
-        useMemo(callback, dependencies) {
-            const index = cursor++;
-            const previous = state[index];
-            if (previous && dependencies.every((value, position) => Object.is(value, previous.dependencies[position]))) {
-                return previous.value;
-            }
-            const value = callback();
-            state[index] = {dependencies, value};
-            return value;
-        },
-        useRef(current) {
-            const index = cursor++;
-            if (!(index in state)) state[index] = {current};
-            return state[index];
-        },
-        useEffect: callback => effects.push(callback),
-        useLayoutEffect: (callback, deps) => layoutEffects.push({callback, deps})
-    };
-    const window = {
-        requestAnimationFrame(callback) {
-            frames.set(++nextFrame, callback);
-            return nextFrame;
-        },
-        cancelAnimationFrame: id => frames.delete(id),
-        setTimeout(callback, delay) {
-            timers.set(++nextTimer, {callback, due: time + delay});
-            return nextTimer;
-        },
-        clearTimeout: id => timers.delete(id)
-    };
-    const { createDiscordAdapter, createPanel, CHANNEL_SORTS } = vm.runInNewContext(
-        fs.readFileSync(filename, "utf8") + "\n({ createDiscordAdapter, createPanel, CHANNEL_SORTS })",
-        {module: {}, window, queueMicrotask},
-        {filename}
-    );
-    const api = {React, Webpack: {getStore: name => stores[name], getByKeys: () => voiceConnect, getByStrings}};
-    const adapter = createDiscordAdapter(api);
-    const Panel = createPanel(api, adapter);
-    function renderChildren(node) {
-        if (Array.isArray(node)) return node.map(renderChildren);
-        if (node === null || typeof node !== "object") return node;
-        if (typeof node.type === "function") return renderChildren(node.type(node.props));
-        return { ...node, children: renderChildren(node.children) };
-    }
-    const render = () => {
-        cursor = 0;
-        effects.length = 0;
-        layoutEffects.length = 0;
-        return renderChildren(Panel({guildId: "guild", preferences, ...handlers}));
-    };
-    render();
-    return {
-        api, adapter, sortLabels: CHANNEL_SORTS,
-        render,
-        stateWrites: () => stateWrites,
-        runEffects: () => effects.map(effect => effect()),
-        runLayoutEffects: () => layoutEffects.forEach(({callback, deps}, i) => {
-            const old = committedLayoutDeps[i];
-            committedLayoutDeps[i] = deps;
-            if (!old || !deps || old.length !== deps.length || deps.some((v, j) => !Object.is(v, old[j]))) callback();
-        }),
-        advanceTime(ms) {
-            const target = time + ms;
-            for (;;) {
-                const next = [...timers.entries()].sort(([, a], [, b]) => a.due - b.due)[0];
-                if (!next || next[1].due > target) break;
-                const [id, timer] = next;
-                time = timer.due;
-                timers.delete(id);
-                timer.callback();
-            }
-            time = target;
-        },
-        timerCount: () => timers.size,
-        flushFrames() {
-            const queued = [...frames.values()];
-            frames.clear();
-            queued.forEach(callback => callback());
-            return queued.length;
-        }
-    };
-}
 
 function openRolePicker(selectedId) {
     const stores = {
@@ -2168,9 +2064,15 @@ test("Discord profile buttons use participant context and restore focus without 
     ]);
     calls[0].onModalClose();
     assert.equal(flushFrames(), 1);
-    assert.equal(focuses, 1);
+    assert.equal(focuses, 0, "a superseded room profile must not move focus");
+    calls[1].onModalClose();
+    flushFrames();
+    assert.equal(focuses, 0, "a later profile from the exclusions list supersedes room profiles");
+    calls[2].onModalClose();
+    flushFrames();
+    assert.equal(focuses, 1, "the latest ordinary profile still restores focus");
     click.currentTarget.isConnected = false;
-    calls[0].onModalClose();
+    calls[2].onModalClose();
     flushFrames();
     assert.equal(focuses, 1);
 
@@ -2191,6 +2093,42 @@ test("Discord profile buttons use participant context and restore focus without 
     }
     const unavailable = mountPanel(stores, preferences);
     assert.equal(await unavailable.adapter.openMemberProfile(member), false);
+});
+
+test("a deferred native dialog reports a refusal only for the current ordinary action and panel", async () => {
+    const room = {id: "v", name: "Room", type: 2, guild_id: "guild"}, id = "1242889909363875900";
+    const stores = {
+        SelectedGuildStore: {getGuildId: () => "guild"}, SelectedChannelStore: {getVoiceChannelId: () => null},
+        GuildRoleStore: {getSortedRoles: () => [{id: "guild", name: "@everyone"}]},
+        GuildChannelStore: {getChannels: () => ({VOCAL: [{channel: room}]})}, ChannelStore: {getChannel: () => room},
+        PermissionStore: {can: () => true}, VoiceStateStore: {getVoiceStatesForChannel: () => [{userId: id}]},
+        UserStore: {getCurrentUser: () => ({id: "self"}), getUser: () => ({username: "Member"})}
+    };
+    const calls = [], messages = [];
+    const defer = () => new Promise((resolve, reject) => calls.push({resolve, reject}));
+    let current = true;
+    const {api, render} = mountPanel(stores, {roleId: "guild", excluded: {}, excludedCategories: {}},
+        {handleVoiceConnect: defer, openUserProfileModal: defer},
+        {expandRoleMembersByDefault: true, isRoomPanelCurrent: () => current});
+    api.UI = {showToast: m => messages.push(m)};
+    const event = {stopPropagation() {}, currentTarget: {closest: () => ({isConnected: true})}};
+    for (const kind of ["Подключиться к каналу", "Открыть профиль Discord:"]) {
+        const click = () => find(render(), n => n.type === "button" && n.props?.["aria-label"]?.startsWith(kind)).props.onClick(event);
+        const first = click();
+        await Promise.resolve(); // The voice prompt may stay pending even after its initiating button is free.
+        const second = click();
+        assert.equal(calls.length, 2);
+        calls[1].resolve(true); await second;
+        calls[0].reject(Error("old native reply")); await first; await Promise.resolve();
+        assert.deepEqual(messages, []);
+        calls.length = 0;
+        const third = click(); calls[0].reject(Error("current refusal")); await third; await Promise.resolve();
+        assert.equal(messages.length, 1, "a genuine current failure remains visible");
+        calls.length = messages.length = 0;
+        const fourth = click(); current = false; calls[0].reject(Error("retired panel")); await fourth; await Promise.resolve();
+        assert.deepEqual(messages, []);
+        current = true; calls.length = 0;
+    }
 });
 
 test("profile cache updates only refresh tracking when a watched display name changes", async t => {

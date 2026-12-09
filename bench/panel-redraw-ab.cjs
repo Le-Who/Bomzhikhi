@@ -1,18 +1,13 @@
 // node panel-redraw-ab.cjs <baseline-checkout> <candidate-checkout-or-plugin.js>
 // Runs the production Panel + adapter with synthetic, already-visible records. Not a paint benchmark.
 "use strict";
-const fs = require("node:fs"), path = require("node:path"), vm = require("node:vm");
+const fs = require("node:fs"), path = require("node:path");
+const mountPanel = require("../test-support/panel-fixture.cjs");
 const assert = require("node:assert/strict"), hash = require("node:crypto"), {performance} = require("node:perf_hooks");
 const [baseline, candidate] = process.argv.slice(2);
 if (!candidate) throw Error("usage: node panel-redraw-ab.cjs <baseline-checkout> <candidate-checkout-or-plugin.js>");
 const inputs = [baseline,candidate].map(p=>fs.statSync(p).isDirectory()?path.join(p,"Bomzhikhi.plugin.js"):p);
 const sources = inputs.map((p,i)=>{const s=fs.readFileSync(p,"utf8");console.log(i?"candidate":"baseline",hash.createHash("sha256").update(s).digest("hex"),p);return s;});
-const suite=fs.readFileSync(path.join(baseline,"tests","role-display.test.cjs"),"utf8");
-const start=suite.indexOf("function mountPanel("), end=suite.indexOf("function openRolePicker(",start);
-const construction="({type, props, children})", body=suite.slice(start,end);
-assert.ok(start>=0 && end>start); assert.equal(body.split(construction).length,2,"createElement test-fixture changed");
-// Only instrument the test renderer's creation hook; the two production files are executed unchanged.
-const load=new Function("fs","vm","filename","count", body.replace(construction,"(count(type), {type,props,children})")+";return mountPanel;");
 function all(t,p,out=[]) {if(Array.isArray(t)){for(const n of t)all(n,p,out);}else if(t&&typeof t==="object"){if(p(t))out.push(t);all(t.children,p,out);}return out;}
 const byClass=c=>n=>n.props?.className?.split(" ").includes(c);
 const signature=tree=>JSON.stringify(tree,(k,v)=>k==="ref"||typeof v==="function"?undefined:v);
@@ -24,12 +19,15 @@ function instance(source,C,K) {
     const lists={VOCAL:rooms.map(channel=>({channel})),4:cats.map(channel=>({channel}))};
     const rosters=new Map(rooms.map(({id})=>[id,Array.from({length:4},(_,j)=>({userId:id+"u"+j,selfMute:false,selfVideo:j%2===0}))]));
     let elements=0, svg=0, categoryReads=0;const watchers=new Set();
-    const mount=load({readFileSync:()=>source},vm,"Bomzhikhi.plugin.js",type=>{elements++;svg+=Number(type==="svg");});
+    const createElement = (type, props, ...children) => {
+        elements++; svg += Number(type === "svg");
+        return {type, props, children};
+    };
     const stores={SelectedGuildStore:{getGuildId:()=>"guild"},GuildRoleStore:{getSortedRoles:()=>[{id:"guild",name:"@everyone"}]},
         GuildChannelStore:{getChannels:()=>lists},ChannelStore:{getChannel:id=>rooms.find(c=>c.id===id)||cats.find(c=>c.id===id)},
         PermissionStore:{can:()=>true},UserStore:{getCurrentUser:()=>({id:"self"})},GuildMemberStore:{getMember:(_,id)=>({nick:id,roles:["guild"]})},
         VoiceStateStore:{getVoiceStatesForChannel:id=>rosters.get(id),addChangeListener:f=>watchers.add(f),removeChangeListener:f=>watchers.delete(f)}};
-    const m=mount(stores,{roleId:C?"guild":null,favoriteRoleIds:[],excluded:{},excludedCategories:{}},undefined,{autoRefreshChannels:true});
+    const m=mountPanel({source, createElement}, stores,{roleId:C?"guild":null,favoriteRoleIds:[],excluded:{},excludedCategories:{}},undefined,{autoRefreshChannels:true});
     const real=m.adapter.getCategories;m.adapter.getCategories=id=>{categoryReads++;return real(id);};
     let tree=m.render(),outerElement,toggleElement;const clean=m.runEffects();
     const outer = {open:false}, inner = {open:false};

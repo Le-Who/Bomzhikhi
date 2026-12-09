@@ -2,7 +2,7 @@
 "use strict";
 const fs = require("node:fs");
 const path = require("node:path");
-const vm = require("node:vm");
+const mountPanel = require("../test-support/panel-fixture.cjs");
 const crypto = require("node:crypto");
 const assert = require("node:assert/strict");
 const {performance} = require("node:perf_hooks");
@@ -12,10 +12,6 @@ const paths = [base, target].map(p => fs.statSync(p).isDirectory() ? path.join(p
 const sources = paths.map(p => fs.readFileSync(p, "utf8"));
 for (let i = 0; i < paths.length; i++)
     console.log(i ? "candidate" : "baseline", crypto.createHash("sha256").update(sources[i]).digest("hex"), paths[i]);
-const suite = fs.readFileSync(path.join(base, "tests", "role-display.test.cjs"), "utf8");
-const start = suite.indexOf("function mountPanel("), end = suite.indexOf("function openRolePicker(", start);
-if (start < 0 || end < 0) throw Error("mountPanel fixture not found");
-const fixture = new Function("fs", "vm", "filename", suite.slice(start,end) + ";return mountPanel;");
 const pressed = ["с", "се", "сер", "серв", "серве", "сервер", "серве", "серв"];
 const median = v => [...v].sort((a,b) => a-b)[v.length >> 1];
 
@@ -33,8 +29,7 @@ function instance(source, n) {
         name: ["Се\u200bРвеР ", "Лига ", "Quiet ", "Quiet "][i%4]+i
     }));
     const selected = [];
-    const mount = fixture({readFileSync: () => source}, vm, "Bomzhikhi.plugin.js");
-    const panel = mount({}, {roleId:null, favoriteRoleIds:[], excluded:{}, excludedCategories:{}}, undefined, {
+    const panel = mountPanel({source}, {}, {roleId:null, favoriteRoleIds:[], excluded:{}, excludedCategories:{}}, undefined, {
         guildChoices, favoriteGuildIds:["g4","g8"], onBrowseGuild(id) {selected.push(id);return true;}
     });
     let tree = panel.render();
