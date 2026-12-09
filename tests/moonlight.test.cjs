@@ -531,7 +531,7 @@ test("Moonlight loads the built extension, preserves its update setting and clea
 
 });
 
-function movablePanel(saveMode = "ok", readPosition) {
+function movablePanel(saveMode = "ok", readPosition, onObserve) {
     const probe = panelProbe(), attempted = [], errors = [], observers = [], capture = new Set();
     const viewport = {clientWidth: 400, clientHeight: 300}, bag = {panelPosition: {x: 20, y: 30}};
     function target() {
@@ -546,7 +546,7 @@ function movablePanel(saveMode = "ok", readPosition) {
             attempted.push([k, v.x, v.y]); if (saveMode === "false") return false;
             if (saveMode === "throw") throw Error("test detail"); bag[k] = {...v};
         }}, UI: {showToast: (t, o) => errors.push([t, o?.type])}, Webpack: {getStore: () => undefined, getByKeys() {}, getByStrings() {}}};
-    class ResizeObserver { constructor(f) {this.f = f; observers.push(this)} observe() {} disconnect() {this.closed = true} }
+    class ResizeObserver { constructor(f) {this.f = f; observers.push(this)} observe() {onObserve?.(this)} disconnect() {this.closed = true} }
     const source = readFileSync(join(__dirname, "..", "Bomzhikhi.plugin.js"), "utf8");
     let panel, title;
     const create = probe.React.createElement;
@@ -593,9 +593,18 @@ for (const mode of ["false","throw"]) test("panel position survives " + mode + "
     h.close();h.bag.panelPosition={x:7,y:8};h.open();assert.deepEqual(h.rect(),[7,8]);h.close();
 });
 
+test("failed drag setup releases an already attached resize observer", () => {
+    const failure = Error("observe refused"); let observer;
+    assert.throws(() => movablePanel("ok", undefined, value => { observer = value; throw failure; }), err => err === failure);
+    assert.equal(observer.closed, true);
+});
+
 test("panel teardown releases capture, disconnects resize and does not save an unfinished drag", () => {
     const h = movablePanel();h.pointer("pointerdown");h.pointer("pointermove",1,100,120);assert.ok(h.capture.has(1));
     h.close();assert.equal(h.observer().closed,true);assert.equal(h.capture.size,0);h.pointer("pointerup");assert.equal(h.attempted.length,0);
+    const lastRect = h.rect(); h.view.clientWidth = 161; h.view.clientHeight = 101;
+    h.observer().f(); // A host that holds an already disconnected observer must not move the detached panel.
+    assert.deepEqual(h.rect(), lastRect);
 });
 
 test("resizing during an active captured drag commits its visible, clamped drop point", () => {

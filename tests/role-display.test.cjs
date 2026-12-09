@@ -2021,6 +2021,30 @@ test("sidebar reveal waits for the target route and centers only the voice headi
     assert.equal(unsubscribeCount, 1);
 });
 
+test("sidebar input setup failure rolls back all earlier resources and disarms late notifications", () => {
+    const failure = Error("input attachment refused"), signals = [], timers = new Set();
+    let observer = 0, subscribers = 0, frames = 0, routeReads = 0, cancelled = 0, notify, queued;
+    const document = {body:{}, addEventListener(type, fn, {signal}) {
+        signals.push(signal);
+        if (type === "touchstart") throw failure;
+    }};
+    const window = {
+        get location() { routeReads++; return {pathname:"/old"}; },
+        requestAnimationFrame: fn => { queued = fn; return ++frames; }, cancelAnimationFrame() { cancelled++; },
+        setTimeout: fn => { timers.add(fn); return fn; }, clearTimeout: fn => timers.delete(fn)
+    };
+    const adapter = {subscribeSidebarChanges(listener) { notify = listener; subscribers++; listener(); return () => subscribers--; }};
+    const reveal = vm.runInNewContext(fs.readFileSync(filename, "utf8") + "\nrevealChannelInSidebar",
+        {module:{}, document, window, AbortController, MutationObserver:class {
+            observe(){ observer++; } disconnect(){ observer--; }
+        }});
+    assert.throws(() => reveal({}, adapter, "synthetic", "row", "/old"), err => err === failure);
+    notify(); // Even a source retaining its listener must not schedule more work.
+    queued(); // Deliver the already captured callback despite cancellation in this synthetic host.
+    assert.deepEqual([observer, subscribers, timers.size, frames, cancelled, routeReads], [0,0,0,1,1,0]);
+    assert.ok(signals.every(signal => signal.aborted));
+});
+
 test("the launcher floats when a banner covers it and stays in the sidebar behind a dialog", () => {
     const banner = {};
     const panelContent = {};
@@ -2686,13 +2710,14 @@ test("role changed between render and subscription is shown without waiting for 
 test("custom interval retains failed input until an explicit retry or edit", () => {
     let accept = false;
     const writes = [];
-    const {render} = mountPanel({}, {excluded: {}, excludedCategories: {}, favoriteRoleIds: []}, null, {
+    const handlers = {
         channelRefreshSeconds: 5, onChannelRefreshSeconds: value => {
             writes.push(value);
             if (!accept && writes.length === 1) field().props.onBlur({target});
             return accept;
         }
-    });
+    };
+    const {render} = mountPanel({}, {excluded: {}, excludedCategories: {}, favoriteRoleIds: []}, null, handlers);
     const control = label => find(render(), n => n.props?.["aria-label"] === label);
     const field = () => control("Интервал в секундах");
     const open = () => control("Интервал автообновления списка").props.onChange({target: {value: "custom"}});
@@ -2709,6 +2734,13 @@ test("custom interval retains failed input until an explicit retry or edit", () 
     assert.deepEqual(writes, [12]); assert.equal(field().props.value, "12");
     field().props.onBlur({target});
     assert.deepEqual(writes, [12], "leaving a failed edit is not a retry");
+    // A refused draft belongs to this open panel, even while its channels view is hidden.
+    handlers.channelRefreshSeconds = 30;
+    handlers.activeView = "tracked";
+    render();
+    handlers.activeView = "channels";
+    assert.equal(field()?.props.value, "12", "returning must not replace the refused draft with the new saved interval");
+    assert.deepEqual(writes, [12], "visiting another tab is not consent to retry");
     accept = true;
     key("Enter");
     assert.deepEqual(writes, [12, 12]);
@@ -3163,4 +3195,29 @@ test("panel setup failure detaches prior groups and cancels work before reentran
         panel.advanceTime(20000);
         assert.equal(panel.flushFrames(), 0, fault);
     }
+});
+
+test("role name collisions use the complete current catalogue before grouping or searching", t => {
+    let current = "guild", reads = 0;
+    const source = [
+        {id:"9001", name:"Ёж"}, {id:"9002", name:"Е\u0308Ж"},
+        {id:"9003", name:"\u200bёж"}, {id:"9004", name:"\u2800", unicodeEmoji:"🛡️"}
+    ];
+    const pane = mountPanel({SelectedGuildStore:{getGuildId:()=>current},
+        GuildRoleStore:{getSortedRoles:()=>{ reads++; return source; }}},
+        {roleId:"9003", favoriteRoleIds:["9002"], excluded:{}, excludedCategories:{}});
+    t.after(pane.unmount);
+    const cls = kind => find(pane.render(), n => hasClass(n,"bomzhikhi-"+kind));
+    const ids = () => findAll(pane.render(),n=>hasClass(n,"bomzhikhi-role-option")).map(row =>
+        [row.props.title.slice(4), !!find(row,n=>hasClass(n,"bomzhikhi-role-id"))]);
+    cls("role-button").props.onClick();
+    assert.deepEqual(ids(), [["9002",true],["9001",true],["9003",true],["9004",false]]);
+    const query = value => find(pane.render(),n=>n.props?.placeholder==="Название, эмодзи или ID роли")
+        .props.onChange({target:{value}});
+    query("е\u0308ж"); assert.deepEqual(ids(), [["9001",true],["9002",true],["9003",true]]);
+    source.splice(1,2); source[0].name = "Е\u0308ж"; cls("refresh").props.onClick();
+    assert.deepEqual(ids(), [["9001",false]], "the last surviving alias does not retain an old ID hint");
+    query("🛡"); assert.deepEqual(ids(), [["9004",false]]);
+    const count = reads; current="other"; cls("refresh").props.onClick(); assert.deepEqual(ids(), []);
+    assert.equal(reads,count,"a stale panel cannot read the new server's catalogue");
 });

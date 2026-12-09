@@ -1952,6 +1952,74 @@ function createPanel(api, adapter, React = api.React) {
         return action.text === null ? null : {...active, text:action.text};
     }
 
+    function RefreshOptions({channelRefreshSeconds, onChannelRefreshSeconds, autoRefreshChannels, onAutoRefreshChannels}) {
+        const [refreshIntervalDraft, setRefreshIntervalDraft] = useState(null);
+        const refreshIntervalSelect = useRef(null), ignoreIntervalBlur = useRef(false);
+        const customRefreshInterval = refreshIntervalDraft !== null ||
+            (channelRefreshSeconds !== null && !CHANNEL_REFRESH_PRESETS.has(channelRefreshSeconds));
+        const finishIntervalDraft = (field, returnToSelect) => {
+            ignoreIntervalBlur.current = true;
+            setRefreshIntervalDraft(null);
+            if (returnToSelect && field.isConnected && document.activeElement === field) refreshIntervalSelect.current?.focus();
+        };
+        const saveCustomRefreshInterval = (field, explicit = false) => {
+            if (!explicit && ignoreIntervalBlur.current) return;
+            const seconds = customRefreshSeconds(field.value);
+            if (seconds !== undefined) {
+                // Saving can synchronously move focus (e.g. an error notification).
+                ignoreIntervalBlur.current = true;
+                if (onChannelRefreshSeconds(seconds) === false) return;
+            } else if (field.value || field.validity?.badInput) api.UI?.showToast?.(
+                `Интервал не изменён. Введите целое число секунд от 1 до ${MAX_CHANNEL_REFRESH_SECONDS} или выберите «Сразу».`,
+                {type: "error"}
+            );
+            finishIntervalDraft(field, explicit && CHANNEL_REFRESH_PRESETS.has(seconds));
+        };
+
+        return h("div", {className: "bomzhikhi-refresh-options"},
+            h("label", {className: "bomzhikhi-list-auto-refresh"},
+                h("input", {
+                    type: "checkbox", checked: autoRefreshChannels, disabled: channelRefreshSeconds === null,
+                    onChange: event => onAutoRefreshChannels(event.target.checked)
+                }),
+                "Автообновление списка"),
+            h("select", {
+                ref: refreshIntervalSelect, "aria-label": "Интервал автообновления списка",
+                value: customRefreshInterval ? "custom" : String(channelRefreshSeconds ?? ""),
+                onChange: event => {
+                    const choice = event.target.value;
+                    ignoreIntervalBlur.current = false;
+                    setRefreshIntervalDraft(choice === "custom" ? "" : null);
+                    if (choice !== "custom") onChannelRefreshSeconds(Number(choice));
+                }
+            },
+            channelRefreshSeconds === null && h("option", {value: "", disabled: true}, "Выберите интервал"),
+            Array.from(CHANNEL_REFRESH_PRESETS, ([value, label]) => h("option", {key: value, value: String(value)}, label)),
+            h("option", {value: "custom"}, "Свой…")),
+            customRefreshInterval && h("input", {
+                type: "number", min: 1, max: MAX_CHANNEL_REFRESH_SECONDS, step: 1,
+                "aria-label": "Интервал в секундах", placeholder: "Секунды",
+                title: "Введите целые секунды и нажмите Enter или перейдите к другому полю",
+                autoFocus: refreshIntervalDraft !== null,
+                value: refreshIntervalDraft ?? String(channelRefreshSeconds),
+                onChange: event => {
+                    ignoreIntervalBlur.current = false;
+                    setRefreshIntervalDraft(event.target.value);
+                },
+                onBlur: event => saveCustomRefreshInterval(event.target),
+                onKeyDown: event => {
+                    if (isImeKey(event)) return;
+                    if (event.key === "Escape" && refreshIntervalDraft !== null) {
+                        event.preventDefault(); event.stopPropagation();
+                        if (!event.repeat) finishIntervalDraft(event.currentTarget, true);
+                    } else if (event.key === "Enter") {
+                        event.preventDefault();
+                        if (!event.repeat && event.currentTarget.reportValidity()) saveCustomRefreshInterval(event.currentTarget, true);
+                    }
+                }
+            }));
+    }
+
     return function Panel({
         guildId, guildChoices = [], favoriteGuildIds = [], focusGuildButton, onBrowseGuild, onToggleFavoriteGuild,
         onRevealSidebar, isRoomPanelCurrent,
@@ -1968,8 +2036,6 @@ function createPanel(api, adapter, React = api.React) {
         const [roleCountRevision, setRoleCountRevision] = useState(0);
         const [channelViewOpened, setChannelViewOpened] = useState(() => activeView !== "tracked");
         const [manualRefresh, setManualRefresh] = useState(0);
-        const [refreshIntervalDraft, setRefreshIntervalDraft] = useState(null);
-        const refreshIntervalSelect = useRef(null), ignoreIntervalBlur = useRef(false);
         const channelRefreshPending = useRef(false);
         const rolesChangedWhileHidden = useRef(false);
         const [exclusionsOpen, setExclusionsOpen] = useState(false);
@@ -2030,8 +2096,6 @@ function createPanel(api, adapter, React = api.React) {
         const watchAddOpen = watchAddQuery !== null;
         const timedRefresh = autoRefreshChannels && channelRefreshSeconds > 0;
         const liveRefresh = autoRefreshChannels && !timedRefresh;
-        const customRefreshInterval = refreshIntervalDraft !== null ||
-            (channelRefreshSeconds !== null && !CHANNEL_REFRESH_PRESETS.has(channelRefreshSeconds));
         const hasTrackedUsers = Object.keys(trackedUsers).length > 0;
         const watchAccountId = adapter.getCurrentUserId?.();
         const roomOwner = adapter.getRoomSession?.(watchAccountId);
@@ -2209,19 +2273,21 @@ function createPanel(api, adapter, React = api.React) {
             if (rawRoles == null) return [[], "null"];
             const names = new Map();
             const items = rawRoles.map(role => {
-                const searchName = normalizeRoleName(role.name);
-                const searchEmoji = normalizeRoleName(role.unicodeEmoji);
+                const searchName = role.name && normalizeRoleName(role.name);
+                const searchEmoji = role.unicodeEmoji && normalizeRoleName(role.unicodeEmoji);
                 const name = searchName ? trimRolePadding(role.name) : "";
                 const emoji = searchEmoji && searchEmoji !== searchName ? trimRolePadding(role.unicodeEmoji) : "";
-                const label = [emoji, name].filter(Boolean).join(" ");
+                const label = emoji && name ? emoji + " " + name : emoji || name;
                 const nameKey = searchName || searchEmoji;
                 const iconUrl = /^\d+$/.test(role.id) && typeof role.icon === "string" && /^[\da-z_-]+$/i.test(role.icon)
                     ? `https://cdn.discordapp.com/role-icons/${role.id}/${role.icon}.webp?size=32`
                     : null;
-                names.set(nameKey, (names.get(nameKey) ?? 0) + 1);
-                return { ...role, searchName, searchEmoji, nameKey, label, iconUrl };
+                const first = names.get(nameKey);
+                const item = {id:role.id, searchName, searchEmoji, label, iconUrl, showId:!nameKey || !!first};
+                if (first) first.showId = true;
+                else names.set(nameKey, item);
+                return item;
             });
-            for (const role of items) role.showId = !role.nameKey || names.get(role.nameKey) > 1;
             return [items, JSON.stringify(rawRoles)];
         }, [guildId, roleRevision, manualRefresh]);
         const rolesUnavailable = renderedRoles === "null";
@@ -2510,30 +2576,28 @@ function createPanel(api, adapter, React = api.React) {
                     "Не удалось сохранить положение панели. Нажмите на заголовок ещё раз.") ? null : position;
             };
 
+            const events = new AbortController(), {signal} = events;
             const fitPanel = () => {
+                if (signal.aborted) return;
                 const viewport = document.documentElement;
                 maxX = Math.max(0, viewport.clientWidth - panel.offsetWidth);
                 maxY = Math.max(0, viewport.clientHeight - panel.offsetHeight);
                 if (position) applyPosition(clamp(position));
             };
 
-            const sizeObserver = new ResizeObserver(fitPanel);
-            sizeObserver.observe(panel);
-            fitPanel();
-            if (!focusOnOpen || focusOnOpen()) panel.focus();
-            const listeners = new AbortController();
-            const { signal } = listeners;
-            window.addEventListener("resize", fitPanel, { signal });
-            title.addEventListener("pointerdown", startDrag, { signal });
-            title.addEventListener("pointermove", moveDrag, { signal });
-            title.addEventListener("pointerup", finishDrag, { signal });
-            title.addEventListener("pointercancel", finishDrag, { signal });
-            title.addEventListener("lostpointercapture", finishDrag, { signal });
-            return () => {
-                sizeObserver.disconnect();
-                listeners.abort();
-                if (drag && title.hasPointerCapture(drag.pointerId)) title.releasePointerCapture(drag.pointerId);
-            };
+            return withSubscriptions(own => {
+                own(() => events.abort());
+                const observer = new ResizeObserver(fitPanel);
+                own(() => observer.disconnect());
+                own(() => { if (drag && title.hasPointerCapture(drag.pointerId)) title.releasePointerCapture(drag.pointerId); });
+                observer.observe(panel);
+                fitPanel();
+                if (!focusOnOpen || focusOnOpen()) panel.focus();
+                window.addEventListener("resize", fitPanel, {signal});
+                title.addEventListener("pointerdown", startDrag, {signal});
+                title.addEventListener("pointermove", moveDrag, {signal});
+                for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) title.addEventListener(type, finishDrag, {signal});
+            });
         }, []);
 
 
@@ -2656,25 +2720,6 @@ function createPanel(api, adapter, React = api.React) {
             adapter.refresh();
             channelRefreshPending.current = false;
             setManualRefresh(current => current + 1);
-        };
-
-        const finishIntervalDraft = (field, returnToSelect) => {
-            ignoreIntervalBlur.current = true;
-            setRefreshIntervalDraft(null);
-            if (returnToSelect && field.isConnected && document.activeElement === field) refreshIntervalSelect.current?.focus();
-        };
-        const saveCustomRefreshInterval = (field, explicit = false) => {
-            if (!explicit && ignoreIntervalBlur.current) return;
-            const seconds = customRefreshSeconds(field.value);
-            if (seconds !== undefined) {
-                // Saving can synchronously move focus (e.g. an error notification).
-                ignoreIntervalBlur.current = true;
-                if (onChannelRefreshSeconds(seconds) === false) return;
-            } else if (field.value || field.validity?.badInput) api.UI?.showToast?.(
-                `Интервал не изменён. Введите целое число секунд от 1 до ${MAX_CHANNEL_REFRESH_SECONDS} или выберите «Сразу».`,
-                {type: "error"}
-            );
-            finishIntervalDraft(field, explicit && CHANNEL_REFRESH_PRESETS.has(seconds));
         };
 
         const handlePickerKeys = event => pickerKeys(event, searchRef, rolePickerRef,
@@ -3139,56 +3184,16 @@ function createPanel(api, adapter, React = api.React) {
                             type: "button", className: "bomzhikhi-button bomzhikhi-refresh", onClick: refreshResults,
                             "aria-label": "Обновить список каналов", title: "Обновить список каналов"
                         }, h("span", { "aria-hidden": true }, "↻")))),
-                h("div", {className: "bomzhikhi-refresh-options"},
-                    h("label", {className: "bomzhikhi-list-auto-refresh"},
-                        h("input", {
-                            type: "checkbox", checked: autoRefreshChannels, disabled: channelRefreshSeconds === null,
-                            onChange: event => {
-                                const enabled = event.target.checked;
-                                if (onAutoRefreshChannels(enabled) === false) return;
-                                channelRefreshPending.current = false;
-                                if (enabled) {
-                                    captureScroll();
-                                    setChannelRevision(current => current + 1);
-                                }
-                            }
-                        }),
-                        "Автообновление списка"),
-                    h("select", {
-                        ref: refreshIntervalSelect, "aria-label": "Интервал автообновления списка",
-                        value: customRefreshInterval ? "custom" : String(channelRefreshSeconds ?? ""),
-                        onChange: event => {
-                            const choice = event.target.value;
-                            ignoreIntervalBlur.current = false;
-                            setRefreshIntervalDraft(choice === "custom" ? "" : null);
-                            if (choice !== "custom") onChannelRefreshSeconds(Number(choice));
+                h(RefreshOptions, {channelRefreshSeconds, onChannelRefreshSeconds, autoRefreshChannels,
+                    onAutoRefreshChannels: enabled => {
+                        if (onAutoRefreshChannels(enabled) === false) return;
+                        channelRefreshPending.current = false;
+                        if (enabled) {
+                            captureScroll();
+                            setChannelRevision(current => current + 1);
                         }
-                    },
-                    channelRefreshSeconds === null && h("option", {value: "", disabled: true}, "Выберите интервал"),
-                    Array.from(CHANNEL_REFRESH_PRESETS, ([value, label]) => h("option", {key: value, value: String(value)}, label)),
-                    h("option", {value: "custom"}, "Свой…")),
-                    customRefreshInterval && h("input", {
-                        type: "number", min: 1, max: MAX_CHANNEL_REFRESH_SECONDS, step: 1,
-                        "aria-label": "Интервал в секундах", placeholder: "Секунды",
-                        title: "Введите целые секунды и нажмите Enter или перейдите к другому полю",
-                        autoFocus: refreshIntervalDraft !== null,
-                        value: refreshIntervalDraft ?? String(channelRefreshSeconds),
-                        onChange: event => {
-                            ignoreIntervalBlur.current = false;
-                            setRefreshIntervalDraft(event.target.value);
-                        },
-                        onBlur: event => saveCustomRefreshInterval(event.target),
-                        onKeyDown: event => {
-                            if (isImeKey(event)) return;
-                            if (event.key === "Escape" && refreshIntervalDraft !== null) {
-                                event.preventDefault(); event.stopPropagation();
-                                if (!event.repeat) finishIntervalDraft(event.currentTarget, true);
-                            } else if (event.key === "Enter") {
-                                event.preventDefault();
-                                if (!event.repeat && event.currentTarget.reportValidity()) saveCustomRefreshInterval(event.currentTarget, true);
-                            }
-                        }
-                    })),
+                    }
+                }),
                 channelSort === "perspective" && !searchRoleId && h("p", {className: "bomzhikhi-muted"},
                     "Фильтр роли выключен. Каналы отсортированы по доступности и названию."),
                 h("p", { className: "bomzhikhi-muted bomzhikhi-refresh-feedback", role: "status" },
@@ -3336,8 +3341,7 @@ function revealChannelInSidebar(api, adapter, guildId, channelId, previousPath) 
     const byItemId = `[data-list-item-id=${JSON.stringify(`channels___${channelId}`)}]`;
     const byPath = `a[href=${JSON.stringify(path)}]`;
     const guildPath = `/channels/${encodeURIComponent(guildId)}/`;
-    const input = new AbortController();
-    let frame = null;
+    let release, frame = null;
     let reachedTarget = false;
     let categoryChecked = false;
     let nativeScrollerTried = null;
@@ -3347,22 +3351,13 @@ function revealChannelInSidebar(api, adapter, guildId, channelId, previousPath) 
     let corrections = 0;
     let closed = false;
 
-    const finish = () => {
-        if (closed) return;
-        closed = true;
-        nativeScrollerTried = null;
-        searchScroller = null;
-        observer.disconnect();
-        unsubscribe();
-        input.abort();
-        window.clearTimeout(deadline);
-        if (frame !== null) window.cancelAnimationFrame(frame);
-    };
+    const finish = () => { closed = true; release?.(); };
 
     const queueFrame = () => {
         if (closed || frame !== null) return;
         frame = window.requestAnimationFrame(() => {
             frame = null;
+            if (closed) return;
             try {
                 update();
             } catch {
@@ -3448,18 +3443,28 @@ function revealChannelInSidebar(api, adapter, guildId, channelId, previousPath) 
         queueFrame();
     }
 
-    const observer = new MutationObserver(queueFrame);
-    const unsubscribe = adapter.subscribeSidebarChanges(queueFrame);
-    const deadline = window.setTimeout(finish, 3000);
-    observer.observe(document.body, {childList: true, subtree: true, attributes: true, attributeFilter: ["href", "data-list-item-id"]});
-    const cancelOnSidebarInput = event => {
-        if (event.target.closest?.("#channels")) finish();
-    };
-    for (const type of ["wheel", "pointerdown", "touchstart", "keydown"]) {
-        document.addEventListener(type, cancelOnSidebarInput, {capture: true, signal: input.signal});
-    }
-    window.addEventListener("popstate", queueFrame, {signal: input.signal});
-    queueFrame();
+    release = withSubscriptions(own => {
+        const events = new AbortController(), {signal} = events;
+        own(() => {
+            closed = true;
+            nativeScrollerTried = searchScroller = null;
+            if (frame !== null) window.cancelAnimationFrame(frame);
+        });
+        own(() => events.abort());
+        const observer = new MutationObserver(queueFrame);
+        own(() => observer.disconnect());
+        own(adapter.subscribeSidebarChanges(queueFrame));
+        const deadline = window.setTimeout(finish, 3000);
+        own(() => window.clearTimeout(deadline));
+        observer.observe(document.body, {childList:true, subtree:true, attributes:true, attributeFilter:["href", "data-list-item-id"]});
+        const cancelOnInput = event => { if (event.target.closest?.("#channels")) finish(); };
+        for (const type of ["wheel", "pointerdown", "touchstart", "keydown"]) {
+            document.addEventListener(type, cancelOnInput, {capture:true, signal});
+        }
+        window.addEventListener("popstate", queueFrame, {signal});
+        queueFrame();
+    });
+    if (closed) release(); // An input can be dispatched synchronously during attachment.
     return finish;
 }
 
