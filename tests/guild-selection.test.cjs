@@ -288,3 +288,25 @@ test("role subscriptions read only their own selected catalogue and clear a reti
     await Promise.resolve();assert.deepEqual(take(),[[],[]],"unmount cancels already queued work");
     sub("a",undefined);assert.deepEqual(take(),[["a"],[]]);version++;fire();await Promise.resolve();assert.deepEqual(take(),[["a"],["a"]]);
 });
+
+test("unreadable optional guild decorations preserve ordinary names, neighbours and the subscription fingerprint", async () => {
+    const a=guild("a"), b={...guild("b"), icon:null, acronym:"Б"}, catalog={a,b}, source=changeSource();
+    const adapter=make({Webpack:{getStore:n=>n==="GuildStore"?{...source.store(),getGuilds:()=>catalog}:undefined,
+        getByKeys:()=>undefined}});
+    const read=()=>JSON.stringify(adapter.getGuildSnapshot().choices), original=read();
+    assert.equal(original,JSON.stringify([a,b]));
+    const deliveries=[], stop=adapter.subscribeGuild(()=>{},undefined,s=>deliveries.push(s?.choices.map(x=>x.id).join()??null));
+    try {
+        for (const key of ["icon","acronym"]) {
+            let reads=0;Object.defineProperty(a,key,{configurable:true,get(){reads++;throw Error("unreadable decoration")}});
+            assert.equal(read(),original);assert.equal(reads,1);
+            await source.emitThenTick();assert.deepEqual(deliveries,[]);delete a[key];
+            a[key]=null;await source.emitThenTick();assert.equal(read(),JSON.stringify([a,b]));
+            delete a[key];await source.emitThenTick();assert.equal(read(),original);
+            assert.deepEqual(deliveries.splice(0),["a,b","a,b"]);
+        }
+        Object.defineProperty(a,"name",{configurable:true,get(){throw Error("required label")}});
+        assert.throws(read,/required label/);await source.emitThenTick();assert.deepEqual(deliveries,[null]);
+        delete a.name;a.name="a";await source.emitThenTick();assert.deepEqual(deliveries,[null,"a,b"]);
+    } finally { stop(); }
+});

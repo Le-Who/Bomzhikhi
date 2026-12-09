@@ -239,6 +239,40 @@ const normalizeRoleName = name => name
     .normalize("NFC")
     .toLocaleLowerCase("ru");
 
+// Only already-displayed choices enter here. Use the shortest distinct common suffix width.
+function distinctIdHints(ids) {
+    let width = 4;
+    const suffix = id => id.length > width ? "…" + id.slice(-width) : id;
+    while (ids.some(id => id.length > width) && new Set(ids.map(suffix)).size < ids.length) width++;
+    return ids.map(suffix);
+}
+
+function labelUnnamedRooms(rows, unnamed) {
+    const base = "Канал без названия";
+    const baseKey = normalizeRoleName(base), occupied = new Set();
+    for (const {name} of rows) if (name !== null) {
+        const key = normalizeRoleName(name);
+        if (key.startsWith(baseKey)) occupied.add(key);
+    }
+    if (unnamed.length === 1 && !occupied.has(baseKey)) {
+        unnamed[0].name = base;
+        return;
+    }
+    // Native labels may literally match a generated label; resolve such ties independently of arrival order.
+    if (occupied.size) unnamed.sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+    const ids = unnamed.map(row => row.id), hints = distinctIdHints(ids);
+    // When IDs differ only near the start, retain the distinguishing end of the prefix, not a full ID.
+    const short = hints.map(hint => hint.length <= 9 ? hint : "…" + hint.replace(/^…/, "").slice(0, 3) + "…" + hint.slice(-4));
+    const compact = new Set(short.map(normalizeRoleName)).size === short.length ? short : null;
+    const ranks = compact ? null : new Map([...ids].sort().map((id, i) => [id, i + 1]));
+    for (const [index, row] of unnamed.entries()) {
+        let hint = compact ? compact[index] : `…${row.id.slice(-4)} №${ranks.get(row.id)}`;
+        while (occupied.has(normalizeRoleName(base + " · " + hint))) hint = "(" + hint + ")";
+        row.name = base + " · " + hint;
+        occupied.add(normalizeRoleName(row.name));
+    }
+}
+
 function isImeKey(event) {
     const key = event.nativeEvent ?? event;
     return key.isComposing || key.keyCode === 229;
@@ -322,14 +356,19 @@ function createDiscordAdapter(api) {
     const isFunction = (value) => typeof value === "function";
     const hasVoiceAction = () => isFunction(voiceConnect?.handleVoiceConnect);
     const getNativeGuildId = () => selectedGuild?.getGuildId?.() || null;
-    // Optional decoration must not prevent a usable server name from being listed.
-    const optionalGuildText = value => value == null || typeof value === "string" ? value : undefined;
+    // An unreadable decoration must not hide an otherwise usable item; null and absent stay distinct.
+    function readOptionalText(item, key) {
+        try {
+            const value = item[key];
+            return value == null || typeof value === "string" ? value : undefined;
+        } catch { return undefined; }
+    }
     function guildChoicesFrom(catalog) {
         const available = new Map();
         for (const guild of Object.values(catalog ?? {})) {
             if (typeof guild?.id !== "string" || typeof guild.name !== "string" || guild.unavailable) continue;
-            const {id, name, icon, acronym} = guild;
-            available.set(id, {id, name, icon: optionalGuildText(icon), acronym: optionalGuildText(acronym)});
+            const {id, name} = guild;
+            available.set(id, {id, name, icon: readOptionalText(guild, "icon"), acronym: readOptionalText(guild, "acronym")});
         }
         let order = sortedGuilds?.getFlattenedGuildIds?.();
         if (!Array.isArray(order) || !order.length) {
@@ -456,7 +495,7 @@ function createDiscordAdapter(api) {
             .map(role => ({
                 id: role.id,
                 name: typeof role.name === "string" ? role.name : "",
-                icon: role.icon,
+                icon: readOptionalText(role, "icon"),
                 unicodeEmoji: [role.unicodeEmoji, role.unicode_emoji].find(value =>
                     typeof value === "string" && normalizeRoleName(value)) ?? ""
             }));
@@ -793,6 +832,7 @@ function createDiscordAdapter(api) {
                 .concat(candidates.filter(channel => channel?.id !== currentChannelId))
             : candidates;
         const results = [];
+        let unnamed;
         const emittedIds = voiceChannels.length > 1 ? new Set() : null;
 
         for (const channel of voiceChannels) {
@@ -820,9 +860,9 @@ function createDiscordAdapter(api) {
             });
             const category = getVisibleCategory(guildId, channel.parent_id);
             emittedIds?.add(id);
-            results.push({
+            const row = {
                 id,
-                name: roomLabel(channel.name) ?? `Название недоступно · ID ${id}`,
+                name: roomLabel(channel.name),
                 category: roomLabel(category?.name),
                 categoryId: category?.id ?? null,
                 connected,
@@ -831,8 +871,11 @@ function createDiscordAdapter(api) {
                 joinable,
                 ...matches,
                 members
-            });
+            };
+            results.push(row);
+            if (row.name === null) (unnamed ??= []).push(row);
         }
+        if (unnamed) labelUnnamedRooms(results, unnamed);
         return results;
     }
 
@@ -1981,11 +2024,9 @@ function createPanel(api, adapter, React = api.React) {
         if (!collisions.length) return;
         const hints = new Map();
         for (const [name, ids] of collisions) {
-            let width = 4;
-            const suffix = id => id.length > width ? "…" + id.slice(-width) : id;
-            while (ids.some(id => id.length > width) && new Set(ids.map(suffix)).size < ids.length) width++;
-            for (const id of ids) {
-                let hint = suffix(id);
+            const suffixes = distinctIdHints(ids);
+            for (const [index, id] of ids.entries()) {
+                let hint = suffixes[index];
                 // A server can have a genuine name that already looks like our generated label.
                 while (names.has(name + " · " + hint)) hint = "(" + hint + ")";
                 hints.set(id, hint);

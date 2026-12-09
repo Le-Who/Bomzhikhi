@@ -161,7 +161,7 @@ test('ordinary presentation remains addressable when a visible room or category 
  for(const invalid of [undefined,null,'',' \t','\u200B',{},17n]){
    a.name=f.cat.name=invalid;const rows=get();
    assert.deepEqual(Array.from(rows,x=>[x.id,x.name,x.category]),
-     [['one1234','Название недоступно · ID one1234',null],['two1234','Название недоступно · ID two1234',null]]);
+     [['one1234','Канал без названия · …e1234',null],['two1234','Канал без названия · …o1234',null]]);
    assert.doesNotThrow(()=>JSON.stringify(rows));assert.equal(a.name,invalid);
  }
  a.name='  🪶 Берёза  ';b.name='Вернулась';f.cat.name='Группа';const before=get();
@@ -188,4 +188,26 @@ test('ordinary actions require a fresh exact row, irrespective of labels or prev
  }
  f.channels.set(a.id,a);calls.length=0;assert.deepEqual(act(a.id),[false,false]);assert.deepEqual(calls,[]);
  denied.clear();assert.deepEqual(act(a.id),[true,true]);assert.deepEqual(calls,['open','join']);
+});
+
+test('unnamed ordinary rooms alone, alongside literal names, or after a source update remain selectable by exact ID',()=>{
+ const f=fixture(), bare='Канал без названия',a={...f.voice,id:'11000000000000001234',name:null},
+ b={...a,id:'22000000000000001234',name:'\u200b'}, native={...a,id:'named',name:'  Канал  без названия  '},
+ fake={...a,id:'literal',name:bare+' · …100…1234'}, z={...a,id:'alpha',name:'Яр'}, y={...a,id:'omega',name:'Альфа'};
+ const read=(list)=>{f.rows=list;for(const row of list)f.channels.set(row.id,row);
+   return Array.from(f.api.getChannels('g',null,null,null,{joinableOnly:true}),r=>[r.id,r.name]);};
+ assert.deepEqual(read([a,{...native,visible:false}]),[[a.id,bare]]);
+ assert.deepEqual(read([a,native]),[[a.id,bare+' · …1234'],[native.id,native.name]]);
+ const pair=read([a,b,native,fake,z,y]), names=new Map(pair);
+ assert.deepEqual(pair.map(([id])=>id),[a.id,b.id,native.id,fake.id,z.id,y.id]);
+ assert.deepEqual([names.get(native.id),names.get(fake.id),names.get(z.id),names.get(y.id)],[native.name,fake.name,z.name,y.name]);
+ assert.equal(names.get(a.id),bare+' · (…100…1234)');
+ assert.equal(new Set(pair.map(([,name])=>name.trim().replace(/\s+/g,' '))).size,pair.length);
+ for(const row of [a,b]){assert.ok(names.get(row.id).includes('1234'));assert.ok(!names.get(row.id).includes(row.id));
+   assert.equal(f.api.openChannelOnServer('g',row.id),true);}
+ assert.deepEqual(read([b,y,fake,a,z,native]).map(([id,name])=>name===names.get(id)),Array(6).fill(true));
+ const opaque=[{...a,id:'aa'},{...a,id:'(aa)'},{...a,id:'actual',name:bare+' · aa'}];
+ const first=new Map(read(opaque));assert.equal(new Set(first.values()).size,3);
+ assert.deepEqual(new Map(read([...opaque].reverse())),first);
+ a.name=' И́ней ';b.name='Починилось';assert.deepEqual(read([b,a]),[[b.id,b.name],[a.id,a.name]]);
 });

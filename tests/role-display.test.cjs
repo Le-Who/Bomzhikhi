@@ -3291,3 +3291,32 @@ test("same-name guild choices and their stars stay distinguishable without label
     a.name = "Новое";
     assert.deepEqual(labelRows(), [[literal.id,literal.name],[b.id,b.name],[a.id,a.name]]);
 });
+
+test("an unreadable role icon cannot remove valid roles or change the fingerprint for an absent icon", async t => {
+    const source = changeSource(), a = {id:"301",name:"Ёж"}, b = {id:"plain",name:"",icon:null};
+    const c = {id:"302",name:"Свет",icon:"Good_Hash1",unicode_emoji:"🛡️"}, d = {id:"303",name:" ",icon:""};
+    const stores = {SelectedGuildStore:{getGuildId:()=>"guild"},
+        GuildRoleStore:{...source.store(),getSortedRoles:()=>[a,b,c,d,{id:99,name:"invalid"}]}};
+    const h = mountPanel(stores,{roleId:null,favoriteRoleIds:[],excluded:{},excludedCategories:{}});
+    const fingerprint = () => JSON.stringify(h.adapter.getRoles("guild"));
+    const expected = JSON.stringify([{...a,unicodeEmoji:""},{...b,unicodeEmoji:""},
+        {id:c.id,name:c.name,icon:c.icon,unicodeEmoji:"🛡️"},{...d,unicodeEmoji:""}]);
+    assert.equal(fingerprint(),expected);
+    let n=0; const stop=h.adapter.subscribeRoles(()=>n++,expected,"guild");
+    t.after(stop);
+    const cycle={};cycle.self=cycle;
+    for(const value of [1n,cycle,{toJSON(){throw Error("decorative object must not run")}},3,true]) {
+        a.icon=value;
+        assert.equal(fingerprint(),expected);
+        await source.emitThenTick();assert.equal(n,0);
+    }
+    let gets=0;
+    Object.defineProperty(a,"icon",{configurable:true,get(){gets++;throw Error("unavailable");}});
+    assert.equal(fingerprint(),expected);assert.equal(gets,1);
+    await source.emitThenTick();assert.equal(n,0);
+    delete a.icon;
+    a.icon=null; await source.emitThenTick();assert.equal(n,1,"explicit null still differs from absent");
+    a.icon="Good_Hash2";await source.emitThenTick();assert.equal(n,2);
+    await source.emitThenTick();assert.equal(n,2);
+    assert.deepEqual(Array.from(h.adapter.getRoles("other")),[]);
+});
