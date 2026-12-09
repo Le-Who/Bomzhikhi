@@ -3,6 +3,7 @@ const {readFileSync} = require("node:fs");
 const {join} = require("node:path");
 const {runInNewContext} = require("node:vm");
 const test = require("node:test");
+const hookTree = require("../test-support/hook-tree.cjs");
 
 const path = join(__dirname, "..", "Bomzhikhi.plugin.js");
 const createPanel = runInNewContext(readFileSync(path, "utf8") + "\ncreatePanel", {module: {}}, {filename: path});
@@ -10,29 +11,16 @@ const createPanel = runInNewContext(readFileSync(path, "utf8") + "\ncreatePanel"
 // Render the two real pickers without a host client. Only focus, querySelectorAll,
 // and React's basic state/ref semantics matter to this keyboard contract.
 function openPicker(kind, query = "", saveRole, names = ["Alpha", "Beta", "Gamma"]) {
-    let cursor = 0, focus = null, closes = 0;
-    const slots = [], selected = [];
-    function slot(init) {
-        const i = cursor++;
-        if (!(i in slots)) slots[i] = init();
-        return i;
-    }
-    const React = {
-        createElement: (type, props, ...children) => ({type, props, children}),
-        useMemo: f => f(), useEffect() {}, useLayoutEffect() {},
-        useRef(value) { return slots[slot(() => ({current: value}))]; },
-        useState(value) {
-            const i = slot(() => typeof value === "function" ? value() : value);
-            return [slots[i], next => { slots[i] = typeof next === "function" ? next(slots[i]) : next; }];
-        }
-    };
+    const hooks = hookTree();
+    const selected = [];
+    let focus = null, closes = 0;
     const choices = names.map((name, i) => ({id: String(i + 1), name, unicodeEmoji: ""}));
-    const panel = createPanel({React}, {
+    const panel = createPanel({React: hooks.React}, {
         getRoles: () => choices, sortRolesByMembership: (_, roles) => roles, getProblem: () => null
     });
-    const props = {onClose: () => closes++, guildChoices: choices, guildId: "1", favoriteGuildIds: ["3"], onBrowseGuild: id => selected.push(id),
+    const props = {onClose: () => closes++, guildChoices: choices, guildId: "1", favoriteGuildIds: ["3"], onBrowseGuild: id => selected.push(id), onToggleFavoriteGuild: () => true,
         preferences: {favoriteRoleIds: ["3"], excluded: {}, excludedCategories: {}}, onRole: id => { selected.push(id); return saveRole?.(id); }};
-    const render = () => { cursor = 0; return panel(props); };
+    const render = () => hooks.render({type: panel, props});
     function find(node, pred) {
         if (Array.isArray(node)) { for (const child of node) { const found = find(child, pred); if (found) return found; } }
         else if (node?.type) return pred(node) ? node : find(node.children, pred);
@@ -49,7 +37,7 @@ function openPicker(kind, query = "", saveRole, names = ["Alpha", "Beta", "Gamma
             // The focus surrogate below represents this actual rendered option, not an arbitrary focusable node.
             assert.equal(node.type, "button", "picker options support native keyboard activation");
             assert.ok(!node.props.disabled, "an available picker option can receive focus");
-            const label = kind === "role" ? choices.find(item => node.props.title === "ID: " + item.id).name
+            const label = kind === "role" ? find(node, child => hasClass(child, "role-name"))?.children[0]
                 : node.children.at(-1);
             options.push(button(label));
         }
@@ -190,4 +178,15 @@ test('a catalog error dialog handles Escape as one layer and respects IME and an
     assert.deepEqual(press({key:'Tab'}),[0,0,0]);
     assert.deepEqual(press({repeat:true}),[0,1,1]);
     assert.deepEqual(press({}),[1,1,1]);
+});
+
+test("a held Enter on a moved guild star cannot undo its first toggle", () => {
+    const h = openPicker("guild");
+    const star = h.find(h.getPicker(), node => node.props?.["data-guild-favorite-id"] !== undefined);
+    assert.ok(star.type === "button" && !star.props.disabled);
+    const target = {dataset: {guildFavoriteId: star.props["data-guild-favorite-id"]}};
+    assert.deepEqual(h.key("Enter", target), [false, null]); // native first activation
+    assert.deepEqual(h.key("Enter", target, {repeat:true}), [true, null]);
+    assert.deepEqual(h.key(" ", target, {repeat:true}), [false, null]); // never interfere with Space
+    assert.deepEqual(h.key("Enter", target, {repeat:true, nativeEvent:{isComposing:true}}), [false, null]);
 });

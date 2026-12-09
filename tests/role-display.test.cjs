@@ -2718,13 +2718,13 @@ test("custom interval retains failed input until an explicit retry or edit", () 
     let accept = false;
     const writes = [];
     const handlers = {
-        channelRefreshSeconds: 5, onChannelRefreshSeconds: value => {
+        panelScope: {}, channelRefreshSeconds: 5, onChannelRefreshSeconds: value => {
             writes.push(value);
             if (!accept && writes.length === 1) field().props.onBlur({target});
             return accept;
         }
     };
-    const {render} = mountPanel({}, {excluded: {}, excludedCategories: {}, favoriteRoleIds: []}, null, handlers);
+    const {render, runLayoutEffects} = mountPanel({}, {excluded: {}, excludedCategories: {}, favoriteRoleIds: []}, null, handlers);
     const control = label => find(render(), n => n.props?.["aria-label"] === label);
     const field = () => control("Интервал в секундах");
     const open = () => control("Интервал автообновления списка").props.onChange({target: {value: "custom"}});
@@ -2739,6 +2739,15 @@ test("custom interval retains failed input until an explicit retry or edit", () 
     assert.deepEqual(writes, []);
     key("Enter");
     assert.deepEqual(writes, [12]); assert.equal(field().props.value, "12");
+    runLayoutEffects();
+    const suspended = handlers.panelScope.readIntervalDraft();
+    assert.equal(suspended.text, "12"); assert.equal(suspended.skipBlur, true);
+    const fresh = mountPanel({}, {excluded:{}, excludedCategories:{}, favoriteRoleIds:[]}, null,
+        {...handlers, panelScope:{}, intervalDraft:suspended, channelRefreshSeconds:30});
+    const recovered = find(fresh.render(), n => n.props?.["aria-label"] === "Интервал в секундах");
+    assert.equal(recovered.props.value, "12"); assert.equal(recovered.props.autoFocus, false);
+    recovered.props.onBlur({target});
+    assert.deepEqual(writes, [12], "mounting the recovered editor or leaving it is not consent to retry");
     field().props.onBlur({target});
     assert.deepEqual(writes, [12], "leaving a failed edit is not a retry");
     // A refused draft belongs to this open panel, even while its channels view is hidden.
@@ -3227,4 +3236,26 @@ test("role name collisions use the complete current catalogue before grouping or
     query("🛡"); assert.deepEqual(ids(), [["9004",false]]);
     const count = reads; current="other"; cls("refresh").props.onClick(); assert.deepEqual(ids(), []);
     assert.equal(reads,count,"a stale panel cannot read the new server's catalogue");
+});
+
+test("an icon failure lasts for the unchanged asset, not a subsequent return to that asset", t => {
+    const guild={id:"101", name:"Имя сервера", icon:"aa"}, role={id:"901", name:"", icon:"aa"};
+    const pane=mountPanel({SelectedGuildStore:{getGuildId:()=>guild.id},GuildRoleStore:{getSortedRoles:()=>[role]}},
+        {roleId:role.id, favoriteRoleIds:[], excluded:{}, excludedCategories:{}}, undefined,
+        {guildId:guild.id, guildChoices:[guild]});
+    t.after(pane.unmount);
+    const node=cls=>find(pane.render(),n=>hasClass(n,cls)), image=cls=>find(node(cls),n=>n.type==="img");
+    const kinds=["bomzhikhi-guild-button","bomzhikhi-role-selection"];
+    const change=hash=>{guild.icon=role.icon=hash;node("bomzhikhi-refresh").props.onClick();};
+    for(const kind of kinds)image(kind).props.onError();
+    for(const kind of kinds)assert.ok(!image(kind),"an unchanged bad asset does not retry on unrelated renders");
+    assert.match(text(node(kinds[1])),/Роль без видимого названия/);
+    change("bb");const oldImages=kinds.map(kind=>image(kind));
+    for(const img of oldImages)assert.match(img.props.src,/\/bb\.webp/);
+    change("aa");
+    for(const kind of kinds)assert.match(image(kind)?.props.src??"",/\/aa\.webp/,"returning to the original asset permits one new load");
+    oldImages.forEach(img=>img.props.onError()); // stale completion cannot suppress the new asset
+    for(const kind of kinds)assert.match(image(kind)?.props.src??"",/\/aa\.webp/);
+    assert.equal(image(kinds[0]).props.alt,"");
+    assert.equal(image(kinds[1]).props.alt,"Роль со значком");
 });

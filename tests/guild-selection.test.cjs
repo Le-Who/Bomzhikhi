@@ -121,7 +121,9 @@ test("an open ordinary picker with a failed catalog offers retry; text, but not 
                 getGuildId(){if (fail) throw Error("test details must be private"); return selected;},
                 getGuildChoices(){reads++; return [{id:selected, name}];},
                 getGuildSnapshot(){return {guildId:this.getGuildId(), choices:this.getGuildChoices()};}}});
+        p.panelGuildScope = {panel:p.panelHost};
         p.renderPanel(); const old = ui.props;
+        p.panelGuildScope.readIntervalDraft = () => ({text:"12", skipBlur:true});
         fail = true; p.updateGuild();
         assert.equal(ui.type, "section");
         const [status, retry, close] = ui.children;
@@ -135,6 +137,11 @@ test("an open ordinary picker with a failed catalog offers retry; text, but not 
         if (outcome === "close" || outcome === "other account") {
             retry.props.onClick(); assert.equal(ui, null); p.updateGuild(); p.renderPanel();
         } else retry.props.onClick();
+        const firstFocus = ui.props.focusOnOpen;
+        // Another normal snapshot can replace the scheduled recovery render before its commit.
+        p.updateGuild({guildId:selected, choices:[{id:selected, name:"After"}]});
+        assert.equal(ui.props.focusOnOpen, firstFocus);
+        assert.deepEqual(ui.props.intervalDraft, outcome === "recover" ? {text:"12", skipBlur:true} : undefined);
         assert.deepEqual(ui.props.guildChoices, [{id:selected, name:"After"}]);
         assert.deepEqual(ui.props.searchDraft, outcome === "recover" ? {kind,text:"Сыр"} : null);
         const count = reads; retry.props.onClick(); assert.equal(old.onBrowseGuild("a"), false);

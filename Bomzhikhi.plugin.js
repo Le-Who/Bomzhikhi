@@ -1840,7 +1840,8 @@ function createPanel(api, adapter, React = api.React) {
         if (isImeKey(event) || event.defaultPrevented) return;
         const inSearch = event.target === search.current;
         // A held confirmation must not choose a replacement result or repeat a refused write.
-        if (event.key === "Enter" && event.repeat && (inSearch || event.target.matches?.(selector))) {
+        if (event.key === "Enter" && event.repeat &&
+            (inSearch || event.target.matches?.(selector) || event.target.dataset?.guildFavoriteId !== undefined)) {
             event.preventDefault();
             return;
         }
@@ -1913,16 +1914,17 @@ function createPanel(api, adapter, React = api.React) {
                 onAuxClick: canAct ? event => { if (!canAct()) event.preventDefault(); } : undefined
             }, h("img", {src: icon, alt: "", draggable: false})))));
 
+    const roleLabel = role => h(RoleLabel, {key: role?.iconUrl, role});
     function RoleLabel({role}) {
-        const [failedIcon, setFailedIcon] = useState(null);
-        const icon = role?.iconUrl && role.iconUrl !== failedIcon ? role.iconUrl : null;
+        const [failed, setFailed] = useState(false);
+        const icon = !failed && role?.iconUrl;
         const label = role ? role.label || (!icon && "Роль без видимого названия") : "Выбрать роль";
 
         return h("span", { className: "bomzhikhi-role-label" },
             icon && h("img", {
                 className: "bomzhikhi-role-icon", src: icon,
                 alt: label ? "" : "Роль со значком",
-                onError: () => setFailedIcon(icon)
+                onError: () => setFailed(true)
             }),
             label && h("span", { className: "bomzhikhi-role-name" }, label));
     }
@@ -1937,16 +1939,19 @@ function createPanel(api, adapter, React = api.React) {
         return ids;
     }
 
-    function GuildAvatar({guild, lazy = false}) {
-        const [failedIcon, setFailedIcon] = useState(null);
+    function guildAvatar(guild, lazy = false) {
         const iconUrl = /^\d+$/.test(guild?.id) && typeof guild.icon === "string" && /^[\da-z_-]+$/i.test(guild.icon)
             ? `https://cdn.discordapp.com/icons/${guild.id}/${guild.icon}.webp?size=64`
             : null;
+        return h(GuildAvatar, {key: iconUrl, guild, lazy, iconUrl});
+    }
+    function GuildAvatar({guild, lazy, iconUrl}) {
+        const [failed, setFailed] = useState(false);
         const initials = guild?.acronym || guild?.name.trim().split(/\s+/).map(word => Array.from(word)[0]).join("") || "?";
         return h("span", {className: "bomzhikhi-guild-avatar", "aria-hidden": true},
-            iconUrl && iconUrl !== failedIcon
+            iconUrl && !failed
                 ? h("img", {src: iconUrl, alt: "", draggable: false, loading: lazy ? "lazy" : "eager",
-                    onError: () => setFailedIcon(iconUrl)})
+                    onError: () => setFailed(true)})
                 : Array.from(initials).slice(0, 3).join("").toLocaleUpperCase("ru"));
     }
 
@@ -1963,9 +1968,16 @@ function createPanel(api, adapter, React = api.React) {
         return action.text === null ? null : {...active, text:action.text};
     }
 
-    function RefreshOptions({channelRefreshSeconds, onChannelRefreshSeconds, autoRefreshChannels, onAutoRefreshChannels}) {
-        const [refreshIntervalDraft, setRefreshIntervalDraft] = useState(null);
-        const refreshIntervalSelect = useRef(null), ignoreIntervalBlur = useRef(false);
+    function RefreshOptions({channelRefreshSeconds, onChannelRefreshSeconds, autoRefreshChannels, onAutoRefreshChannels,
+        intervalDraft, panelScope}) {
+        const [refreshIntervalDraft, setRefreshIntervalDraft] = useState(intervalDraft?.text ?? null);
+        const refreshIntervalSelect = useRef(null), ignoreIntervalBlur = useRef(intervalDraft?.skipBlur === true);
+        // Only an explicit edit of this mounted panel may cross a temporary catalog outage.
+        useLayoutEffect(() => {
+            if (refreshIntervalDraft === null || !panelScope) return;
+            panelScope.readIntervalDraft = () => ({text:refreshIntervalDraft, skipBlur:ignoreIntervalBlur.current});
+            return () => { delete panelScope.readIntervalDraft; };
+        }, [panelScope, refreshIntervalDraft]);
         const customRefreshInterval = refreshIntervalDraft !== null ||
             (channelRefreshSeconds !== null && !CHANNEL_REFRESH_PRESETS.has(channelRefreshSeconds));
         const finishIntervalDraft = (field, returnToSelect) => {
@@ -2011,7 +2023,7 @@ function createPanel(api, adapter, React = api.React) {
                 type: "number", min: 1, max: MAX_CHANNEL_REFRESH_SECONDS, step: 1,
                 "aria-label": "Интервал в секундах", placeholder: "Секунды",
                 title: "Введите целые секунды и нажмите Enter или перейдите к другому полю",
-                autoFocus: refreshIntervalDraft !== null,
+                autoFocus: refreshIntervalDraft !== null && Boolean(refreshIntervalSelect.current),
                 value: refreshIntervalDraft ?? String(channelRefreshSeconds),
                 onChange: event => {
                     ignoreIntervalBlur.current = false;
@@ -2034,7 +2046,7 @@ function createPanel(api, adapter, React = api.React) {
     return function Panel({
         guildId, guildChoices = [], favoriteGuildIds = [], focusGuildButton, onBrowseGuild, onToggleFavoriteGuild,
         onRevealSidebar, isRoomPanelCurrent,
-        preferences, focusOnOpen, searchDraft, expandRoleMembersByDefault = false, compactRows = false, autoRefreshChannels = true,
+        preferences, focusOnOpen, searchDraft, intervalDraft, panelScope, expandRoleMembersByDefault = false, compactRows = false, autoRefreshChannels = true,
         onAutoRefreshChannels, channelRefreshSeconds = 0, onChannelRefreshSeconds, onOpenSettings,
         activeView = "channels", trackedUsers = {}, onViewChange, onTrack, onTrackByQuery, onUntrack,
         onRole, onExclude, onRestore, onClose, onToggleFavorite, onSetCategoryExcluded, onChannelSort,
@@ -2059,6 +2071,12 @@ function createPanel(api, adapter, React = api.React) {
         const restoringSearch = useRef(searchDraft?.kind);
         const [joinStatus, setJoinStatus] = useState(null);
         const panelRef = useRef(null);
+        useLayoutEffect(() => {
+            if (!panelScope) return;
+            delete panelScope.recovery;
+            panelScope.panel = panelRef.current;
+            return () => { delete panelScope.panel; };
+        }, [panelScope]);
         const contentRef = useRef(null);
         const watchedTabRef = useRef(null);
         const [watchRevision, setWatchRevision] = useState(0);
@@ -2760,7 +2778,7 @@ function createPanel(api, adapter, React = api.React) {
                     "aria-pressed": role.id === roleId, title: `ID: ${role.id}`,
                     onClick: () => selectRole(role.id)
                 },
-                h(RoleLabel, {role}),
+                roleLabel(role),
                 role.showId && h("small", { className: "bomzhikhi-role-id bomzhikhi-muted" }, role.id)))));
 
         const selectGuild = id => {
@@ -2775,7 +2793,7 @@ function createPanel(api, adapter, React = api.React) {
                 h("button", {
                     type: "button", className: "bomzhikhi-button bomzhikhi-guild-option",
                     "aria-pressed": guild.id === guildId, onClick: () => selectGuild(guild.id)
-                }, h(GuildAvatar, {guild, lazy: true}), guild.name),
+                }, guildAvatar(guild, true), guild.name),
                 h("button", {
                     type: "button", className: "bomzhikhi-button bomzhikhi-favorite-button",
                     "aria-label": `Избранный сервер: ${guild.name}`, "aria-pressed": saved,
@@ -2994,7 +3012,7 @@ function createPanel(api, adapter, React = api.React) {
                 "aria-expanded": guildPickerOpen, "aria-controls": guildPickerOpen ? "bomzhikhi-guild-picker" : undefined,
                 disabled: !guildChoices.length,
                 onClick: () => guildPickerOpen ? closePicker("guild") : openPicker("guild")
-            }, h(GuildAvatar, {guild: displayedGuild})),
+            }, guildAvatar(displayedGuild)),
             h("div", { className: "bomzhikhi-header-main", ref: titleRef },
                 h("div", null,
                     h("h2", { id: "bomzhikhi-title", className: "bomzhikhi-title" }, "Бомжихи"),
@@ -3142,7 +3160,7 @@ function createPanel(api, adapter, React = api.React) {
                     id: "bomzhikhi-role-selection", className: "bomzhikhi-role-selection",
                     title: selectedRole ? `ID: ${selectedRole.id}` : undefined
                 },
-                    h(RoleLabel, {role: selectedRole}),
+                    roleLabel(selectedRole),
                     selectedRole?.showId && h("small", { className: "bomzhikhi-role-id bomzhikhi-muted" }, selectedRole.id)),
                 h("span", { "aria-hidden": true }, pickerOpen ? "▴" : "▾")),
                 selectedRole && h("button", {
@@ -3209,7 +3227,7 @@ function createPanel(api, adapter, React = api.React) {
                             type: "button", className: "bomzhikhi-button bomzhikhi-refresh", onClick: refreshResults,
                             "aria-label": "Обновить список каналов", title: "Обновить список каналов"
                         }, h("span", { "aria-hidden": true }, "↻")))),
-                h(RefreshOptions, {channelRefreshSeconds, onChannelRefreshSeconds, autoRefreshChannels,
+                h(RefreshOptions, {channelRefreshSeconds, onChannelRefreshSeconds, autoRefreshChannels, intervalDraft, panelScope,
                     onAutoRefreshChannels: enabled => {
                         if (onAutoRefreshChannels(enabled) === false) return;
                         channelRefreshPending.current = false;
@@ -3657,9 +3675,12 @@ class BomzhikhiPanel {
         if (!this.catalogUnavailable) {
             // Keep only what the user typed on this open screen; never cache results or write this to storage.
             if (this.activeView === "channels" && this.roomPanelOwner && this.roomPanelOwner === this.adapter?.getRoomSession?.()) {
-                const input = this.panelHost?.querySelector("#bomzhikhi-role-picker input, #bomzhikhi-guild-picker input");
-                if (input?.value) this.catalogDraft = {owner:this.roomPanelOwner, guild:this.guildId,
-                    kind:input.parentElement.id === "bomzhikhi-role-picker" ? "role" : "guild", text:input.value};
+                const scope = this.panelGuildScope;
+                const input = scope?.panel?.querySelector("#bomzhikhi-role-picker input, #bomzhikhi-guild-picker input");
+                const search = input?.value ? {kind:input.parentElement.id === "bomzhikhi-role-picker" ? "role" : "guild", text:input.value} : null;
+                const interval = scope?.readIntervalDraft?.();
+                this.catalogDraft = scope?.recovery?.draft ?? (search || interval
+                    ? {owner:this.roomPanelOwner, guild:this.guildId, search, interval} : null);
             }
             this.catalogUnavailable = this.catalogEpoch = {};
             this.panelGuildScope = {};
@@ -3909,11 +3930,16 @@ class BomzhikhiPanel {
                 return {[field]: remaining};
             }
         });
+        // Same-guild updates may replace a scheduled React render before it commits.
+        if (focusOnOpen) guildScope.recovery = {focusOnOpen, draft:
+            draft && draft.guild === guildId && draft.owner === this.roomPanelOwner ? draft : null};
+        const recovery = guildScope?.recovery;
         this.panelMount.render(this.api.React.createElement(this.Panel, {
             key: guildId,
             isRoomPanelCurrent: samePanel,
             guildId,
-            guildChoices, focusOnOpen, searchDraft: draft && draft.guild === guildId && draft.owner === this.roomPanelOwner ? {kind:draft.kind, text:draft.text} : null,
+            guildChoices, focusOnOpen: recovery?.focusOnOpen, searchDraft: recovery?.draft?.search ?? null,
+            intervalDraft: recovery?.draft?.interval, panelScope: guildScope,
             favoriteGuildIds: favoriteGuildIds ?? [],
             onToggleFavoriteGuild: userId ? id => {
                 if (!isCurrent()) return false;
@@ -4004,6 +4030,7 @@ class BomzhikhiPanel {
 
     closePanel(restoreFocus, resetBrowse = true) {
         this.catalogDraft = null;
+        if (this.panelGuildScope) delete this.panelGuildScope.recovery;
         this.roomPanelOwner = null;
         this.cancelSidebarReveal?.();
         this.cancelSidebarReveal = null;
