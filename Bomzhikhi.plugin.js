@@ -774,6 +774,16 @@ function createDiscordAdapter(api) {
         };
     }
 
+    function subscribeDistinct(stores, read, listener) {
+        let previous = read();
+        return subscribe(stores, () => {
+            const next = read();
+            if (next === previous) return;
+            previous = next;
+            listener();
+        });
+    }
+
     return {
         refresh,
         getGuildId,
@@ -811,21 +821,9 @@ function createDiscordAdapter(api) {
         getChannels,
         keepVisibleChannels,
         subscribeGuild(listener) {
-            const getGuildSelection = () => JSON.stringify([getNativeGuildId(), getGuildId(), getGuildChoices()]);
-            let selection = getGuildSelection();
-            const unsubscribeGuilds = subscribe([selectedGuild, guilds, sortedGuilds], () => {
-                const next = getGuildSelection();
-                if (next === selection) return;
-                selection = next;
-                listener();
-            });
-            let accountId = getCurrentUserId();
-            const unsubscribeAccount = subscribe([users], () => {
-                const id = getCurrentUserId();
-                if (id === accountId) return;
-                accountId = id;
-                listener();
-            });
+            const unsubscribeGuilds = subscribeDistinct([selectedGuild, guilds, sortedGuilds],
+                () => JSON.stringify([getNativeGuildId(), getGuildId(), getGuildChoices()]), listener);
+            const unsubscribeAccount = subscribeDistinct([users], getCurrentUserId, listener);
             return () => {
                 unsubscribeGuilds();
                 unsubscribeAccount();
@@ -855,14 +853,7 @@ function createDiscordAdapter(api) {
             return subscribe([permissions, channels, guildChannels], listener);
         },
         subscribeRoles(listener) {
-            const readRoles = () => JSON.stringify(getRoles(getGuildId()));
-            let previous = readRoles();
-            return subscribe([guildRoles], () => {
-                const next = readRoles();
-                if (next === previous) return;
-                previous = next;
-                listener();
-            });
+            return subscribeDistinct([guildRoles], () => JSON.stringify(getRoles(getGuildId())), listener);
         },
         subscribeRoleCounts(listener) {
             return subscribe([guildRoleMemberCounts], listener);
@@ -982,54 +973,37 @@ function createDiscordAdapter(api) {
 
 // @end-addon-only
 const hostModalSelector = ':is([aria-modal="true"], .bd-modal-wrapper):not([hidden], [aria-hidden="true"], #bomzhikhi-root *)';
+// Each row is [token, dark, light]; an omitted light value inherits the dark default.
+const themeDeclarations = column => [
+    ["panel", "#1a1b23", "#fcfbff"],
+    ["surface", "#242630", "#f2f0f8"],
+    ["input", "#181922", "#fff"],
+    ["hover", "#303241", "#e8e4f2"],
+    ["border", "#404252", "#bdb7cb"],
+    ["control-border", "#746f86", "#8e859c"],
+    ["divider", "#323442", "#dbd6e6"],
+    ["text", "#f6f4fb", "#242133"],
+    ["muted", "#b4b5c7", "#5c576f"],
+    ["accent", "#c2b4ff", "#5c40ad"],
+    ["focus", "#c4b7ff", "#6545c5"],
+    ["selected", "#322b4b", "#ebe2fd"],
+    ["primary", "#6c50cd", "#6046bc"],
+    ["primary-hover", "#765ad3", "#5138a8"],
+    ["primary-text", "#fff"],
+    ["favorite", "#ffd479", "#835707"],
+    ["connected", "#a5eedc", "#245e55"],
+    ["connected-surface", "#1e3031", "#e7f5f0"],
+    ["connected-border", "#447973", "#80a89b"],
+    ["error", "#ffb0bb", "#a02140"],
+    ["camera", "#96eac5", "#17674e"],
+    ["stream", "#a8ccff", "#23588d"]
+].reduce((css, token) => token[column] ? css + `
+    --bomzhikhi-${token[0]}: ${token[column]};` : css, "");
 const panelCss = `
-#bomzhikhi-root {
-    --bomzhikhi-panel: #1a1b23;
-    --bomzhikhi-surface: #242630;
-    --bomzhikhi-input: #181922;
-    --bomzhikhi-hover: #303241;
-    --bomzhikhi-border: #404252;
-    --bomzhikhi-control-border: #746f86;
-    --bomzhikhi-divider: #323442;
-    --bomzhikhi-text: #f6f4fb;
-    --bomzhikhi-muted: #b4b5c7;
-    --bomzhikhi-accent: #c2b4ff;
-    --bomzhikhi-focus: #c4b7ff;
-    --bomzhikhi-selected: #322b4b;
-    --bomzhikhi-primary: #6c50cd;
-    --bomzhikhi-primary-hover: #765ad3;
-    --bomzhikhi-primary-text: #fff;
-    --bomzhikhi-favorite: #ffd479;
-    --bomzhikhi-connected: #a5eedc;
-    --bomzhikhi-connected-surface: #1e3031;
-    --bomzhikhi-connected-border: #447973;
-    --bomzhikhi-error: #ffb0bb;
-    --bomzhikhi-camera: #96eac5;
-    --bomzhikhi-stream: #a8ccff;
+#bomzhikhi-root {${themeDeclarations(1)}
     color-scheme: dark;
 }
-.theme-light #bomzhikhi-root {
-    --bomzhikhi-panel: #fcfbff;
-    --bomzhikhi-surface: #f2f0f8;
-    --bomzhikhi-input: #fff;
-    --bomzhikhi-hover: #e8e4f2;
-    --bomzhikhi-border: #bdb7cb;
-    --bomzhikhi-control-border: #8e859c;
-    --bomzhikhi-divider: #dbd6e6;
-    --bomzhikhi-text: #242133;
-    --bomzhikhi-muted: #5c576f;
-    --bomzhikhi-accent: #5c40ad;
-    --bomzhikhi-focus: #6545c5;
-    --bomzhikhi-selected: #ebe2fd;
-    --bomzhikhi-primary: #6046bc;
-    --bomzhikhi-primary-hover: #5138a8;
-    --bomzhikhi-favorite: #835707;
-    --bomzhikhi-connected: #245e55;
-    --bomzhikhi-connected-surface: #e7f5f0;
-    --bomzhikhi-connected-border: #80a89b;
-    --bomzhikhi-error: #a02140;
-    --bomzhikhi-camera: #17674e;
-    --bomzhikhi-stream: #23588d;
+.theme-light #bomzhikhi-root {${themeDeclarations(2)}
     color-scheme: light;
 }
 #bomzhikhi-root .bomzhikhi-panel {
@@ -1476,6 +1450,7 @@ body:has(${hostModalSelector}) #bomzhikhi-root .bomzhikhi-panel {
 }
 #bomzhikhi-root .bomzhikhi-channel-button:hover:not(:disabled, [aria-disabled="true"]) { background: var(--bomzhikhi-primary-hover); }
 #bomzhikhi-root .bomzhikhi-channel-button:focus-visible { outline-color: var(--bomzhikhi-primary-text); }
+.theme-light #bomzhikhi-root .bomzhikhi-channel-button[aria-disabled="true"]:focus-visible { outline-color: var(--bomzhikhi-focus); }
 #bomzhikhi-root .bomzhikhi-channel-button:is(:disabled, [aria-disabled="true"]) {
     background: var(--bomzhikhi-hover);
     border-color: var(--bomzhikhi-border);
@@ -1711,9 +1686,10 @@ function createPanel(api, adapter, React = api.React) {
         openChannel: "M9 4H4v12h12v-5m-7 0 7-7m-5 0h5v5",
         add: "M10 4v12M4 10h12"
     };
-    const icon = name => h("svg", {viewBox: "0 0 20 20", "aria-hidden": true, fill: "none",
+    const iconNodes = typeof h === "function" ? Object.fromEntries(Object.entries(icons).map(([name, d]) => [name, h("svg", {viewBox: "0 0 20 20", "aria-hidden": true, fill: "none",
         stroke: "currentColor", strokeWidth: 1.5, strokeLinecap: "round", strokeLinejoin: "round"},
-    h("path", {d: icons[name]}));
+    h("path", {d}))])) : {};
+    const icon = name => iconNodes[name];
     const collator = new Intl.Collator("ru", { numeric: true, sensitivity: "base" });
     const traitList = new Intl.ListFormat("ru");
     const compareByName = (a, b) => collator.compare(a.name, b.name) ||
@@ -1725,6 +1701,7 @@ function createPanel(api, adapter, React = api.React) {
         ""
     );
 
+    const focusConnected = (...targets) => targets.find(node => node?.isConnected && !node.disabled)?.focus({preventScroll: true});
     const pickerKeys = (event, search, container, selector, first, select) => {
         if (event.nativeEvent.isComposing || event.defaultPrevented) return;
         const inSearch = event.target === search.current;
@@ -1761,13 +1738,14 @@ function createPanel(api, adapter, React = api.React) {
             onClick: async event => {
                 event.stopPropagation();
                 const button = event.currentTarget;
+                const panel = button.closest(".bomzhikhi-panel");
                 const opened = await adapter.openMemberProfile(id, {
                     guildId: contextGuildId, channelId: contextChannelId,
                     onModalClose: () => window.requestAnimationFrame(() => {
                         if (button.isConnected) button.focus({preventScroll: true});
                     })
                 });
-                if (!opened) api.UI?.showToast?.("Не удалось открыть профиль в Discord.", {type: "error"});
+                if (!opened && panel?.isConnected) api.UI?.showToast?.("Не удалось открыть профиль в Discord.", {type: "error"});
             }
         }, name) : h("span", {className: "bomzhikhi-member-name"}, name),
         (camera || stream || mute || deaf) && h("span", {className: "bomzhikhi-member-media"},
@@ -1858,6 +1836,8 @@ function createPanel(api, adapter, React = api.React) {
         const guildPickerRef = useRef(null);
         const focusedGuildFavorite = useRef(null);
         const roleButtonRef = useRef(null);
+        const roleOpener = useRef(null);
+        const focusedPickerControl = useRef(null);
         const resultsRef = useRef(null);
         const exclusionsRef = useRef(null);
         const categorySummaryRef = useRef(null);
@@ -2109,11 +2089,15 @@ function createPanel(api, adapter, React = api.React) {
                 .filter(([id]) => !known.has(id))
                 .map(([id, name]) => ({ id, name, unavailable: true })));
         }, [guildId, excludedCategories, accessRevision, manualRefresh, categoriesOpen, watching]);
-        const categoryNames = new Map();
-        for (const category of categories) {
-            const key = normalizeRoleName(category.name);
-            categoryNames.set(key, (categoryNames.get(key) ?? 0) + 1);
-        }
+        const categoryLabels = useMemo(() => {
+            const counts = new Map();
+            const labels = categories.map(({name}) => {
+                const key = normalizeRoleName(name);
+                counts.set(key, (counts.get(key) ?? 0) + 1);
+                return {key, text: key ? trimRolePadding(name) : "Категория без видимого названия"};
+            });
+            return labels.map(({key, text}) => ({text, showId: !key || counts.get(key) > 1}));
+        }, [categories]);
 
         const captureScroll = () => {
             const content = contentRef.current;
@@ -2341,6 +2325,7 @@ function createPanel(api, adapter, React = api.React) {
 
         useEffect(() => {
             if (pickerOpen) searchRef.current?.focus({preventScroll: true});
+            else roleOpener.current = null;
         }, [pickerOpen]);
 
         useLayoutEffect(() => {
@@ -2378,7 +2363,25 @@ function createPanel(api, adapter, React = api.React) {
             pendingJoin.current = null;
         }, [guildId]);
 
-        const openPicker = () => {
+        const pickerFocus = useMemo(() => ({
+            onFocus: event => { focusedPickerControl.current = event.target; },
+            onBlur: event => {
+                if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) focusedPickerControl.current = null;
+            }
+        }), []);
+        useLayoutEffect(() => {
+            const previous = focusedPickerControl.current;
+            if (!previous || previous.isConnected) return;
+            focusedPickerControl.current = null;
+            // Re-anchor only a removed, previously focused control; never steal focus after Tab.
+            const doc = previous.ownerDocument;
+            if (doc.activeElement === doc.body && doc.hasFocus()) {
+                (guildPickerOpen ? guildSearchRef : pickerOpen ? searchRef : null)?.current?.focus({preventScroll: true});
+            }
+        });
+
+        const openPicker = (trigger = roleButtonRef.current) => {
+            roleOpener.current = trigger;
             revealSelectedRole.current = roleId ? {order: null, top: null} : null;
             setGuildQuery(null);
             setRoleQuery("");
@@ -2387,7 +2390,9 @@ function createPanel(api, adapter, React = api.React) {
         const closePicker = () => {
             revealSelectedRole.current = null;
             setRoleQuery(null);
-            roleButtonRef.current?.focus({preventScroll: true});
+            const trigger = pickerOpen ? roleOpener.current : null;
+            roleOpener.current = null;
+            focusConnected(trigger, roleButtonRef.current, panelRef.current);
         };
 
         const selectRole = (id) => {
@@ -2395,10 +2400,10 @@ function createPanel(api, adapter, React = api.React) {
             closePicker();
         };
 
-        const toggleRole = () => {
+        const toggleRole = event => {
             if (!selectedRole) {
                 if (pickerOpen) closePicker();
-                else openPicker();
+                else openPicker(event?.currentTarget);
                 return;
             }
             setRoleQuery(null);
@@ -2433,7 +2438,7 @@ function createPanel(api, adapter, React = api.React) {
 
         const closeGuildPicker = () => {
             setGuildQuery(null);
-            guildButtonRef.current?.focus({preventScroll: true});
+            focusConnected(guildButtonRef.current, panelRef.current);
         };
 
         const selectGuild = id => {
@@ -2657,7 +2662,7 @@ function createPanel(api, adapter, React = api.React) {
             }, h("span", { "aria-hidden": true }, "×"))),
         guildPickerOpen && h("section", {
             id: "bomzhikhi-guild-picker", className: "bomzhikhi-guild-picker", "aria-label": "Серверы",
-            ref: guildPickerRef, onKeyDown: handleGuildPickerKeys
+            ...pickerFocus, ref: guildPickerRef, onKeyDown: handleGuildPickerKeys
         },
             h("input", {
                 type: "search", className: "bomzhikhi-search", ref: guildSearchRef, "aria-label": "Поиск сервера",
@@ -2797,7 +2802,7 @@ function createPanel(api, adapter, React = api.React) {
                     onClick: () => selectRole(null)
                 }, h("span", { "aria-hidden": true }, "×"))),
                 pickerOpen && h("div", {
-                    className: "bomzhikhi-role-picker", id: "bomzhikhi-role-picker", ref: rolePickerRef, onKeyDown: handlePickerKeys
+                    ...pickerFocus, className: "bomzhikhi-role-picker", id: "bomzhikhi-role-picker", ref: rolePickerRef, onKeyDown: handlePickerKeys
                 },
                     h("input", {
                         type: "search", className: "bomzhikhi-search", ref: searchRef,
@@ -2924,8 +2929,8 @@ function createPanel(api, adapter, React = api.React) {
                     categoriesOpen && (categories.length > 0
                         ? h(React.Fragment, null,
                             h("p", { className: "bomzhikhi-muted" }, "Отметьте категории, чтобы скрыть их голосовые каналы из результатов."),
-                            h("ul", { className: "bomzhikhi-members" }, categories.map(category => {
-                                const key = normalizeRoleName(category.name);
+                            h("ul", { className: "bomzhikhi-members" }, categories.map((category, index) => {
+                                const label = categoryLabels[index];
                                 return h("li", { key: category.id },
                                     h("label", { className: "bomzhikhi-category-option", title: `ID: ${category.id}` },
                                         h("input", {
@@ -2937,8 +2942,8 @@ function createPanel(api, adapter, React = api.React) {
                                             }
                                         }),
                                         h("span", { className: "bomzhikhi-category-label" },
-                                            h("span", null, key ? trimRolePadding(category.name) : "Категория без видимого названия"),
-                                            (!key || categoryNames.get(key) > 1) &&
+                                            h("span", null, label.text),
+                                            label.showId &&
                                                 h("small", { className: "bomzhikhi-role-id" }, category.id),
                                             category.unavailable && h("small", { className: "bomzhikhi-tag" }, "Недоступна"))));
                             })))

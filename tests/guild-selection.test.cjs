@@ -3,7 +3,7 @@ const assert = require("node:assert/strict");
 const {readFileSync} = require("node:fs");
 const {join} = require("node:path");
 const {runInNewContext} = require("node:vm");
-const make = runInNewContext(readFileSync(join(__dirname, "..", "Bomzhikhi.plugin.js"), "utf8") + "\ncreateDiscordAdapter", {module: {}});
+const make = runInNewContext(readFileSync(join(__dirname, "..", "Bomzhikhi.plugin.js"), "utf8") + "\ncreateDiscordAdapter", {module: {}, queueMicrotask});
 const guild = id => ({id, name: id});
 function fixture() {
     const s = {native: null, catalog: {}, enumerations: 0};
@@ -41,4 +41,28 @@ test("a temporarily empty catalog preserves manual selection; a nonempty replace
     s.catalog = undefined; s.native = "native-before-store"; assert.equal(read(), s.native);
     s.set(Object.assign(Object.create(null), {b: guild("b"), a: guild("a")}));
     s.native = null; assert.equal(read(), "a");
+});
+
+test("shared store bursts stay distinct; stopping one subscription cancels its queued delivery only", async () => {
+    let name = "First", account = "A", role = "Role";
+    const listeners = new Set(), calls = [];
+    const store = {
+        getGuildId: () => "g", getGuilds: () => ({g: {id: "g", name}}),
+        getCurrentUser: () => ({id: account}), getSortedRoles: () => [{id: "r", name: role}],
+        addChangeListener: cb => listeners.add(cb), removeChangeListener: cb => listeners.delete(cb)
+    };
+    const sources = {SelectedGuildStore: store, GuildStore: store, SortedGuildStore: store, GuildRoleStore: store, UserStore: store};
+    const adapter = make({Webpack: {getStore: key => sources[key], getByKeys: () => undefined}});
+    const notify = (...args) => calls.push(args), burst = () => { for (const cb of listeners) { cb(1); cb(2); } };
+    const guildOff = adapter.subscribeGuild(notify), roleOff = adapter.subscribeRoles(notify);
+    assert.equal(listeners.size, 3);
+    burst(); await Promise.resolve(); assert.deepEqual(calls, []);
+    name = "Second"; account = "B"; role = "Next"; burst();
+    assert.deepEqual(calls, []); await Promise.resolve(); assert.deepEqual(calls, [[], [], []]);
+    calls.length = 0;
+    name = "Last"; account = "C"; role = "Final"; burst();
+    guildOff(); guildOff(); assert.equal(listeners.size, 1);
+    await Promise.resolve(); assert.deepEqual(calls, [[]], "only the role subscription survives");
+    role = "Retired"; burst(); roleOff(); assert.equal(listeners.size, 0);
+    await Promise.resolve(); assert.deepEqual(calls, [[]]);
 });

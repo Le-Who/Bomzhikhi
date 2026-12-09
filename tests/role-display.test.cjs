@@ -19,7 +19,7 @@ const roles = [
 function mountPanel(stores, preferences, voiceConnect, handlers = {}, getByStrings) {
     const state = [];
     const effects = [];
-    const layoutEffects = [];
+    const layoutEffects = [], committedLayoutDeps = [];
     const frames = new Map();
     const timers = new Map();
     let time = 0;
@@ -54,7 +54,7 @@ function mountPanel(stores, preferences, voiceConnect, handlers = {}, getByStrin
             return state[index];
         },
         useEffect: callback => effects.push(callback),
-        useLayoutEffect: callback => layoutEffects.push(callback)
+        useLayoutEffect: (callback, deps) => layoutEffects.push({callback, deps})
     };
     const window = {
         requestAnimationFrame(callback) {
@@ -90,11 +90,15 @@ function mountPanel(stores, preferences, voiceConnect, handlers = {}, getByStrin
     };
     render();
     return {
-        adapter,
+        api, adapter,
         render,
         stateWrites: () => stateWrites,
         runEffects: () => effects.map(effect => effect()),
-        runLayoutEffects: () => layoutEffects.forEach(effect => effect()),
+        runLayoutEffects: () => layoutEffects.forEach(({callback, deps}, i) => {
+            const old = committedLayoutDeps[i];
+            committedLayoutDeps[i] = deps;
+            if (!old || !deps || old.length !== deps.length || deps.some((v, j) => !Object.is(v, old[j]))) callback();
+        }),
         advanceTime(ms) {
             const target = time + ms;
             for (;;) {
@@ -2121,14 +2125,15 @@ test("Discord profile buttons use participant context and restore focus without 
     };
     const preferences = {roleId: "guild", favoriteRoleIds: [], excluded: {[excluded]: "Excluded"}, excludedCategories: {}};
     const handlers = {trackedUsers: {[tracked]: "Tracked"}};
-    const {render, flushFrames} = mountPanel(stores, preferences, undefined, handlers, needle => {
+    let hostReply;
+    const {api, render, flushFrames} = mountPanel(stores, preferences, undefined, handlers, needle => {
         assert.equal(needle, 'type:"USER_PROFILE_MODAL_OPEN"');
-        return options => { calls.push(options); };
+        return options => { calls.push(options); return hostReply; };
     });
     openRoster(render, "Home");
     let stopped = 0;
     let focuses = 0;
-    const click = {stopPropagation() { stopped++; }, currentTarget: {isConnected: true,
+    const click = {stopPropagation() { stopped++; }, currentTarget: {isConnected: true, closest() { return this; },
         focus(options) { assert.equal(options.preventScroll, true); focuses++; }}};
     await action(render(), "Открыть профиль Discord: Member").props.onClick(click);
     assert.equal(action(render(), "Состав канала «Home»").props["aria-expanded"], true);
@@ -2151,6 +2156,21 @@ test("Discord profile buttons use participant context and restore focus without 
     flushFrames();
     assert.equal(focuses, 1);
 
+    handlers.activeView = "channels";
+    const messages = [];
+    api.UI = {showToast: message => messages.push(message)};
+    for (const panelStillOpen of [false, true]) {
+        const owner = {isConnected: true};
+        const target = {isConnected: true, closest: () => owner};
+        let finish;
+        hostReply = new Promise(done => { finish = done; });
+        const pending = action(render(), "Открыть профиль Discord: Member").props.onClick({currentTarget: target, stopPropagation() {}});
+        target.isConnected = false; // the row may disappear in the same panel, too
+        owner.isConnected = panelStillOpen;
+        finish(false);
+        await pending;
+        assert.equal(messages.length, Number(panelStillOpen));
+    }
     const unavailable = mountPanel(stores, preferences);
     assert.equal(await unavailable.adapter.openMemberProfile(member), false);
 });
@@ -2188,7 +2208,7 @@ test("profile cache updates only refresh tracking when a watched display name ch
     cleanups = runEffects();
     const initialReads = indexReads;
     cachedUser = {...cachedUser, avatar: "new-avatar"};
-    await profile.props.onClick({stopPropagation() {}, currentTarget: {}});
+    await profile.props.onClick({stopPropagation() {}, currentTarget: {isConnected: true, closest() { return this; }}});
     assert.equal(flushFrames(), 0);
     assert.equal(indexReads, initialReads);
 
@@ -2310,7 +2330,7 @@ test("excluded profile identities reuse unchanged content without reusing restor
         return panel;
     };
     const profile = (tree, name) => action(tree, "Открыть профиль Discord: " + name);
-    const clickProfile = (tree, name) => profile(tree, name).props.onClick({currentTarget: {}, stopPropagation() {}});
+    const clickProfile = (tree, name) => profile(tree, name).props.onClick({currentTarget: {isConnected: true, closest() { return this; }}, stopPropagation() {}});
     let panel = open(), tree = panel.render(), identity = profile(tree, "Первый").props;
     preferences.excluded = {...preferences.excluded};
     handlers.onRestore = id => restored.push(["new", id]);
@@ -2348,7 +2368,7 @@ test("guild search keeps the current choices and keyboard selection after a same
     const ids = tree => findAll(tree, node => hasClass(node, "bomzhikhi-guild-row")).map(node => node.props.key);
     const type = value => input(render()).props.onChange({target: {value}});
     let focused = 0;
-    button(render()).props.ref.current = {focus() { focused++; }};
+    button(render()).props.ref.current = {isConnected: true, focus() { focused++; }};
     button(render()).props.onClick();
     type("е\u0308"); // decomposed uppercase/lowercase variations share the existing normalizer
     assert.deepEqual(ids(render()), ["c", "b"]);
@@ -2394,4 +2414,99 @@ test("outer display padding preserves exact role ID and mention lookup ahead of 
     }
     assert.deepEqual(ids("<@&10\u200b01>"),["ID: 1004"]); // don't construct exact IDs from fragments
     assert.deepEqual(ids("ID 1001"),["ID: 1002"]);
+});
+
+test("Escape from the role picker returns focus to the button which actually opened it", () => {
+    const {render} = mountPanel({GuildRoleStore: {getSortedRoles: () => roles}},
+        {excluded: {}, excludedCategories: {}, favoriteRoleIds: []});
+    const focused = [];
+    const header = {isConnected: true, focus: () => focused.push("header")};
+    const opener = find(render(), node => hasClass(node, "bomzhikhi-role-button")).props.ref;
+    opener.current = {isConnected: true, focus: () => focused.push("selection")};
+    find(render(), node => node.props?.id === "bomzhikhi-role-heading").props.onClick({currentTarget: header});
+    const panel = render();
+    assert.ok(find(panel, node => node.props?.id === "bomzhikhi-role-picker"));
+    panel.props.onKeyDown({key: "Escape", nativeEvent: {}, preventDefault() {}, stopPropagation() {}});
+    assert.deepEqual(focused, ["header"]);
+    assert.equal(find(render(), node => node.props?.id === "bomzhikhi-role-picker"), undefined);
+});
+
+test("guild picker recovers a removed option, but respects focus that has already left", () => {
+    const choices = [{id: "guild", name: "A"}, {id: "two", name: "B"}];
+    for (const movedAway of [false, true]) {
+        const handlers = {guildChoices: [...choices], favoriteGuildIds: []};
+        const {render, runLayoutEffects} = mountPanel({}, {excluded: {}, excludedCategories: {}, favoriteRoleIds: []}, null, handlers);
+        find(render(), node => hasClass(node, "bomzhikhi-guild-button")).props.onClick();
+        const picker = find(render(), node => hasClass(node, "bomzhikhi-guild-picker"));
+        const body = {}, other = {}, doc = {body, hasFocus: () => true};
+        const option = {isConnected: true, ownerDocument: doc};
+        const search = {focus() { doc.activeElement = this; }};
+        find(picker, node => node.type === "input").props.ref.current = search;
+        runLayoutEffects(); // commit the opened picker before changing its existing array
+        picker.props.onFocus?.({target: option});
+        if (movedAway) picker.props.onBlur?.({currentTarget: {contains: () => false}, relatedTarget: other});
+        handlers.guildChoices.pop(); // same object, not a replacement
+        doc.activeElement = body; // removed focus, or the element previously reached by Tab subsequently disappeared
+        option.isConnected = false;
+        render();
+        runLayoutEffects();
+        assert.equal(doc.activeElement, movedAway ? body : search);
+    }
+});
+
+test("room counters share only decorative glyphs, never their labels or live join actions", async t => {
+    const blocked = [];
+    const {render, voiceCalls} = mountVoiceSearch(t, {cameraUsers: ["matching"], blockedChannels: blocked});
+    const tree = render(), cameras = findAll(tree, node =>
+        hasClass(node, "bomzhikhi-channel-counter") && node.props["data-kind"] === "camera");
+    assert.equal(cameras.length, 2);
+    assert.notEqual(cameras[0].props.title, cameras[1].props.title);
+    const icons = cameras.map(counter => counter.children[0]);
+    assert.equal(icons[0].type, "svg");
+    assert.equal(icons[0].props, icons[1].props);
+    assert.equal(icons[0].props["aria-hidden"], true);
+    assert.equal(icons[0].props.stroke, "currentColor");
+    assert.equal(icons[0].props.onClick, undefined);
+    assert.equal(icons[0].props.ref, undefined);
+    const old = action(tree, "Подключиться к каналу «Alpha»");
+    blocked.push("other");
+    await old.props.onClick();
+    assert.deepEqual(voiceCalls, []);
+    blocked.pop();
+    await action(render(), "Подключиться к каналу «Alpha»").props.onClick();
+    assert.deepEqual(voiceCalls, ["other"]);
+});
+
+test("category labels follow in-place store edits, checkbox changes and lost access; closed filters never read categories", async () => {
+    const records = ["Берёза", "Берёза".normalize("NFD"), "Ель"].map((name,i) =>
+        ({id: String(8001+i), type: 4, guild_id: "guild", name}));
+    const entries=records.map(channel=>({channel})); const listeners=new Set(), denied=new Set();
+    const prefs={roleId:null,favoriteRoleIds:[],excluded:{},excludedCategories:{}};
+    const calls=[], handlers={onSetCategoryExcluded:(category,value)=>calls.push([category.id,category.name,value])};
+    const {adapter,render,runEffects,flushFrames}=mountPanel({
+        SelectedGuildStore:{getGuildId:()=>"guild"},GuildChannelStore:{getChannels:()=>({4:entries})},
+        PermissionStore:{can:(_,channel)=>!denied.has(channel.id), addChangeListener:cb=>listeners.add(cb),
+            removeChangeListener:cb=>listeners.delete(cb)}
+    },prefs,undefined,handlers);
+    let reads=0;const read=adapter.getCategories;adapter.getCategories=id=>{reads++;return read(id);};
+    const toggle=open=>find(render(),n=>hasClass(n,"bomzhikhi-category-exclusions")).props.onToggle({currentTarget:{open}});
+    const options=()=>new Map(findAll(render(), n=>hasClass(n,"bomzhikhi-category-option")).map(n=>[n.props.title.slice(4),n]));
+    const showsId=node=>Boolean(find(node,n=>hasClass(n,"bomzhikhi-role-id")));
+    const checked=node=>find(node,n=>n.type==="input").props.checked;
+    assert.equal(options().size,0); render(); assert.equal(reads,0);
+    toggle(true);let rows=options();assert.deepEqual([...rows.keys()],["8001","8002","8003"]);
+    assert.deepEqual([...rows.values()].map(showsId),[true,true,false]);
+    const cleanup=runEffects();try {
+        prefs.excludedCategories["8002"]=records[1].name;
+        rows=options();assert.equal(checked(rows.get("8002")),true);
+        records[0].name="Осина";denied.add("8002");entries.reverse();
+        for(const cb of listeners)cb();await Promise.resolve();assert.ok(flushFrames());
+        rows=options();assert.deepEqual([...rows.keys()],["8003","8001","8002"]);
+        assert.deepEqual([...rows.values()].map(showsId),[false,false,false]);
+        const unavailable=rows.get("8002");assert.match(text(unavailable),/Недоступна/);assert.ok(checked(unavailable));
+        find(unavailable,n=>n.type==="input").props.onChange({target:{checked:false}});
+        assert.deepEqual(calls,[["8002",records[1].name,false]]);
+        assert.match(text(rows.get("8001")),/Осина/);
+    } finally {cleanup.forEach(cb=>cb?.());}
+    toggle(false);const before=reads;assert.equal(options().size,0);render();assert.equal(reads,before);
 });
