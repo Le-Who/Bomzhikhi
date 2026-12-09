@@ -239,6 +239,20 @@ const normalizeRoleName = name => name
     .normalize("NFC")
     .toLocaleLowerCase("ru");
 
+function isImeKey(event) {
+    const key = event.nativeEvent ?? event;
+    return key.isComposing || key.keyCode === 229;
+}
+
+function consumeEscape(event) {
+    if (event.key !== "Escape" || event.defaultPrevented || isImeKey(event)) return false;
+    const layer = event.target?.closest?.('dialog, [role="dialog"], [role="alertdialog"]');
+    if (layer && layer !== event.currentTarget) return false;
+    event.preventDefault();
+    event.stopPropagation();
+    return !event.repeat; // A held key belongs to the first layer and must not close the next one.
+}
+
 // Stop every attempted binding, including an add that attached before it threw.
 function withSubscriptions(attach) {
     const cleanups = [];
@@ -931,8 +945,9 @@ function createDiscordAdapter(api) {
         subscribeChannelAccess(listener) {
             return subscribe([permissions, channels, guildChannels], listener);
         },
-        subscribeRoles(listener, rendered) {
-            return subscribeDistinct([guildRoles], () => JSON.stringify(readPanelRoles(getRoles, getGuildId())), listener, rendered);
+        subscribeRoles(listener, rendered, guildId) {
+            const read = () => readPanelRoles(getRoles, guildId === undefined ? getGuildId() : guildId);
+            return subscribeDistinct([guildRoles], () => JSON.stringify(read()), listener, rendered);
         },
         subscribeRoleCounts(listener) {
             return subscribe([guildRoleMemberCounts], listener);
@@ -1821,10 +1836,6 @@ function createPanel(api, adapter, React = api.React) {
     );
 
     const focusConnected = (...targets) => targets.find(node => node?.isConnected && !node.disabled)?.focus({preventScroll: true});
-    const isImeKey = event => {
-        const key = event.nativeEvent ?? event;
-        return key.isComposing || key.keyCode === 229;
-    };
     const pickerKeys = (event, search, container, selector, first, select) => {
         if (isImeKey(event) || event.defaultPrevented) return;
         const inSearch = event.target === search.current;
@@ -2352,6 +2363,23 @@ function createPanel(api, adapter, React = api.React) {
             return labels.map(({key, text}) => ({text, showId: !key || counts.get(key) > 1}));
         }, [categories]);
 
+        // Keep the mounted checkbox list across unrelated input; new access, selection or actions replace it.
+        const categoryOptions = useMemo(() => !categories.length ? null :
+            h("ul", { className: "bomzhikhi-members" }, categories.map((category, index) => {
+                const label = categoryLabels[index];
+                return h("li", { key: category.id },
+                    h("label", { className: "bomzhikhi-category-option", title: `ID: ${category.id}` },
+                        h("input", {
+                            type: "checkbox", checked: excludedCategoryIds.has(category.id),
+                            onChange: event => onSetCategoryExcluded({id: category.id, name: category.name}, event.target.checked)
+                        }),
+                        h("span", { className: "bomzhikhi-category-label" },
+                            h("span", null, label.text),
+                            label.showId &&
+                                h("small", { className: "bomzhikhi-role-id" }, category.id),
+                            category.unavailable && h("small", { className: "bomzhikhi-tag" }, "Недоступна"))));
+            })), [categories, categoryLabels, excludedCategoryIds, onSetCategoryExcluded]);
+
         const captureScroll = () => {
             const content = contentRef.current;
             if (!content?.scrollTop || scrollAnchor.current) return;
@@ -2388,7 +2416,7 @@ function createPanel(api, adapter, React = api.React) {
 
         useEffect(() => withSubscriptions(own => {
             if (watching) {
-                own(adapter.subscribeRoles(() => { rolesChangedWhileHidden.current = true; }));
+                own(adapter.subscribeRoles(() => { rolesChangedWhileHidden.current = true; }, undefined, guildId));
                 if (!timedRefresh || !searchActive) return;
                 const markPending = () => { channelRefreshPending.current = true; };
                 own(adapter.subscribeChannelRosters(markPending));
@@ -2494,7 +2522,7 @@ function createPanel(api, adapter, React = api.React) {
             own(adapter.subscribeRoles(() => {
                 refreshRoles = true;
                 queueFrame();
-            }, renderedRoles));
+            }, renderedRoles, guildId));
             if (rolesChangedWhileHidden.current) {
                 rolesChangedWhileHidden.current = false;
                 refreshRoles = true;
@@ -2761,10 +2789,7 @@ function createPanel(api, adapter, React = api.React) {
         });
 
         const handleEscape = (event) => {
-            if (event.key !== "Escape" || event.defaultPrevented || isImeKey(event)) return;
-            event.preventDefault();
-            event.stopPropagation();
-            if (event.repeat) return; // One press dismisses one layer, even after focus returns to its opener.
+            if (!consumeEscape(event)) return;
             if (watching && watchAddOpen) closeWatchAdd();
             else if (guildPickerOpen) closePicker("guild");
             else if (pickerOpen) closePicker();
@@ -3234,20 +3259,7 @@ function createPanel(api, adapter, React = api.React) {
                     categoriesOpen && (categories.length > 0
                         ? h(React.Fragment, null,
                             h("p", { className: "bomzhikhi-muted" }, "Отметьте категории, чтобы скрыть их голосовые каналы из результатов."),
-                            h("ul", { className: "bomzhikhi-members" }, categories.map((category, index) => {
-                                const label = categoryLabels[index];
-                                return h("li", { key: category.id },
-                                    h("label", { className: "bomzhikhi-category-option", title: `ID: ${category.id}` },
-                                        h("input", {
-                                            type: "checkbox", checked: excludedCategoryIds.has(category.id),
-                                            onChange: event => onSetCategoryExcluded({id: category.id, name: category.name}, event.target.checked)
-                                        }),
-                                        h("span", { className: "bomzhikhi-category-label" },
-                                            h("span", null, label.text),
-                                            label.showId &&
-                                                h("small", { className: "bomzhikhi-role-id" }, category.id),
-                                            category.unavailable && h("small", { className: "bomzhikhi-tag" }, "Недоступна"))));
-                            })))
+                            categoryOptions)
                         : h("p", { className: "bomzhikhi-muted" }, "На сервере нет доступных категорий."))),
                 h("section", {
                     className: "bomzhikhi-exclusions bomzhikhi-participant-exclusions",
@@ -3666,7 +3678,7 @@ class BomzhikhiPanel {
         const h = this.api.React.createElement;
         const close = () => { if (active()) this.closePanel(true); };
         mount.render(h("section", {className:"bomzhikhi-panel", role:"dialog", "aria-label":"Бомжихи",
-            onKeyDown: event => { if (event.key === "Escape" && !event.repeat) close(); }},
+            onKeyDown: event => { if (consumeEscape(event)) close(); }},
             h("p", {role:"status"}, "Список серверов временно недоступен."),
             h("button", {className:"bomzhikhi-button", type:"button", ref: node => { if (node && mayFocus()) node.focus(); },
                 onClick: () => { if (active()) this.updateGuild(); }}, "Повторить"),

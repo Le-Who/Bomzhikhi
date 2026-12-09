@@ -259,3 +259,24 @@ test("a refusing source cannot leave later independent listeners active after st
     await Promise.resolve();
     assert.deepEqual([notifications,normal.size,accounts.size,removals],[0,0,0,["voice"]]);
 });
+
+test("role subscriptions read only their own selected catalogue and clear a retired catalogue once", async t => {
+    let active="a",version=0;const reads=[],calls=[],listeners=new Set;
+    const data={SelectedGuildStore:{getGuildId:()=>active},GuildRoleStore:{
+        getSortedRoles:id=>{reads.push(id);return [{id:id+"r",name:id+version}]},
+        addChangeListener:f=>listeners.add(f),removeChangeListener:f=>listeners.delete(f)}};
+    const client=make({Webpack:{getStore:id=>data[id],getByKeys:()=>undefined}});
+    const take=()=>[reads.splice(0),calls.splice(0)], fire=()=>listeners.forEach(f=>f());
+    const sub=(id,previous)=>{const done=client.subscribeRoles(()=>calls.push(id),previous,id);t.after(done);return done;};
+    const known=JSON.stringify(client.getRoles("a"));reads.length=0;
+    const offA=sub("a",known),offB=sub("b","[]");assert.deepEqual(take(),[["a"],[]]);
+    fire();active="b";await Promise.resolve();assert.deepEqual(take(),[["b"],["a","b"]],"queued change uses delivery-time scope");
+    version++;fire();fire();await Promise.resolve();assert.deepEqual(take(),[["b"],["b"]]);
+    const offHidden=sub("a",undefined),offNull=sub(null,undefined);assert.deepEqual(take(),[[],[]]);
+    active="a";fire();await Promise.resolve();assert.deepEqual(take(),[["a","a"],["a","b","a"]]);
+    active="b";fire();active="a";await Promise.resolve();assert.deepEqual(take(),[["a","a"],[]],"unchanged final snapshot emits nothing");
+    offA();offB();offHidden();offNull();
+    const offFresh=sub("a",undefined);take();version++;fire();offFresh();
+    await Promise.resolve();assert.deepEqual(take(),[[],[]],"unmount cancels already queued work");
+    sub("a",undefined);assert.deepEqual(take(),[["a"],[]]);version++;fire();await Promise.resolve();assert.deepEqual(take(),[["a"],["a"]]);
+});

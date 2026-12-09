@@ -85,7 +85,10 @@ function main(files, scale) {
             assert.deepEqual(hot[i](), f.expected);
             return counters;
         });
-        for(let j=0;j<12;j++)for(const fun of hot)fun();
+        for(let j=0;j<12;j++)for(const fun of hot) {
+            const actual = fun();
+            if(j === 0 || j === 11) assert.deepEqual(actual, f.expected, "incorrect repeated result: " + scenario);
+        }
         for(const mode of ['first','repeat']) {
             const times=variants.map(()=>[]);
             for(let b=0;b<blocks;b++) {

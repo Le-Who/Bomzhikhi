@@ -2,8 +2,15 @@
 const vm = require("node:vm");
 const hookTree = require("./hook-tree.cjs");
 
-module.exports = function mountPanel(
-    {source, filename = "Bomzhikhi.plugin.js", createElement = (type, props, ...children) => ({type, props, children})},
+const entry = "\n({ createDiscordAdapter, createPanel, CHANNEL_SORTS })";
+const defaultFilename = "Bomzhikhi.plugin.js";
+
+module.exports = mountPanel.bind(null, null); // Existing cold benchmark path.
+module.exports.prepare = ({source, filename = defaultFilename, createElement}) =>
+    mountPanel.bind(null, new vm.Script(source + entry, {filename}), {createElement});
+
+function mountPanel(
+    script, {source, filename = defaultFilename, createElement = (type, props, ...children) => ({type, props, children})},
     stores, preferences, voiceConnect, handlers = {}, getByStrings
 ) {
     const hooks = hookTree({createElement});
@@ -24,11 +31,9 @@ module.exports = function mountPanel(
         },
         clearTimeout: id => timers.delete(id)
     };
-    const { createDiscordAdapter, createPanel, CHANNEL_SORTS } = vm.runInNewContext(
-        source + "\n({ createDiscordAdapter, createPanel, CHANNEL_SORTS })",
-        {module: {}, window, queueMicrotask},
-        {filename}
-    );
+    const sandbox = {module: {}, window, queueMicrotask};
+    const {createDiscordAdapter, createPanel, CHANNEL_SORTS} = script ? script.runInNewContext(sandbox)
+        : vm.runInNewContext(source + entry, sandbox, {filename});
     const api = {React:hooks.React, Webpack: {getStore: name => stores[name], getByKeys: () => voiceConnect, getByStrings}};
     const adapter = createDiscordAdapter(api);
     const Panel = createPanel(api, adapter);
@@ -58,4 +63,4 @@ module.exports = function mountPanel(
             return queued.length;
         }
     };
-};
+}

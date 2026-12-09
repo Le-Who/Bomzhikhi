@@ -5,7 +5,7 @@ const test = require("node:test");
 const vm = require("node:vm");
 
 const filename = path.join(__dirname, "..", "Bomzhikhi.plugin.js");
-const mountPanel = require("../test-support/panel-fixture.cjs").bind(null, {source: fs.readFileSync(filename, "utf8"), filename});
+const mountPanel = require("../test-support/panel-fixture.cjs").prepare({source: fs.readFileSync(filename, "utf8"), filename});
 const crew = "👩‍🚀";
 const iconHash = "0123456789abcdef0123456789abcdef";
 const roles = [
@@ -2670,6 +2670,13 @@ test("category labels follow in-place store edits, checkbox changes and lost acc
     assert.equal(options().size,0); render(); assert.equal(reads,0);
     toggle(true);let rows=options();assert.deepEqual([...rows.keys()],["8001","8002","8003"]);
     assert.deepEqual([...rows.values()].map(showsId),[true,true,false]);
+    // Old display data is still valid; the host passed a different action owner.
+    const previousAction = handlers.onSetCategoryExcluded, latestCalls = [];
+    handlers.onSetCategoryExcluded = (category, value) => latestCalls.push([category.id, value]);
+    find(options().get("8001"), n => n.type === "input").props.onChange({target: {checked: true}});
+    assert.deepEqual(latestCalls, [["8001", true]], "the unchanged label must invoke its current action");
+    assert.deepEqual(calls, []);
+    handlers.onSetCategoryExcluded = previousAction;
     const cleanup=runEffects();try {
         prefs.excludedCategories["8002"]=records[1].name;
         rows=options();assert.equal(checked(rows.get("8002")),true);

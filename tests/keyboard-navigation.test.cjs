@@ -166,3 +166,28 @@ test("a retired search callback cannot reopen its picker or alter the other draf
         assert.equal(input(other).props.value, "current");
     }
 });
+
+test('a catalog error dialog handles Escape as one layer and respects IME and an already consumed key', () => {
+    const Plugin = require('../Bomzhikhi.plugin.js'), p = new Plugin();
+    let tree, closed = 0;
+    p.api = {React:{createElement:(type,props,...children) => ({type,props,children})}};
+    p.panelMount = {render: element => { tree=element; }};
+    p.launcher = {setAttribute(){}};
+    p.catalogFocusGuard = () => () => false;
+    p.placeElements = () => {};
+    p.closePanel = () => { closed++; };
+    p.showCatalogUnavailable();
+    const press = opts => {
+        let prevented=0, stopped=0;
+        tree.props.onKeyDown({key:'Escape', preventDefault(){ prevented++; }, stopPropagation(){ stopped++; }, ...opts});
+        return [closed,prevented,stopped];
+    };
+    assert.deepEqual(press({defaultPrevented:true}),[0,0,0]);
+    const innerDialog = {}, panel = {};
+    assert.deepEqual(press({target:{closest:()=>innerDialog},currentTarget:panel}),[0,0,0]);
+    assert.deepEqual(press({nativeEvent:{isComposing:true}}),[0,0,0]);
+    assert.deepEqual(press({nativeEvent:{keyCode:229}}),[0,0,0]);
+    assert.deepEqual(press({key:'Tab'}),[0,0,0]);
+    assert.deepEqual(press({repeat:true}),[0,1,1]);
+    assert.deepEqual(press({}),[1,1,1]);
+});
