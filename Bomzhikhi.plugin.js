@@ -1791,6 +1791,11 @@ function createPanel(api, adapter, React = api.React) {
         return bulkNameOrder ?? simpleNameOrder;
     };
     const traitList = new Intl.ListFormat("ru");
+    const unknownSnapshot = Symbol("unavailable local snapshot");
+    const readSnapshot = (names, matches) => {
+        try { return adapter.getTrackingSnapshot(names, matches); }
+        catch { return unknownSnapshot; }
+    };
     const compareByName = (a, b) => collator.compare(a.name, b.name) ||
         collator.compare(a.category ?? "", b.category ?? "") ||
         (a.id > b.id ? 1 : a.id < b.id ? -1 : 0);
@@ -1987,7 +1992,7 @@ function createPanel(api, adapter, React = api.React) {
         const watchAddButtonRef = useRef(null);
         const watchAddInputRef = useRef(null);
         const [watchCheck, setWatchCheck] = useState(null);
-        const watchScanFrame = useRef(null);
+        const watchScanFrame = useRef(null), unreadableOwner = useRef(null);
         const scrollAnchor = useRef(null);
         const [memberDisclosures, setMemberDisclosures] = useState(() => new Map());
         const titleRef = useRef(null);
@@ -2042,25 +2047,46 @@ function createPanel(api, adapter, React = api.React) {
         const watchMatches = activeWatchCheck?.result?.matches;
         const watchSeed = useMemo(() => {
             if (!hasTrackedUsers || !acceptsWork()) return null;
-            const snapshot = adapter.getTrackingSnapshot(trackedUsers, watchMatches);
+            if (unreadableOwner.current === roomOwner) return unknownSnapshot;
+            const snapshot = readSnapshot(trackedUsers, watchMatches);
             return acceptsWork() ? snapshot : null;
         }, [watching, hasTrackedUsers, trackedUsers, watchRevision, watchMatches, roomOwner]);
         const watchSnapshot = watchUpdate?.seed === watchSeed ? watchUpdate.snapshot : watchSeed;
-        const watchEntries = useMemo(() => watchSnapshot ? [...watchSnapshot.entries].sort(compareByName) : [],
-            [watchSnapshot]);
+        const watchUnavailable = watchSnapshot === unknownSnapshot;
+        const watchEntries = useMemo(() => (watchUnavailable
+            ? Object.entries(trackedUsers).map(([id, name]) => ({id, name}))
+            : [...(watchSnapshot?.entries ?? [])]).sort(compareByName), [watchSnapshot, trackedUsers]);
+        // Edits to local names do not implicitly retry a failed host read.
+        useLayoutEffect(() => {
+            if (watchUnavailable) unreadableOwner.current = roomOwner;
+            else if (!watching || unreadableOwner.current !== roomOwner) unreadableOwner.current = null;
+        }, [watchUnavailable, watching, roomOwner, watchRevision]);
+        // A recovered view must not reactivate a callback from before the failure.
+        const snapshotPhase = useMemo(() => ({active: true}), [watchWork, watchUnavailable]);
+        useLayoutEffect(() => {
+            snapshotPhase.active = true;
+            return () => { snapshotPhase.active = false; };
+        }, [snapshotPhase]);
+        const acceptsSnapshotAction = () => snapshotPhase.active && acceptsWork();
 
         useEffect(() => {
-            if (!watchSeed) return;
+            if (!watchSeed || watchUnavailable) return;
             let frame = null;
             const trackingKey = ({entries, guildCount}) => JSON.stringify([entries, guildCount]);
             let previous = trackingKey(watchSeed);
             const schedule = () => {
-                if (frame !== null || !acceptsWork()) return;
+                if (frame !== null || !acceptsSnapshotAction()) return;
                 frame = window.requestAnimationFrame(() => {
                     frame = null;
-                    if (!acceptsWork()) return;
-                    const snapshot = adapter.getTrackingSnapshot(trackedUsers, watchMatches);
-                    if (!acceptsWork()) return;
+                    if (!acceptsSnapshotAction()) return;
+                    const snapshot = readSnapshot(trackedUsers, watchMatches);
+                    if (!acceptsSnapshotAction()) return;
+                    if (snapshot === unknownSnapshot) {
+                        unreadableOwner.current = roomOwner;
+                        snapshotPhase.active = false; // Inert even before the fallback commits.
+                        setWatchUpdate({seed: watchSeed, snapshot});
+                        return;
+                    }
                     const next = trackingKey(snapshot);
                     if (next === previous) return;
                     previous = next;
@@ -2072,7 +2098,7 @@ function createPanel(api, adapter, React = api.React) {
                 unsubscribe();
                 if (frame !== null) window.cancelAnimationFrame(frame);
             };
-        }, [watchSeed, trackedUsers, watchMatches]);
+        }, [watchSeed, watchUnavailable, trackedUsers, watchMatches]);
 
         useEffect(() => () => {
             if (watchScanFrame.current !== null) {
@@ -2083,32 +2109,37 @@ function createPanel(api, adapter, React = api.React) {
         }, [watching, trackedUsers, roomOwner]);
 
         const refreshWatch = (automatic = false) => {
-            if (watchScanFrame.current !== null || !acceptsWork()) return;
-            if (!automatic) adapter.refresh();
-            const scan = adapter.scanTrackingRosters?.(trackedUsers);
-            if (automatic && !scan) return;
-            if (!automatic) setWatchStatus("");
+            if (watchScanFrame.current !== null || !acceptsSnapshotAction()) return;
             const context = {trackedUsers, owner:roomOwner};
+            const fail = () => {
+                if (acceptsSnapshotAction()) setWatchCheck({...context, failed: true, result: activeWatchCheck?.result, checkedAt: new Date()});
+            };
+            if (!automatic) setWatchStatus("");
+            let scan;
+            try {
+                if (!automatic) {
+                    adapter.refresh();
+                    if (!acceptsSnapshotAction()) return;
+                }
+                scan = adapter.scanTrackingRosters?.(trackedUsers);
+            } catch { fail(); return; }
+            if ((automatic && !scan) || !acceptsSnapshotAction()) return;
             setWatchCheck({...context, pending: true, result: activeWatchCheck?.result});
             const scanFrame = () => {
                 watchScanFrame.current = null;
-                if (!acceptsWork() || adapter.getRoomSession?.() !== roomOwner) return;
+                if (!acceptsSnapshotAction() || adapter.getRoomSession?.() !== roomOwner) return;
                 let step = {done: true};
                 try {
                     if (scan) {
                         const start = window.performance?.now?.();
                         for (let i = 0; i < 48; i++) {
                             step = scan.next();
-                            if (!acceptsWork()) return;
+                            if (!acceptsSnapshotAction()) return;
                             if (step.done || window.performance?.now?.() - start >= 4) break;
                         }
                     }
                 }
-                catch {
-                    if (!acceptsWork()) return;
-                    setWatchCheck({...context, failed: true, result: activeWatchCheck?.result, checkedAt: new Date()});
-                    return;
-                }
+                catch { fail(); return; }
                 if (!step.done) {
                     watchScanFrame.current = window.requestAnimationFrame(scanFrame);
                     return;
@@ -2120,7 +2151,7 @@ function createPanel(api, adapter, React = api.React) {
         };
 
         useEffect(() => {
-            if (watchSeed && !activeWatchCheck?.checkedAt) refreshWatch(true);
+            if (watchSeed && !watchUnavailable && !activeWatchCheck?.checkedAt) refreshWatch(true);
         }, [watching, trackedUsers, roomOwner]);
 
         const checkedGuildNames = activeWatchCheck?.result?.checkedGuilds?.map(guild => guild.name);
@@ -2132,7 +2163,7 @@ function createPanel(api, adapter, React = api.React) {
                 !activeWatchCheck.result && adapter.scanTrackingRosters ? "Проверены доступные голосовые состояния. Списки каналов пока недоступны."
                 : `Данные клиента проверены в ${activeWatchCheck.checkedAt.toLocaleTimeString("ru-RU")}.`);
         const finishTrackedAction = (succeeded, failureMessage) => {
-            if (!acceptsWork()) return;
+            if (!acceptsSnapshotAction()) return;
             setWatchStatus(succeeded ? "" : failureMessage);
             if (!succeeded) setWatchRevision(current => current + 1);
         };
@@ -2147,6 +2178,7 @@ function createPanel(api, adapter, React = api.React) {
         };
         const submitWatchAdd = event => {
             event.preventDefault();
+            if (!snapshotPhase.active || !watchAddOpen) return;
             const result = onTrackByQuery(watchAddQuery);
             if (result.status === "added") {
                 closeWatchAdd();
@@ -2553,7 +2585,10 @@ function createPanel(api, adapter, React = api.React) {
 
         const focusScopes = useMemo(() => {
             const scope = anchor => ({
-                onFocus: ({target}) => { focusedControl.current = {target, anchor}; },
+                onFocus: ({target}) => {
+                    focusedControl.current = anchor === resultsRef && !target.classList.contains("bomzhikhi-channel-toggle")
+                        ? null : {target, anchor, owner: roomOwner};
+                },
                 onBlur: event => {
                     if (event.relatedTarget) {
                         if (!event.currentTarget.contains(event.relatedTarget)) focusedControl.current = null;
@@ -2568,14 +2603,22 @@ function createPanel(api, adapter, React = api.React) {
                 }
             });
             return {guild: scope(guildSearchRef), role: scope(searchRef),
-                category: scope(categorySummaryRef), participant: scope(exclusionsRef)};
-        }, []);
+                category: scope(categorySummaryRef), participant: scope(exclusionsRef), rooms: scope(resultsRef)};
+        }, [roomOwner]);
         useLayoutEffect(() => {
             const previous = focusedControl.current;
             if (!previous || previous.target.isConnected) return;
             focusedControl.current = null;
             // Only restore a removed control in its own still-visible section; never undo Tab or a modal's focus.
             const {target, anchor} = previous, doc = target.ownerDocument;
+            if (anchor === resultsRef) {
+                if (watching || previous.owner !== roomOwner || !ownsRoom() || !doc.hasFocus() || doc.activeElement !== doc.body) return;
+                const oldRow = target.closest("[data-channel-id]");
+                const row = doc.getElementById(target.getAttribute("aria-controls"))?.closest("[data-channel-id]");
+                if (oldRow && row?.dataset.channelId === oldRow.dataset.channelId && row.dataset.state !== oldRow.dataset.state &&
+                    contentRef.current?.contains(row)) row.querySelector(".bomzhikhi-channel-toggle")?.focus({preventScroll:true});
+                return;
+            }
             const visible = anchor === guildSearchRef ? guildPickerOpen : !watching && (
                 anchor === searchRef ? pickerOpen : anchor === categorySummaryRef ? categoriesOpen : exclusionsOpen
             );
@@ -2918,7 +2961,7 @@ function createPanel(api, adapter, React = api.React) {
         h("div", {className: "bomzhikhi-content bomzhikhi-watchlist", id: "bomzhikhi-tracked-view", hidden: !watching},
             (watchSnapshot || onTrackByQuery) &&
                 h("div", {className: "bomzhikhi-watch-coverage"},
-                    watchSnapshot && h("details", null,
+                    watchSnapshot && !watchUnavailable && h("details", null,
                         h("summary", {className: "bomzhikhi-muted"},
                             "Данные серверов ", `${watchCheckedCount}${watchGuildCount == null ? "" : `/${watchGuildCount}`}`),
                         checkedGuildNames?.length > 0 && h("p", null, checkedGuildNames.join(", ")),
@@ -2926,9 +2969,16 @@ function createPanel(api, adapter, React = api.React) {
                             "В счётчик входят серверы, где проверен хотя бы один видимый голосовой канал или сцена, в том числе пустые. Учитываются данные, уже доступные клиенту Discord.")),
                     h("div", {className: "bomzhikhi-watch-tools"},
                         watchSnapshot && h("button", {
-                            type: "button", className: "bomzhikhi-button bomzhikhi-watch-refresh", onClick: () => refreshWatch(),
+                            type: "button", className: "bomzhikhi-button bomzhikhi-watch-refresh", onClick: () => {
+                                if (!watchUnavailable) return refreshWatch();
+                                if (!acceptsSnapshotAction()) return;
+                                unreadableOwner.current = null;
+                                setWatchStatus("");
+                                setWatchCheck(null);
+                                setWatchRevision(current => current + 1);
+                            },
                             "aria-label": "Обновить данные серверов", title: "Обновить данные серверов",
-                            "aria-disabled": activeWatchCheck?.pending || undefined
+                            "aria-disabled": !watchUnavailable && activeWatchCheck?.pending || undefined
                         }, icon("refresh")),
                         onTrackByQuery && h("button", {
                             type: "button", className: "bomzhikhi-button bomzhikhi-watch-add", ref: watchAddButtonRef,
@@ -2959,24 +3009,26 @@ function createPanel(api, adapter, React = api.React) {
                 h("p", {id: "bomzhikhi-watch-add-error", className: "bomzhikhi-error bomzhikhi-refresh-feedback",
                     role: "alert"}, watchAddError)),
             h("p", {role: "status", className: "bomzhikhi-muted bomzhikhi-refresh-feedback"},
-                watchStatus || (joinStatus?.pending ? joinStatus.text : watchCheckStatus)),
+                watchUnavailable ? "Данные временно недоступны. Нажмите «Обновить данные серверов», чтобы повторить."
+                    : watchStatus || (joinStatus?.pending ? joinStatus.text : watchCheckStatus)),
             watchSnapshot
             ? h("ul", {className: "bomzhikhi-members", "aria-label": "Отслеживаемые участники"}, watchEntries.map(entry =>
                 h("li", {className: "bomzhikhi-member", key: entry.id},
                     h("div", {className: "bomzhikhi-watch-identity"},
-                        renderMemberIdentity(entry, entry.guildId, entry.channelId, acceptsWork, profileFeedback),
-                        h("span", {className: "bomzhikhi-watch-location bomzhikhi-muted"},
+                        watchUnavailable ? h("span", null, entry.name)
+                            : renderMemberIdentity(entry, entry.guildId, entry.channelId, acceptsSnapshotAction, profileFeedback),
+                        !watchUnavailable && h("span", {className: "bomzhikhi-watch-location bomzhikhi-muted"},
                             entry.channelId ? `${entry.guildName} / ${entry.channelName}` : "Не найден в доступных голосовых данных")),
                     h("div", {className: "bomzhikhi-watch-actions"},
                         entry.channelId && adapter.openTrackedChannel && openChannelAction(entry.guildId, entry.channelId,
                             `Открыть канал «${entry.channelName}» на сервере «${entry.guildName}»`,
-                            () => adapter.openTrackedChannel(entry.id, entry.guildId, entry.channelId, acceptsWork),
-                            opened => finishTrackedAction(opened, "Не удалось открыть канал. Местоположение или доступ могли измениться."), acceptsWork),
+                            () => adapter.openTrackedChannel(entry.id, entry.guildId, entry.channelId, acceptsSnapshotAction),
+                            opened => finishTrackedAction(opened, "Не удалось открыть канал. Местоположение или доступ могли измениться."), acceptsSnapshotAction),
                         entry.channelId && adapter.joinTrackedChannel && joinChannelAction(
                             entry.connected ? `Вы в канале «${entry.channelName}» на сервере «${entry.guildName}»`
                                 : `Войти в канал «${entry.channelName}» на сервере «${entry.guildName}»`,
-                            () => acceptsWork() && joinChannel({guildId: entry.guildId, channelId: entry.channelId},
-                                () => adapter.joinTrackedChannel(entry.id, entry.guildId, entry.channelId, acceptsWork),
+                            () => acceptsSnapshotAction() && joinChannel({guildId: entry.guildId, channelId: entry.channelId},
+                                () => adapter.joinTrackedChannel(entry.id, entry.guildId, entry.channelId, acceptsSnapshotAction),
                                 joined => finishTrackedAction(joined,
                                     "Не удалось войти в канал. Местоположение, доступ или заполненность могли измениться.")),
                             !entry.joinable),
@@ -3066,7 +3118,7 @@ function createPanel(api, adapter, React = api.React) {
                     h("input", {
                         type: "checkbox", checked: joinableOnly, onChange: event => onJoinableOnly(event.target.checked)
                     }), "Только доступные каналы")),
-            h("section", { className: "bomzhikhi-section bomzhikhi-results", "aria-labelledby": "bomzhikhi-results-heading" },
+            h("section", { ...focusScopes.rooms, className: "bomzhikhi-section bomzhikhi-results", "aria-labelledby": "bomzhikhi-results-heading" },
                 h("div", { className: "bomzhikhi-results-header" },
                     h("div", { className: "bomzhikhi-results-title" },
                         h("h3", {

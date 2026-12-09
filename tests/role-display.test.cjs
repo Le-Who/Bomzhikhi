@@ -1128,6 +1128,86 @@ test("server data checks include locally visible empty rooms and can find a trac
     assert.match(status(), /Данные клиента проверены/);
 });
 
+test("a failed local snapshot keeps only saved-name editing, not stale actions or an invented absence", () => {
+    const id = "100000000000000051", name = "Локальная запись";
+    const props = {activeView:"channels", trackedUsers:{[id]:name}, onTrackByQuery:() => assert.fail("unexpected lookup")};
+    const p = mountPanel({UserStore:{getCurrentUser:() => ({id:"local"})}},
+        {favoriteRoleIds:[], excluded:{}, excludedCategories:{}}, null, props);
+    let fails = true, reads = 0, scans = 0, opens = 0, notify;
+    p.adapter.getTrackingSnapshot = () => {
+        reads++; if (fails) throw Error("internal fixture detail");
+        return {entries:[{id, name}], guildCount:0};
+    };
+    p.adapter.scanTrackingRosters = () => { scans++; return null; };
+    p.adapter.subscribeTracked = cb => { notify = cb; return () => {}; };
+    p.adapter.openMemberProfile = () => { opens++; return true; };
+    props.activeView = "tracked";
+    const commit = () => { const tree = p.render(); p.runLayoutEffects(); p.runEffects(); return tree; };
+    const retry = () => action(p.render(), "Обновить данные серверов").props.onClick();
+    const isSafe = tree => {
+        assert.match(text(tree), /Данные временно недоступны/);
+        assert.doesNotMatch(text(tree), /Не найден в доступных голосовых данных|internal fixture/);
+        assert.ok(action(tree, "Перестать отслеживать: " + name));
+        assert.equal(action(tree, "Открыть профиль Discord: " + name), undefined);
+        assert.ok(action(tree, "Добавить пользователя"), "local list editing remains independent");
+    };
+    isSafe(commit()); assert.equal(reads, 1); assert.equal(scans, 0);
+    props.trackedUsers = {...props.trackedUsers, "second-local":"Ещё одна запись"};
+    isSafe(commit()); assert.equal(reads, 1, "a local edit is not a retry");
+    retry(); isSafe(commit()); assert.equal(reads, 2);
+    fails = false; retry(); let tree = commit();
+    assert.match(text(tree), /Не найден в доступных голосовых данных/);
+    const old = action(tree, "Открыть профиль Discord: " + name).props.onClick;
+    const click = {stopPropagation(){}, currentTarget:{closest:() => null}};
+    fails = true; notify(); p.flushFrames(); old(click); assert.equal(opens, 0, "invalid before the fallback commits");
+    isSafe(commit()); notify(); assert.equal(p.flushFrames(), 0);
+    fails = false; retry(); tree = commit(); old(click); assert.equal(opens, 0, "recovery does not revive old clicks");
+    action(tree, "Открыть профиль Discord: " + name).props.onClick(click); assert.equal(opens, 1);
+    assert.equal(scans, 0); assert.equal(reads, 5); p.unmount();
+});
+
+test("pre-frame failures leave the saved list editable and require an explicit retry", () => {
+    const trackedUsers = {"100000000000000051": "Локальная запись"};
+    const stores = {UserStore:{getCurrentUser: () => ({id:"local"})}, GuildStore:{getGuilds: () => ({})}};
+    let current = true;
+    const panel = mountPanel(stores, {favoriteRoleIds:[], excluded:{}, excludedCategories:{}}, null,
+        {activeView:"tracked", trackedUsers, isRoomPanelCurrent:() => current});
+    let phase, attempts = 0;
+    const maybeFail = where => { if (phase === where) throw Error("fixture-only internal detail"); };
+    panel.adapter.refresh = () => maybeFail("prepare");
+    panel.adapter.scanTrackingRosters = () => {
+        attempts++; maybeFail("create");
+        return {next: () => ({done:true, value:{checkedGuilds:[]}})};
+    };
+    const feedback = () => text(find(panel.render(), n => hasClass(n, "bomzhikhi-refresh-feedback")));
+    const retry = () => action(panel.render(), "Обновить данные серверов").props.onClick();
+    const settle = () => { while (panel.flushFrames()) {} };
+    panel.runEffects(); settle();
+    for (const where of ["prepare", "create"]) {
+        phase = where;
+        const before = attempts;
+        retry();
+        assert.match(feedback(), /Не удалось завершить проверку/);
+        assert.ok(action(panel.render(), "Перестать отслеживать: Локальная запись"));
+        assert.equal(panel.flushFrames(), 0);
+        assert.equal(attempts, before + (where === "create" ? 1 : 0));
+        phase = null; retry(); settle();
+        assert.match(feedback(), /Данные клиента проверены/);
+        assert.equal(attempts, before + (where === "create" ? 2 : 1));
+    }
+    const prior = attempts;
+    const priorStatus = feedback();
+    panel.adapter.refresh = () => { current = false; };
+    retry();
+    assert.equal(attempts, prior, "leaving during preparation does not start new work");
+    current = true;
+    panel.adapter.refresh = () => {};
+    panel.adapter.scanTrackingRosters = () => { current = false; throw Error("departed"); };
+    retry();
+    assert.equal(feedback(), priorStatus, "nothing published by the previous view");
+    assert.equal(panel.flushFrames(), 0);
+});
+
 test("the watchlist saves only unique IDs and fallback names, and compact mode is a global setting", () => {
     const {exports: Plugin} = vm.runInNewContext(
         fs.readFileSync(filename, "utf8") + "\nmodule", {module: {}}, {filename}
@@ -2490,6 +2570,31 @@ test("guild picker recovers a removed option, but respects focus that has alread
         runLayoutEffects();
         await Promise.resolve();
         assert.equal(doc.activeElement, movedAway && movedAway !== "unmount-blur" ? body : search);
+    }
+});
+
+test("moved room disclosure retains focus only for the same accessible regrouped row", () => {
+    for (const scenario of ["moved", "other room", "same group", "removed", "external focus"]) {
+        const {render, runLayoutEffects} = mountPanel({UserStore:{getCurrentUser:() => ({id:"owner"})}},
+            {excluded:{}, excludedCategories:{}, favoriteRoleIds:[]});
+        const body = {}, outside = {}, doc = {body, hasFocus:() => true};
+        const old = {dataset:{channelId:"one", state:"ordinary"}};
+        const row = {dataset:{channelId:scenario === "other room" ? "two" : "one",
+            state:scenario === "same group" ? "ordinary" : "current"}};
+        const next = {focus(options) { assert.equal(options.preventScroll, true); doc.activeElement = this; }};
+        const target = {ownerDocument:doc, isConnected:true, closest:() => old,
+            classList:{contains:name => name === "bomzhikhi-channel-toggle"}, getAttribute:() => "roster-one"};
+        doc.getElementById = id => id === "roster-one" && scenario !== "removed" ? {closest:() => row} : null;
+        row.querySelector = selector => selector === ".bomzhikhi-channel-toggle" ? next : null;
+        const tree = render();
+        runLayoutEffects();
+        find(tree, n => n.props?.id === "bomzhikhi-channel-view").props.ref.current = {contains:n => n === row};
+        find(tree, n => hasClass(n, "bomzhikhi-results")).props.onFocus?.({target});
+        doc.activeElement = scenario === "external focus" ? outside : body;
+        target.isConnected = false;
+        render();
+        runLayoutEffects();
+        assert.equal(doc.activeElement, scenario === "moved" ? next : scenario === "external focus" ? outside : body, scenario);
     }
 });
 
