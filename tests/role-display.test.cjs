@@ -3320,3 +3320,42 @@ test("an unreadable role icon cannot remove valid roles or change the fingerprin
     await source.emitThenTick();assert.equal(n,2);
     assert.deepEqual(Array.from(h.adapter.getRoles("other")),[]);
 });
+
+test("room refresh compares accepted values, not host object identity, and drops withdrawn rows", async t => {
+    const changes = changeSource(), nick = ["Alpha"];
+    const rooms = ["first", "last"].map(id => ({id, type: 2, guild_id: "guild", name: id}));
+    let visible = true, rosterReads = 0;
+    const p = mountPanel({
+        SelectedGuildStore: {getGuildId: () => "guild"},
+        GuildChannelStore: {getChannels: () => ({VOCAL: rooms.map(channel => ({channel}))})},
+        ChannelStore: {getChannel: id => rooms.find(row => row.id === id)},
+        GuildRoleStore: {getSortedRoles: () => [{id: "role", name: "R"}]},
+        UserStore: {getCurrentUser: () => ({id: "self"})},
+        GuildMemberStore: {getMember: (_, id) => ({nick: id === "last" ? nick : id, roles: ["role"]})},
+        PermissionStore: {can: () => visible},
+        VoiceStateStore: {...changes.store(), getVoiceStatesForChannel(id) {
+            assert.ok(visible); rosterReads++; return [{userId: id}];
+        }}
+    }, {roleId: "role", excluded: {}, favoriteRoleIds: [], excludedCategories: {}}, null, {expandRoleMembersByDefault: true});
+    t.after(p.unmount);
+    p.runEffects(); p.flushFrames();
+    async function update(change, expectedWrites) {
+        const before = p.stateWrites(); change(); await changes.emitThenTick();
+        assert.equal(p.flushFrames(), 1);
+        assert.equal(p.stateWrites() - before, expectedWrites);
+    }
+    const lastRow = () => find(p.render(), node => node.props?.["data-channel-id"] === "last");
+    assert.match(text(lastRow()), /Alpha/);
+    await update(() => {}, 0);
+    await update(() => { nick[0] = "Beta"; }, 1); // The older DTO points to this same array.
+    await update(() => {}, 0);
+    assert.match(text(lastRow()), /Beta/);
+    const beforeDeny = rosterReads;
+    await update(() => { visible = false; }, 1);
+    assert.equal(rosterReads, beforeDeny);
+    assert.equal(lastRow(), undefined);
+    await update(() => { visible = true; }, 1);
+    assert.match(text(lastRow()), /Beta/);
+    await update(() => {}, 0);
+    await update(() => { rooms[1].name = "Renamed"; }, 1);
+});

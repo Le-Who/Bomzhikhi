@@ -19,3 +19,14 @@ node bench/visible-rooms.cjs "../baseline/Bomzhikhi.plugin.js" "./Bomzhikhi.plug
 ```sh
 node bench/visible-rooms.cjs --scale ../baseline/Bomzhikhi.plugin.js ./Bomzhikhi.plugin.js
 ```
+
+## Проверка обновления выдачи
+С двумя доверенными локальными checkout (база RC29 с JSON, кандидат RC30 с однопроходным снимком):
+
+```sh
+node bench/room-stamp-ab.cjs --smoke ../base .
+node bench/room-stamp-ab.cjs ../base .
+node bench/room-stamp-ab.cjs --reverse ../base .
+```
+
+`--smoke` без замера сверяет полную выдачу и решение о публикации. Две остальные команды печатают JSONL: 4 нагрузки × 6 сценариев, 10 пар после прогрева, мс до решения о публикации; отрисовка не входит. Скрипт использует точный внутренний код сравнения кандидата и прекращает работу, если не узнаёт его границы или прежнюю JSON-базу. Это повторение методики, а не обещание тех же чисел на другом железе. Нагрузки, ограничения и результаты: [RC30 в журнале проверок](verification.md#rc30-сравнение-принятых-результатов-поиска-упрощение-настроек-ptb).

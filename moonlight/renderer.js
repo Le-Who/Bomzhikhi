@@ -97,16 +97,19 @@ const css = `
     }
 `;
 
+// Construct native controls without parsing text as markup.
+function element(tag, properties, ...children) {
+    const node = Object.assign(document.createElement(tag), properties);
+    for (const child of children) if (child != null) node.append(child);
+    return node;
+}
+
 function buildSettingsPanel({settings, onChange}, showToast, setPreferenceStatus) {
-    const panel = document.createElement("div");
+    const panel = element("div");
     function addSwitch(name, checked, change, container = panel) {
-        const label = document.createElement("label");
-        const checkbox = document.createElement("input");
-        checkbox.type = "checkbox";
-        checkbox.checked = checked;
+        const checkbox = element("input", {type: "checkbox", checked});
         checkbox.onchange = () => change(checkbox);
-        label.append(checkbox, name);
-        container.append(label);
+        container.append(element("label", null, checkbox, name));
         return checkbox;
     }
 
@@ -122,13 +125,9 @@ function buildSettingsPanel({settings, onChange}, showToast, setPreferenceStatus
         });
     }
 
-    const version = document.createElement("p");
-    const releases = document.createElement("a");
-    releases.href = "https://github.com/Le-Who/Bomzhikhi/releases";
-    releases.target = "_blank";
-    releases.rel = "noopener noreferrer";
-    releases.textContent = "Выпуски на GitHub";
-    version.append(`Установленная версия ${installedVersion}. `, releases);
+    const releases = element("a", {href: "https://github.com/Le-Who/Bomzhikhi/releases",
+        target: "_blank", rel: "noopener noreferrer", textContent: "Выпуски на GitHub"});
+    const version = element("p", null, `Установленная версия ${installedVersion}. `, releases);
     const unreadable = Symbol();
     const getOption = name => {
         try { return moonlight.getConfigOption("bomzhikhi", name); } catch { return unreadable; }
@@ -136,13 +135,8 @@ function buildSettingsPanel({settings, onChange}, showToast, setPreferenceStatus
     const launcher = getOption("ptbLauncherUpdates");
     const hasLauncher = launcher === true;
     const readError = "Не удалось прочитать настройки обновлений. Откройте настройки ещё раз.";
-    let updateControls = panel;
-    if (!hasLauncher) {
-        updateControls = document.createElement("details");
-        const summary = document.createElement("summary");
-        summary.textContent = "Обновления через ярлык Discord PTB с Бомжихами";
-        updateControls.append(summary);
-    }
+    const updateControls = hasLauncher ? panel : element("details", null,
+        element("summary", {textContent: "Обновления через ярлык Discord PTB с Бомжихами"}));
     const initial = getOption(automaticPluginUpdates);
     let lastShown = initial !== false;
     const updates = initial === unreadable ? null : addSwitch("Проверять обновления «Бомжих» при запуске", lastShown, async checkbox => {
@@ -164,8 +158,7 @@ function buildSettingsPanel({settings, onChange}, showToast, setPreferenceStatus
             checkbox.disabled = false;
         }
     }, updateControls);
-    const note = document.createElement("p");
-    note.id = "bomzhikhi-ptb-update-note";
+    const note = element("p", {id: "bomzhikhi-ptb-update-note"});
     const restartHint = "Полностью выйдите из PTB и запустите его через ярлык «Discord PTB с Бомжихами».";
     note.textContent = launcher === unreadable
         ? "Не удалось определить, поддерживает ли ярлык проверку обновлений. Откройте настройки ещё раз."
@@ -174,17 +167,12 @@ function buildSettingsPanel({settings, onChange}, showToast, setPreferenceStatus
     updateControls.append(note);
     panel.append(version);
     if (!hasLauncher) {
-        if (launcher !== unreadable) {
-            const upgrade = document.createElement("p");
-            upgrade.textContent = "Для разовой проверки обновите ярлык из последнего комплекта PTB.";
-            updateControls.append(upgrade);
-        }
+        if (launcher !== unreadable) updateControls.append(element("p",
+            {textContent: "Для разовой проверки обновите ярлык из последнего комплекта PTB."}));
         panel.append(updateControls);
         return {panel};
     }
-    const check = document.createElement("button");
-    check.type = "button";
-    check.textContent = "Проверить при следующем запуске";
+    const check = element("button", {type: "button", textContent: "Проверить при следующем запуске"});
     check.onclick = async () => {
         check.disabled = true;
         try {
@@ -218,19 +206,11 @@ function createBdApi(ReactDOM) {
         }),
         showConfirmationModal(title, {panel, check}, {confirmText}) {
             settingsModal?.dialog.close();
-            const dialog = document.createElement("dialog");
-            dialog.className = "bomzhikhi-moonlight-settings";
+            const dialog = element("dialog", {className: "bomzhikhi-moonlight-settings"});
             dialog.setAttribute("aria-labelledby", "bomzhikhi-settings-title");
-            const heading = document.createElement("h2");
-            heading.id = "bomzhikhi-settings-title";
-            heading.textContent = title;
-            const button = document.createElement("button");
-            button.type = "button";
-            button.textContent = confirmText;
-            button.onclick = () => dialog.close();
-            const footer = document.createElement("footer");
-            if (check) footer.append(check);
-            footer.append(button);
+            const heading = element("h2", {id: "bomzhikhi-settings-title", textContent: title});
+            const button = element("button", {type: "button", textContent: confirmText, onclick: () => dialog.close()});
+            const footer = element("footer", null, check, button);
             const status = document.createElement("div");
             status.setAttribute("role", "status");
             dialog.append(heading, panel, footer, status);
@@ -251,8 +231,7 @@ function createBdApi(ReactDOM) {
                 return;
             }
             if (!toast) {
-                toast = document.createElement("div");
-                toast.className = "bomzhikhi-moonlight-toast";
+                toast = element("div", {className: "bomzhikhi-moonlight-toast"});
                 toast.setAttribute("role", "status");
                 document.body.append(toast);
             }

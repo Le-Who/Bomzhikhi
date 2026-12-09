@@ -1887,6 +1887,64 @@ function createPanel(api, adapter, React = api.React) {
         ""
     );
 
+    const roomKeys = "id name category categoryId connected occupantCount userLimit joinable roleMatchCount matchCount excludedMatchCount cameraCount streamCount members".split(" ");
+    const memberKeys = "id name hasRole self camera stream mute deaf".split(" ");
+    // Only known primitive records can use the fast lane; a reference to an old host value is not a snapshot.
+    function roomValues(rows, stored) {
+        if (!Array.isArray(rows) || rows.toJSON) return false;
+        let values = stored || [], prefix = 0;
+        const accept = value => {
+            if (values === stored) {
+                if (stored[prefix] === value) { prefix++; return; }
+                values = stored.slice(0, prefix);
+            }
+            values.push(value);
+        };
+        const record = (item, keys, count) => {
+            if (!item || typeof item !== "object" || item.toJSON) return false;
+            const own = Object.keys(item);
+            if (own.length !== keys.length) return false;
+            for (let i = 0; i < count; i++) {
+                const key = keys[i], value = item[key];
+                if (own[i] !== key || (value !== null && typeof value !== "string" &&
+                    typeof value !== "boolean" && !Number.isFinite(value))) return false;
+                accept(value);
+            }
+            return count === keys.length || own[count] === "members";
+        };
+        accept(rows.length);
+        for (const row of rows) {
+            if (!record(row, roomKeys, roomKeys.length - 1) || !Array.isArray(row.members) || row.members.toJSON) return false;
+            accept(row.members.length);
+            for (const member of row.members) if (!record(member, memberKeys, memberKeys.length)) return false;
+        }
+        return values; // Each nesting length is part of the stamp, so a proper prefix cannot encode a complete snapshot.
+    }
+    function legacyRoomText(values) {
+        let at = 0;
+        const unpack = (keys, n) => {
+            const item = {};
+            for (let i = 0; i < n; i++) item[keys[i]] = values[at++];
+            return item;
+        };
+        return JSON.stringify(Array.from({length:values[at++]}, () => {
+            const row = unpack(roomKeys, roomKeys.length - 1);
+            row.members = Array.from({length:values[at++]}, () => unpack(memberKeys, memberKeys.length));
+            return row;
+        }));
+    }
+    function roomChanged(initial) {
+        let saved = roomValues(initial), json = saved ? null : JSON.stringify(initial);
+        return rows => {
+            const values = roomValues(rows, saved);
+            if (values && values === saved) return false;
+            // Nonstandard fields keep their original serialized value as soon as the snapshot is accepted.
+            const next = values && saved ? null : JSON.stringify(rows);
+            const changed = values && saved ? true : next !== (saved ? legacyRoomText(saved) : json);
+            saved = values; json = values ? null : next;
+            return changed;
+        };
+    }
     const focusConnected = (...targets) => targets.find(node => node?.isConnected && !node.disabled)?.focus({preventScroll: true});
     const pickerKeys = (event, search, container, selector, first, select) => {
         if (isImeKey(event) || event.defaultPrevented) return;
@@ -2536,7 +2594,7 @@ function createPanel(api, adapter, React = api.React) {
             let refreshAccess = false;
             let refreshRoles = false;
             let latestChannelResults = channelResults;
-            let channelProjection = autoRefreshChannels ? JSON.stringify(channelResults) : null;
+            const changedRooms = autoRefreshChannels ? roomChanged(channelResults) : null;
             const projectAccess = (visible, categories) => JSON.stringify([
                 !liveRefresh && visible.map(({id, categoryId, category}) => [id, categoryId, category]),
                 categoriesOpen && categories
@@ -2553,10 +2611,8 @@ function createPanel(api, adapter, React = api.React) {
                         channelRefreshPending.current = false;
                         const results = readChannels();
                         if (!current()) return;
-                        const next = JSON.stringify(results);
-                        if (next !== channelProjection) {
+                        if (changedRooms(results)) {
                             captureScroll();
-                            channelProjection = next;
                             latestChannelResults = results;
                             setChannelUpdate({read: readChannels, results});
                             if (timedRefresh && !refreshAccess) {

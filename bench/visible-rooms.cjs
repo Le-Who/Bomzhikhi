@@ -107,17 +107,21 @@ function main(files, scale) {
         }
     }
 }
-const args = process.argv.slice(2);
-const scale = args[0] === '--scale';
-if (scale) args.shift();
-const usage = 'Usage: node visible-rooms.cjs [--scale] BASE.plugin.js [CANDIDATE.plugin.js]\n' +
-    'Paths are relative to your current directory or absolute. Trusted plugin files only.\n' +
-    'One file: baseline. Two: paired A/B. Output: JSONL on stdout. See README.md.';
-if (args.length === 1 && (args[0] === '--help' || args[0] === '-h')) {
-    console.log(usage);
-} else if (!args.length || args.length > 2 || args.some(arg => arg.startsWith('-'))) {
-    console.error(usage);
-    process.exitCode = 2;
-} else {
-    main(args, scale);
+module.exports = {load, setup};
+
+function cli(args) {
+    const scale = args[0] === '--scale';
+    if (scale) args.shift();
+    const usage = 'Usage: node visible-rooms.cjs [--scale] BASE.plugin.js [CANDIDATE.plugin.js]\n' +
+        'Paths are relative to your current directory or absolute. Trusted plugin files only.\n' +
+        'One file: baseline. Two: paired A/B. Output: JSONL on stdout. See README.md.';
+    if (args.length === 1 && (args[0] === '--help' || args[0] === '-h')) {
+        console.log(usage);
+    } else if (!args.length || args.length > 2 || args.some(arg => arg.startsWith('-'))) {
+        console.error(usage);
+        process.exitCode = 2;
+    } else {
+        main(args, scale);
+    }
 }
+if (require.main === module) cli(process.argv.slice(2));
