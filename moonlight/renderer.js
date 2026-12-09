@@ -76,6 +76,7 @@ const css = `
         font-size: 14px;
         padding: 12px 14px;
     }
+    .bomzhikhi-moonlight-settings [role="status"]:not(:empty) { margin-top: 8px; }
     .bomzhikhi-moonlight-settings::backdrop { background: rgb(0 0 0 / 55%); }
     .bomzhikhi-moonlight-settings h2 { font-size: 18px; margin: 0 0 8px; }
     .bomzhikhi-moonlight-settings label { display: flex; gap: 8px; margin: 6px 0; }
@@ -141,7 +142,8 @@ function buildSettingsPanel({settings, onChange}, showToast) {
     }, updateControls);
     const note = document.createElement("p");
     note.id = "bomzhikhi-ptb-update-note";
-    note.textContent = "После полного выхода из PTB откройте ярлык «Discord PTB с Бомжихами».";
+    const restartHint = "Полностью выйдите из PTB и запустите его через ярлык «Discord PTB с Бомжихами».";
+    note.textContent = restartHint;
     updates.setAttribute("aria-describedby", note.id);
     updateControls.append(note);
     panel.append(version);
@@ -159,7 +161,7 @@ function buildSettingsPanel({settings, onChange}, showToast) {
         check.disabled = true;
         try {
             await moonlight.setConfigOption("bomzhikhi", "ptbUpdateRequestedAt", Date.now());
-            showToast("Полностью закройте PTB и откройте его через ярлык «Discord PTB с Бомжихами».");
+            showToast(`Проверка запланирована. ${restartHint}`);
         } catch (error) {
             logger.warn("Не удалось запланировать проверку обновлений Бомжих.", error);
             showToast("Не удалось запланировать проверку обновлений.");
@@ -179,7 +181,7 @@ function createBdApi(ReactDOM) {
     const UI = {
         buildSettingsPanel: config => buildSettingsPanel(config, UI.showToast),
         showConfirmationModal(title, {panel, check}, {confirmText}) {
-            settingsModal?.close();
+            settingsModal?.dialog.close();
             const dialog = document.createElement("dialog");
             dialog.className = "bomzhikhi-moonlight-settings";
             dialog.setAttribute("aria-labelledby", "bomzhikhi-settings-title");
@@ -193,17 +195,24 @@ function createBdApi(ReactDOM) {
             const footer = document.createElement("footer");
             if (check) footer.append(check);
             footer.append(button);
-            dialog.append(heading, panel, footer);
+            const status = document.createElement("div");
+            status.setAttribute("role", "status");
+            dialog.append(heading, panel, footer, status);
             dialog.addEventListener("close", () => {
                 dialog.remove();
-                if (settingsModal === dialog) settingsModal = null;
+                if (settingsModal?.dialog === dialog) settingsModal = null;
             }, {once: true});
-            settingsModal = dialog;
+            settingsModal = {dialog, status};
             document.body.append(dialog);
             dialog.showModal();
         },
         showToast(message) {
             if (!style) return; // An asynchronous settings write may finish after unload.
+            // The rest of the document is inert while this native modal is open.
+            if (settingsModal?.dialog.open) {
+                settingsModal.status.textContent = message;
+                return;
+            }
             if (!toast) {
                 toast = document.createElement("div");
                 toast.className = "bomzhikhi-moonlight-toast";
@@ -226,7 +235,7 @@ function createBdApi(ReactDOM) {
             document.head.append(style);
         },
         removeStyle() {
-            settingsModal?.close();
+            settingsModal?.dialog.close();
             window.clearTimeout(toastTimer);
             toast?.remove();
             toast = null;

@@ -2199,3 +2199,48 @@ test("cached Join control rechecks the current voice facts before requesting a n
     }
     assert.deepEqual(outcomes, cases.map(([label,,shouldJoin])=>[label,shouldJoin?"room":""]));
 });
+
+test("role search and duplicate IDs agree across canonically identical Russian spellings", () => {
+    const canonical = "Зелёный", decomposed = canonical.normalize("NFD");
+    assert.notEqual(canonical, decomposed);
+    const list = [{id: "1001", name: canonical}, {id: "1002", name: decomposed}, {id: "1003", name: "Зеленый"}];
+    const {render} = mountPanel({
+        SelectedGuildStore: {getGuildId: () => "guild"},
+        GuildRoleStore: {getSortedRoles: () => list}
+    }, {roleId: "1001", favoriteRoleIds: [], excluded: {}, excludedCategories: {}});
+    find(render(), node => hasClass(node, "bomzhikhi-role-button")).props.onClick();
+    const search = query => {
+        find(render(), node => node.props?.["aria-label"] === "Поиск по названию, эмодзи или ID роли")
+            .props.onChange({target: {value: query}});
+        return findAll(render(), node => hasClass(node, "bomzhikhi-role-option"));
+    };
+    for (const spelling of [canonical.toUpperCase(), decomposed, "з" + "\u200b" + "елёный"]) {
+        const rows = search(spelling);
+        assert.deepEqual(rows.map(row => row.props.title), ["ID: 1001", "ID: 1002"]);
+        assert.deepEqual(rows.map(row => text(find(row, node => hasClass(node, "bomzhikhi-role-id")))), ["1001", "1002"]);
+        assert.deepEqual(rows.map(row => text(find(row, node => hasClass(node, "bomzhikhi-role-name")))), [canonical, decomposed]);
+    }
+    assert.deepEqual(search("Зеленый").map(row => row.props.title), ["ID: 1003"], "е and ё remain distinct");
+    assert.deepEqual(search("<@&1002>").map(row => row.props.title), ["ID: 1002"], "exact ID remains exact");
+});
+
+test("guild picker finds a canonical equivalent without selecting the different е spelling", () => {
+    const canonical = "Берёзовый", original = canonical.normalize("NFD");
+    assert.notEqual(canonical, original);
+    const guilds = {guild: {id: "guild", name: "Маяк"}, birch: {id: "birch", name: original},
+        other: {id: "other", name: "Березовый"}};
+    const selected = [];
+    const handlers = { onBrowseGuild: id => {selected.push(id); return true;} };
+    const {adapter, render} = mountPanel({
+        SelectedGuildStore: {getGuildId: () => "guild"},
+        GuildStore: {getGuilds: () => guilds}
+    }, {roleId: null, favoriteRoleIds: [], excluded: {}, excludedCategories: {}}, undefined, handlers);
+    handlers.guildChoices = adapter.getGuildChoices();
+    find(render(), node => hasClass(node, "bomzhikhi-guild-button")).props.onClick();
+    const input = find(render(), node => node.props?.["aria-label"] === "Поиск сервера");
+    input.props.onChange({target: {value: canonical.toUpperCase()}});
+    const hits = findAll(render(), node => hasClass(node, "bomzhikhi-guild-option"));
+    assert.deepEqual(hits.map(node => text(node.children.at(-1))), [original]);
+    hits[0].props.onClick();
+    assert.deepEqual(selected, ["birch"]);
+});

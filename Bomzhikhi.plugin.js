@@ -226,6 +226,7 @@ const normalizeRoleName = name => name
     .replace(/\p{White_Space}+/gu, " ")
     .replace(/\p{Cc}/gu, "")
     .trim()
+    .normalize("NFC")
     .toLocaleLowerCase("ru");
 
 // @addon-only
@@ -985,7 +986,7 @@ const panelCss = `
     --bomzhikhi-input: #181922;
     --bomzhikhi-hover: #303241;
     --bomzhikhi-border: #404252;
-    --bomzhikhi-control-border: #706b82;
+    --bomzhikhi-control-border: #746f86;
     --bomzhikhi-divider: #323442;
     --bomzhikhi-text: #f6f4fb;
     --bomzhikhi-muted: #b4b5c7;
@@ -1010,7 +1011,7 @@ const panelCss = `
     --bomzhikhi-input: #fff;
     --bomzhikhi-hover: #e8e4f2;
     --bomzhikhi-border: #bdb7cb;
-    --bomzhikhi-control-border: #91889f;
+    --bomzhikhi-control-border: #8e859c;
     --bomzhikhi-divider: #dbd6e6;
     --bomzhikhi-text: #242133;
     --bomzhikhi-muted: #5c576f;

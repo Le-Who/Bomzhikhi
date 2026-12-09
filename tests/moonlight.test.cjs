@@ -231,6 +231,8 @@ test("Moonlight loads the built extension, preserves its update setting and clea
     rendered.props.onOpenSettings({currentTarget: launcher});
     const dialog = document.body.children.find(element => element.tagName === "dialog");
     assert.equal(dialog.open, true);
+    const statusIn = element => element.children.find(node => node.attributes.get("role") === "status");
+    const modalStatus = statusIn(dialog);
     const [, compactRows] = dialog.children[1].children;
     const [checkbox] = compactRows.children;
     checkbox.checked = true;
@@ -256,6 +258,11 @@ test("Moonlight loads the built extension, preserves its update setting and clea
     });
     assert.equal(preferences.has("bomzhikhi:automaticUpdates"), false);
     await check.onclick();
+    assert.equal(statusIn(document.body), undefined, "a modal result must not be placed in the inert document");
+    assert.ok(modalStatus, "the live region exists inside the dialog before the action");
+    assert.equal(statusIn(dialog), modalStatus);
+    const scheduledMessage = /^Проверка запланирована\. .*выйдите из PTB.*ярлык «Discord PTB с Бомжихами»/;
+    assert.match(modalStatus.textContent, scheduledMessage);
     assert.ok(Number.isSafeInteger(JSON.parse(storedConfig).extensions.bomzhikhi.config.ptbUpdateRequestedAt));
 
     rendered.props.onOpenSettings({currentTarget: launcher});
@@ -268,11 +275,55 @@ test("Moonlight loads the built extension, preserves its update setting and clea
     assert.equal(reopenedUpdateCheckbox.checked, false);
     assert.equal(reopenedUpdateCheckbox.disabled, false);
     assert.equal(errors.length, 1);
-    assert.ok(document.body.children.some(node => node.attributes.get("role") === "status"));
+    const reopenedStatus = statusIn(reopened);
+    assert.equal(reopenedStatus.textContent, "Не удалось сохранить настройку обновлений «Бомжих».");
+    assert.equal(statusIn(document.body), undefined);
+    refuseConfigSave = false;
+    const [repeatCheck, done] = reopened.children[2].children;
+    await repeatCheck.onclick();
+    assert.equal(statusIn(reopened), reopenedStatus);
+    assert.match(reopenedStatus.textContent, scheduledMessage);
+    assert.equal([...scheduled.values()].filter(x => x.delay === 3500).length, 0);
 
+    // Closing does not announce an old result twice; a genuinely late result is not lost.
+    let finish;
+    waitForConfigWrite = () => new Promise(resolve => { finish = resolve; });
+    const late = repeatCheck.onclick();
+    done.onclick();
+    assert.equal(reopened.parentNode, null);
+    assert.equal(statusIn(document.body), undefined);
+    finish();
+    await late;
+    waitForConfigWrite = undefined;
+    assert.match(statusIn(document.body).textContent, scheduledMessage);
+    assert.equal([...scheduled.values()].filter(x => x.delay === 3500).length, 1);
+
+    const [globalTimer, globalNotice] = [...scheduled].find(([, x]) => x.delay === 3500);
+    scheduled.delete(globalTimer);
+    globalNotice.callback();
+
+    // A write outlives modal A. Native close events can arrive after B opens.
+    rendered.props.onOpenSettings({currentTarget: launcher});
+    const modalA = document.body.children.find(node => node.tagName === "dialog" && node.open);
+    const [checkA, doneA] = modalA.children[2].children;
+    waitForConfigWrite = () => new Promise(resolve => { finish = resolve; });
+    const lateA = checkA.onclick();
+    const deliverCloseA = modalA.closeListener;
+    modalA.closeListener = undefined;
+    doneA.onclick();
+    assert.equal(modalA.open, false);
     delete config.extensions.bomzhikhi.config.ptbLauncherUpdates;
     rendered.props.onOpenSettings({currentTarget: launcher});
-    const unmanaged = document.body.children.find(element => element.tagName === "dialog");
+    const unmanaged = document.body.children.find(element => element.tagName === "dialog" && element.open);
+    deliverCloseA();
+    assert.equal(modalA.parentNode, null);
+    assert.equal(unmanaged.open, true);
+    finish();
+    await lateA;
+    waitForConfigWrite = undefined;
+    assert.match(statusIn(unmanaged).textContent, scheduledMessage);
+    assert.equal(statusIn(document.body), undefined);
+    assert.ok(![...scheduled.values()].some(x => x.delay === 3500));
     assert.equal(unmanaged.children[1].children.filter(node => node.tagName === "label").length, 2);
     assert.equal(unmanaged.children[2].children.length, 1);
     assert.equal(unmanaged.children[2].children[0].textContent, "Готово");
