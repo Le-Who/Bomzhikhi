@@ -39,10 +39,13 @@ const Webpack = {
 };
 
 const localData = {
+    loadForUpdate(key) {
+        const value = moonlight.localStorage.getItem(`bomzhikhi:${key}`);
+        return value === null ? undefined : JSON.parse(value);
+    },
     load(key) {
         try {
-            const value = moonlight.localStorage.getItem(`bomzhikhi:${key}`);
-            return value === null ? undefined : JSON.parse(value);
+            return localData.loadForUpdate(key);
         } catch (error) {
             logger.warn("Не удалось прочитать настройки Бомжих.", error);
         }

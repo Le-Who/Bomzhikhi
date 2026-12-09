@@ -26,7 +26,7 @@ function userSession() {
             React: {createElement: (_, value) => value}
         };
         const plugin = Object.assign(new Plugin(), {
-            api, guildId: guild, preferences: disk.get("guildPreferences") ?? {}, trackedUsers: disk.get("trackedUsers") ?? {}, Panel() {},
+            api, loadLegacyPreferences: () => undefined, guildId: guild, preferences: disk.get("guildPreferences") ?? {}, trackedUsers: disk.get("trackedUsers") ?? {}, Panel() {},
             panelMount: {render(value) { props = value; }},
             adapter: createAdapter({Webpack: {getByKeys: () => undefined, getStore: name => ({
                 SelectedGuildStore: {getGuildId: () => guild}, GuildRoleStore: roles,
@@ -204,25 +204,27 @@ test("a departed panel cannot save ordinary controls, even in the same guild aft
     assert.deepEqual(invalid, []);
 });
 
-test("no-op scalar controls need no excluded names; a real write uses the latest normalized data", () => {
+test("no-op controls avoid unrelated enumeration; writes preserve raw siblings but display stays normalized", () => {
     for (const size of [4,256]) {
         const s = userSession(), c = s.open(), p = c.plugin, control = c.props();
         const names = Object.fromEntries(Array.from({length:size},(_,i)=>["u"+i,"Имя "+i]));
         let scans = 0, reads = 0;
         const raw = {roleId:"1001", roleFilterEnabled:0, cameraOnly:1, favoriteRoleIds:["x","x",null],
             excluded:new Proxy(names, {ownKeys(t){scans++;return Reflect.ownKeys(t);}}), excludedCategories:{c:"До"}};
-        p.preferences.alpha = raw;
+        p.preferences.alpha = raw; s.disk.set("guildPreferences", {alpha:raw});
         c.roles.getSortedRoles = () => { reads++; return [{id:"1001"}]; };
         control.onRole("1001"); control.onCameraOnly(false); control.onRoleFilter(true);
         assert.equal(reads,1,"unchanged role still revalidates against the role source");
         assert.equal(scans,0,"unchanged scalars did not enumerate unrelated names");
         assert.equal(p.preferences.alpha,raw);
-        names.u0="После"; raw.cameraOnly=true; raw.excludedCategories.c="Сейчас"; names.invalid=3;
+        names.u0="После"; raw.cameraOnly=true; raw.excludedCategories.c="Сейчас"; names.invalid=3; raw.excluded=names; // Make the backing object plain before the fixture clones a successful write.
         s.mode("refuse"); assert.equal(control.onCameraOnly(false),false); assert.equal(p.preferences.alpha,raw);
         s.mode("ack"); assert.equal(control.onCameraOnly(false),true);
         const saved=s.disk.get("guildPreferences").alpha;
-        assert.deepEqual([saved.cameraOnly,saved.excluded.u0,saved.excludedCategories.c,saved.favoriteRoleIds],[false,"После","Сейчас",["x"]]);
-        assert.equal(Object.hasOwn(saved.excluded,"invalid"),false);
+        assert.deepEqual([saved.cameraOnly,saved.excluded.u0,saved.excludedCategories.c,saved.favoriteRoleIds],[false,"После","Сейчас",["x","x",null]]);
+        assert.equal(saved.excluded.invalid,3,"a camera write is not a migration");
+        assert.deepEqual(c.props().preferences.favoriteRoleIds,["x"]);
+        assert.equal(Object.hasOwn(c.props().preferences.excluded,"invalid"),false,"unknown values are still hidden from the UI");
         assert.deepEqual([s.events.length,s.messages.length],[2,1]);
     }
 });
@@ -292,4 +294,69 @@ test("retired panel controls do not affect a replacement window or a later visit
     assert.deepEqual(effects, ["reveal:beta"]);
     c.props().onOpenSettings({}); c.props().onClose();
     assert.deepEqual(effects, ["reveal:beta", "settings", "close"]);
+});
+
+test("a stale visible filter updates from storage without writing back another guild", () => {
+    const s = userSession(), c = s.open(), key = "guildPreferences";
+    const configured = {alpha:{cameraOnly:true, streamOnly:true, future:{opaque:1}}, beta:{future:[2]}};
+    s.disk.set(key, configured);
+    assert.equal(c.props().preferences.cameraOnly, false);
+    c.props().onCameraOnly(true);
+    assert.equal(c.props().preferences.cameraOnly, true);
+    assert.equal(c.props().preferences.streamOnly, true);
+    assert.deepEqual(s.events, [], "the desired flag was already saved");
+    const old = c.props();
+    s.disk.set(key, {alpha:{cameraOnly:false, future:{opaque:9}}, beta:{future:[3]}, gamma:{key:"new"}});
+    old.onCameraOnly(true);  // an explicit value that previously matched the display but now differs on disk
+    assert.deepEqual(s.disk.get(key), {alpha:{cameraOnly:true, future:{opaque:9}}, beta:{future:[3]}, gamma:{key:"new"}});
+    const original = s.disk.get(key); let switchOnRead = true;
+    c.plugin.api.Data.loadForUpdate = k => {
+        if (switchOnRead && k === key) { switchOnRead=false; s.guild("elsewhere"); }
+        return s.disk.get(k);
+    };
+    assert.equal(c.props().onCameraOnly(false), false);
+    assert.equal(s.disk.get(key), original, "an inactive selected server cannot write after a reentrant read");
+});
+
+test("a refused read never replaces a guild document and retries from storage, not screen defaults", () => {
+    const s = userSession(), c = s.open(), key = "guildPreferences";
+    const doc = {alpha:{future:"keep"}, beta:{keep:true}};
+    let reads = 0, mode = "error";
+    s.disk.set(key,doc);
+    c.plugin.api.Data.loadForUpdate = k => {
+        if (k !== key) return s.disk.get(k);
+        reads++;
+        if (mode === "error") throw Error("synthetic read failed");
+        return mode === "unknown" ? [123] : s.disk.get(k);
+    };
+    for (mode of ["error","unknown"]) {
+        assert.equal(c.props().onCameraOnly(true),false);
+        assert.deepEqual(s.events,[]);
+        assert.equal(s.disk.get(key),doc);
+        assert.equal(c.props().preferences.cameraOnly,false);
+    }
+    assert.equal(reads,2);
+    assert.equal(s.messages.length,2);
+    assert.ok(s.messages.every(([message,type]) => type==="error" && !/synthetic|123|error/i.test(message)));
+    mode="ok";s.mode("refuse");
+    assert.equal(c.props().onCameraOnly(true),false);assert.equal(s.disk.get(key),doc);
+    s.mode("ack");c.props().onCameraOnly(true);
+    assert.deepEqual(s.disk.get(key),{alpha:{future:"keep",cameraOnly:true},beta:{keep:true}});
+    c.plugin.guildId=null;const before=reads;
+    assert.equal(c.props().onCameraOnly(false),false);
+    assert.equal(reads,before,"retired guild must not make even the strict read");
+});
+
+test("role stars follow the displayed intent and edits never discard unknown neighboring records", () => {
+    const s=userSession(),c=s.open(),key="guildPreferences",old=c.props();
+    s.disk.set(key,{alpha:{favoriteRoleIds:["new-role",77],excludedCategories:{future:{version:3}}}});
+    old.onToggleFavorite("new-role"); // Screen originally showed this role without a star.
+    assert.deepEqual(s.events,[]);
+    assert.deepEqual(c.props().preferences.favoriteRoleIds,["new-role"]);
+    c.props().onToggleFavorite("new-role");
+    c.props().onSetCategoryExcluded({id:"known",name:"A"},true);
+    assert.deepEqual(s.disk.get(key),{alpha:{favoriteRoleIds:[77],excludedCategories:{future:{version:3},known:"A"}}});
+    const doc={alpha:{excludedCategories:["unrecognized"]},beta:{keep:true}};s.disk.set(key,doc);
+    assert.equal(c.props().onSetCategoryExcluded({id:"known",name:"B"},true),false);
+    assert.equal(s.disk.get(key),doc);
 });

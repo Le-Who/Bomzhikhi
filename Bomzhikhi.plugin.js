@@ -3351,10 +3351,19 @@ function isDiscordUserId(id) {
         (id.length < 20 || id <= "18446744073709551615");
 }
 
+function isPreferenceRecord(value) {
+    return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
 function normalizeSavedNames(value) {
-    if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+    if (!isPreferenceRecord(value)) return {};
     return Object.fromEntries(Object.entries(value).filter(([id, name]) =>
         isPreferenceId(id) && typeof name === "string"));
+}
+
+// Read-modify-write must distinguish a missing key from a failed storage read.
+function loadUiPreference(data, key) {
+    return typeof data.loadForUpdate === "function" ? data.loadForUpdate(key) : data.load(key);
 }
 
 // Data.save may return nothing on success. Only an explicit refusal or a thrown error signals failure.
@@ -3491,23 +3500,29 @@ class BomzhikhiPanel {
         }
     }
 
-    loadPreferences() {
+    // null means unreadable or an unknown schema, not an empty destination.
+    readGuildPreferences(migrate = false) {
         const key = "guildPreferences";
-        const saved = this.api.Data.load(key);
-        if (saved !== undefined) {
-            return saved && typeof saved === "object" && !Array.isArray(saved) ? saved : {};
-        }
-        const legacy = this.loadLegacyPreferences?.(key);
-        if (!legacy || typeof legacy !== "object" || Array.isArray(legacy)) return {};
-        // Keep the readable legacy settings for this session. An absent destination retries on the next start.
-        try { this.api.Data.save(key, legacy); } catch { /* The migration copy is best effort. */ }
-        return legacy;
+        try {
+            const saved = loadUiPreference(this.api.Data, key);
+            if (saved !== undefined) return isPreferenceRecord(saved) ? saved : null;
+            const legacy = this.loadLegacyPreferences?.(key);
+            if (legacy == null) return {};
+            if (!isPreferenceRecord(legacy)) return null;
+            if (migrate) {
+                try { this.api.Data.save(key, legacy); } catch { /* Keep the separate readable legacy copy. */ }
+            }
+            return legacy;
+        } catch { return null; }
     }
 
-    getPreferences(guildId, unchanged) {
+    loadPreferences() {
+        return this.readGuildPreferences(true) ?? {};
+    }
+
+    getPreferences(guildId) {
         const raw = Object.hasOwn(this.preferences, guildId) ? this.preferences[guildId] : null;
-        const saved = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
-        if (unchanged?.(saved)) return null;
+        const saved = isPreferenceRecord(raw) ? raw : {};
         const favoriteRoleIds = Array.isArray(saved.favoriteRoleIds)
             ? [...new Set(saved.favoriteRoleIds.filter(isPreferenceId))]
             : [];
@@ -3567,10 +3582,15 @@ class BomzhikhiPanel {
         return isChannelRefreshInterval(seconds) ? seconds : 0;
     }
 
-    getFavoriteGuildIds(userId) {
+    getFavoriteGuildIds(userId, forUpdate = false) {
         if (!userId) return [];
-        const saved = this.api.Data.load(`favoriteGuildIds-${userId}`);
-        return Array.isArray(saved) ? [...new Set(saved.filter(isPreferenceId))] : [];
+        try {
+            const saved = loadUiPreference(this.api.Data, `favoriteGuildIds-${userId}`);
+            if (saved === undefined) return []; // Only a known absent key starts empty.
+            if (!Array.isArray(saved)) return null;
+            const ids = saved.filter(isPreferenceId);
+            return forUpdate && ids.length !== saved.length ? null : [...new Set(ids)];
+        } catch { return null; }
     }
 
     renderPanel() {
@@ -3594,42 +3614,68 @@ class BomzhikhiPanel {
         const isCurrent = () => samePanel() &&
             (!this.adapter?.getGuildId || this.adapter.getGuildId() === guildId) &&
             this.adapter?.getCurrentUserId?.() === userId;
-        const update = (change, unchanged) => {
+        const displayed = this.getPreferences(guildId);
+        const update = change => {
+            if (!isCurrent() || !isPreferenceId(guildId)) return false;
+            const latest = this.readGuildPreferences();
             if (!isCurrent()) return false;
-            const current = this.getPreferences(guildId, unchanged);
-            if (!current) return;
-            const next = change(current);
-            if (next === current) return;
-            const preferences = {...this.preferences, [guildId]: next};
+            const raw = latest && (Object.hasOwn(latest, guildId) ? latest[guildId] : {});
+            const delta = isPreferenceRecord(raw) ? change(raw) : null;
+            if (delta === null) {
+                this.api.UI?.showToast?.("Не удалось прочитать настройки сервера. Попробуйте ещё раз.", {type: "error"});
+                return false;
+            }
+            if (!delta) {
+                // Storage already has the requested value; reconcile a stale control without writing.
+                const cached = Object.hasOwn(this.preferences, guildId) ? this.preferences[guildId] : null;
+                if (change(isPreferenceRecord(cached) ? cached : {}) !== undefined) {
+                    this.preferences = latest;
+                    this.renderPanel();
+                }
+                return;
+            }
+            const preferences = {...latest, [guildId]: {...raw, ...delta}};
             if (!saveUiPreference(this.api, "guildPreferences", preferences)) return false;
             this.preferences = preferences;
             this.renderPanel();
             return true;
         };
-        const setFlag = key => value => update(prefs => ({...prefs, [key]: value}), raw =>
-            typeof value !== "boolean" || (key === "roleFilterEnabled" ? raw[key] !== false : raw[key] === true) === value);
-        const setNamedExclusion = (field, id, name, excluded) => update(prefs => {
-            const names = prefs[field];
-            if (!isPreferenceId(id) || typeof excluded !== "boolean") return prefs;
+        const setFlag = key => value => update(raw =>
+            typeof value === "boolean" && (key === "roleFilterEnabled" ? raw[key] !== false : raw[key] === true) !== value
+                ? {[key]: value} : undefined);
+        const setNamedExclusion = (field, id, name, excluded) => update(raw => {
+            if (!isPreferenceId(id) || typeof excluded !== "boolean") return;
+            const names = raw[field] === undefined ? {} : raw[field];
+            if (!isPreferenceRecord(names)) return null;
             if (excluded) {
-                if (typeof name !== "string" || (Object.hasOwn(names, id) && names[id] === name)) return prefs;
-                return {...prefs, [field]: {...names, [id]: name}};
+                if (typeof name === "string" && (!Object.hasOwn(names, id) || names[id] !== name))
+                    return {[field]: {...names, [id]: name}};
+            } else if (Object.hasOwn(names, id)) {
+                const {[id]: removed, ...remaining} = names;
+                return {[field]: remaining};
             }
-            if (!Object.hasOwn(names, id)) return prefs;
-            const {[id]: removed, ...remaining} = names;
-            return {...prefs, [field]: remaining};
         });
         this.panelMount.render(this.api.React.createElement(this.Panel, {
             key: guildId,
             isRoomPanelCurrent: samePanel,
             guildId,
             guildChoices: this.adapter?.getGuildChoices(),
-            favoriteGuildIds,
+            favoriteGuildIds: favoriteGuildIds ?? [],
             onToggleFavoriteGuild: userId ? id => {
                 if (!isCurrent()) return false;
                 if (!this.adapter.getGuildChoices().some(guild => guild.id === id)) return false;
-                const current = this.getFavoriteGuildIds(userId);
-                const saved = current.includes(id) ? current.filter(guildId => guildId !== id) : [...current, id];
+                const current = this.getFavoriteGuildIds(userId, true);
+                if (!isCurrent()) return false;
+                if (current === null) {
+                    this.api.UI?.showToast?.("Не удалось прочитать избранное. Попробуйте ещё раз.", {type: "error"});
+                    return false;
+                }
+                const selected = current.includes(id);
+                if (favoriteGuildIds?.includes(id) !== selected) {
+                    this.renderPanel(); // Restore the true star before accepting another click.
+                    return false;
+                }
+                const saved = selected ? current.filter(guildId => guildId !== id) : [...current, id];
                 return this.savePanelPreference(`favoriteGuildIds-${userId}`, saved);
             } : undefined,
             focusGuildButton: this.focusGuildButton,
@@ -3640,7 +3686,7 @@ class BomzhikhiPanel {
                 this.focusGuildButton = false;
                 return true;
             },
-            preferences: this.getPreferences(guildId),
+            preferences: displayed,
             trackedUsers: this.trackedUsers,
             activeView: this.activeView,
             onViewChange: activeView => {
@@ -3669,25 +3715,25 @@ class BomzhikhiPanel {
                     try { if (this.adapter?.hasRole(guildId, roleId) !== true) return false; }
                     catch { return false; } // An unavailable role source cannot confirm the old choice.
                 }
-                return update(prefs => ({...prefs, roleId, roleFilterEnabled: true}), raw =>
-                    raw.roleFilterEnabled !== false && (isPreferenceId(raw.roleId) ? raw.roleId : null) === roleId);
+                return update(raw => raw.roleFilterEnabled === false || (isPreferenceId(raw.roleId) ? raw.roleId : null) !== roleId
+                    ? {roleId, roleFilterEnabled: true} : undefined);
             },
             onRoleFilter: setFlag("roleFilterEnabled"),
             onCameraOnly: setFlag("cameraOnly"),
             onStreamOnly: setFlag("streamOnly"),
             onJoinableOnly: setFlag("joinableOnly"),
-            onChannelSort: channelSort => update(prefs => {
-                if (!Object.hasOwn(CHANNEL_SORTS, channelSort) || prefs.channelSort === channelSort) return prefs;
-                return {...prefs, channelSort};
-            }),
+            onChannelSort: channelSort => update(raw =>
+                Object.hasOwn(CHANNEL_SORTS, channelSort) && normalizeChannelSort(raw.channelSort) !== channelSort
+                    ? {channelSort} : undefined),
             onExclude: ({id, name}) => setNamedExclusion("excluded", id, name, true),
             onRestore: id => setNamedExclusion("excluded", id, null, false),
-            onToggleFavorite: roleId => update(prefs => {
-                if (!isPreferenceId(roleId)) return prefs;
-                const favoriteRoleIds = prefs.favoriteRoleIds.includes(roleId)
-                    ? prefs.favoriteRoleIds.filter(id => id !== roleId)
-                    : [...prefs.favoriteRoleIds, roleId];
-                return {...prefs, favoriteRoleIds};
+            onToggleFavorite: roleId => update(raw => {
+                if (!isPreferenceId(roleId)) return;
+                const ids = raw.favoriteRoleIds === undefined ? [] : raw.favoriteRoleIds;
+                if (!Array.isArray(ids)) return null;
+                const remove = displayed.favoriteRoleIds.includes(roleId);
+                if (ids.includes(roleId) === remove)
+                    return {favoriteRoleIds: remove ? ids.filter(id => id !== roleId) : [...ids, roleId]};
             }),
             onSetCategoryExcluded: ({id, name}, excluded) => setNamedExclusion("excludedCategories", id, name, excluded),
             onRevealSidebar: this.revealSidebar && ((channelId, previousPath, targetGuildId) => {

@@ -103,7 +103,10 @@ test("Moonlight loads the built extension, preserves its update setting and clea
     const config = {extensions: {common: true, bomzhikhi: {enabled: true, config: {ptbLauncherUpdates: true}}}};
     let storedConfig = JSON.stringify(config);
     let refuseConfigSave = false;
-    let refusedLocalKey;
+    let refusedLocalKey, refuseFavoriteRead = false;
+    function guardFavoriteRead(key) {
+        if (refuseFavoriteRead && key.endsWith("favoriteGuildIds-1002")) throw new Error("unavailable storage");
+    }
     let waitForConfigWrite;
     const events = new Map();
     const moonlightEvents = new Map();
@@ -197,7 +200,7 @@ test("Moonlight loads the built extension, preserves its update setting and clea
                 removeEventListener(name) { moonlightEvents.delete(name); }
             },
             localStorage: {
-                getItem: key => preferences.get(key) ?? null,
+                getItem(key) { guardFavoriteRead(key); return preferences.get(key) ?? null; },
                 setItem(key, value) {
                     if (key === refusedLocalKey) throw new Error("simulated storage quota");
                     preferences.set(key, value);
@@ -402,6 +405,29 @@ test("Moonlight loads the built extension, preserves its update setting and clea
     }
     refuseConfigSave = false;
 
+    function assertFavoriteReadRetry(readDisk) {
+        refuseFavoriteRead = true;
+        assert.equal(rendered.props.onToggleFavoriteGuild("1001"), false);
+        assert.deepEqual(readDisk(), ["earlier"], "reading an existing key failed; never replace the other favorites");
+        refuseFavoriteRead = false;
+        assert.equal(rendered.props.onToggleFavoriteGuild("1001"), true);
+        assert.deepEqual(readDisk(), ["earlier", "1001"]);
+    }
+    const favoriteKey = "favoriteGuildIds-1002";
+    preferences.set("bomzhikhi:" + favoriteKey, '["earlier"]');
+    assertFavoriteReadRetry(() => JSON.parse(preferences.get("bomzhikhi:" + favoriteKey)));
+
+    const mixedFavoriteKey = "bomzhikhi:" + favoriteKey;
+    const legacyBytes = '[ "1001", 42 ]';
+    preferences.set(mixedFavoriteKey, legacyBytes);
+    rendered.props.onAutoRefreshChannels(true); // re-read ordinary preferences before showing the picker
+    assert.deepEqual(Array.from(rendered.props.favoriteGuildIds), ["1001"], "display valid historical stars");
+    assert.equal(rendered.props.onToggleFavoriteGuild("1001"), false);
+    assert.equal(preferences.get(mixedFavoriteKey), legacyBytes, "refuse to destroy an unknown entry");
+    preferences.set(mixedFavoriteKey, '["1001"]');
+    assert.equal(rendered.props.onToggleFavoriteGuild("1001"), true);
+    assert.equal(preferences.get(mixedFavoriteKey), "[]");
+
     async function samePersonTrace() {
         // Drive the *built renderer*, its real panel and its store subscriptions.
         const flushFrames = () => {
@@ -485,13 +511,13 @@ test("Moonlight loads the built extension, preserves its update setting and clea
     // Replay the identical trace against the as-shipped BetterDiscord entrypoint.
     // Neither harness exposes a native client, network, updater or real account.
     cameraA = false; canView = true;
-    const saved = new Map([["automaticUpdates", false]]);
+    const saved = new Map([["automaticUpdates", false], [favoriteKey, ["earlier"]]]);
     class FixtureBdApi {
         static React = probe.React;
         static Data = {load() {}};
         React = probe.React;
         ReactDOM = ReactDOM;
-        Data = {load: k => saved.get(k), save: (k, v) => saved.set(k, v)};
+        Data = {load(k) { guardFavoriteRead(k); return saved.get(k); }, save: (k, v) => saved.set(k, v)};
         DOM = {addStyle() {}, removeStyle() {}};
         Webpack = {getStore: k => stores[k], getByKeys: () => undefined};
     }
@@ -503,6 +529,7 @@ test("Moonlight loads the built extension, preserves its update setting and clea
     const stock = new module.exports();
     stock.start();
     stock.launcher.onclick();
+    assertFavoriteReadRetry(() => Array.from(saved.get(favoriteKey)));
     await samePersonTrace();
     stock.stop();
     await assertUnmounted();
