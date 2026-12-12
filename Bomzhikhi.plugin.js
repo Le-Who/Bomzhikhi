@@ -2,7 +2,7 @@
  * @name Бомжихи
  * @author Codex
  * @description Поиск голосовых каналов по ролям, камерам и стримам. Быстрое подключение и список отслеживаемых участников.
- * @version 1.12.0
+ * @version 1.12.1
  * @source https://github.com/Le-Who/Bomzhikhi
  */
 
@@ -363,10 +363,12 @@ function createDiscordAdapter(api) {
             return value == null || typeof value === "string" ? value : undefined;
         } catch { return undefined; }
     }
+    const isListedGuild = guild => typeof guild?.id === "string" && typeof guild.name === "string" && !guild.unavailable;
+
     function guildChoicesFrom(catalog) {
         const available = new Map();
         for (const guild of Object.values(catalog ?? {})) {
-            if (typeof guild?.id !== "string" || typeof guild.name !== "string" || guild.unavailable) continue;
+            if (!isListedGuild(guild)) continue;
             const {id, name} = guild;
             available.set(id, {id, name, icon: readOptionalText(guild, "icon"), acronym: readOptionalText(guild, "acronym")});
         }
@@ -393,8 +395,7 @@ function createDiscordAdapter(api) {
     };
     let ordinaryOwner = null;
     function getRoomSession(id = getCurrentUserId()) {
-        if (typeof id !== "string" || !id.trim()) ordinaryOwner = null;
-        else if (id !== ordinaryOwner?.id) ordinaryOwner = {id};
+        ordinaryOwner = roomSessionFor(ordinaryOwner, id);
         return ordinaryOwner;
     }
     function getRosterUserName(id, fallback = id) {
@@ -540,118 +541,144 @@ function createDiscordAdapter(api) {
         return permissions?.can?.(permission, channel) === true;
     }
 
-    function isVisibleVoice(channel, guildId) {
-        return channel?.type === GUILD_VOICE && channel.guild_id === guildId && can(VIEW_CHANNEL, channel);
+    function isVisibleVoice(channel, guildId, includeStages = false) {
+        return (channel?.type === GUILD_VOICE || (includeStages && channel?.type === GUILD_STAGE_VOICE)) &&
+            channel.guild_id === guildId && can(VIEW_CHANNEL, channel);
     }
 
     // Presentation only: keep a valid host label verbatim; never stringify a partially loaded field.
     const roomLabel = value => typeof value === "string" &&
         /[^\p{White_Space}\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}\u115f\u1160\u2800\u3164\uffa0]/u.test(value) ? value : null;
-    function keepVisibleChannels(guildId, results) {
+    function keepVisibleChannels(guildId, results, excludedCategoryIds, joinableOnly) {
         if (guildId !== getGuildId()) return [];
         const visible = [];
         for (const result of results) {
             const id = result?.id;
             if (!isNonblankId(id)) continue;
             const channel = channels?.getChannel?.(id);
-            if (channel?.id !== id || !isVisibleVoice(channel, guildId)) continue;
+            if (channel?.id !== id || !isVisibleVoice(channel, guildId) || isExcludedCategory(channel, excludedCategoryIds)) continue;
+            const userLimit = getUserLimit(channel);
+            const joinable = !result.connected && canJoin(channel, result.occupantCount, userLimit);
+            if (joinableOnly && !joinable && !result.connected) continue;
             const category = getVisibleCategory(guildId, channel.parent_id);
             const categoryId = category?.id ?? null;
             const categoryName = roomLabel(category?.name);
-            visible.push(result.categoryId === categoryId && result.category === categoryName ? result
-                : {...result, categoryId, category: categoryName});
+            visible.push(result.categoryId === categoryId && result.category === categoryName &&
+                result.joinable === joinable && result.userLimit === userLimit
+                ? result : {...result, categoryId, category: categoryName, joinable, userLimit});
         }
         return visible.length === results.length && visible.every((result, index) => result === results[index])
             ? results : visible;
     }
 
-    function getTrackingGuild(guildId) {
-        const membership = guilds?.getGuilds?.();
-        const guild = membership ? membership[guildId] : guilds?.getGuild?.(guildId);
-        return guild && !guild.unavailable ? guild : null;
+    function getTrackedChannel(channelId, guildId, membership) {
+        const channel = channelId && channels?.getChannel?.(channelId);
+        if (!channel?.guild_id || channel.id !== channelId ||
+            !isVisibleVoice(channel, guildId ?? channel.guild_id, true)) return null;
+        if (membership === undefined) membership = guilds?.getGuilds?.();
+        const guild = membership ? membership[channel.guild_id] : guilds?.getGuild?.(channel.guild_id);
+        return guild && !guild.unavailable ? {channel, guild} : null;
     }
 
-    function getTrackedChannel(state, guildId) {
-        if (!state?.channelId || state.discoverable === false) return null;
-        const channel = channels?.getChannel?.(state.channelId);
-        if (!channel?.guild_id || (guildId && channel.guild_id !== guildId) ||
-            (channel.type !== GUILD_VOICE && channel.type !== GUILD_STAGE_VOICE) ||
-            !getTrackingGuild(channel.guild_id) || !can(VIEW_CHANNEL, channel)) return null;
-        return channel;
-    }
+    const denied = (state, id) => state?.discoverable === false || (state?.userId != null && state.userId !== id);
+    const rosterMatchesUser = (state, id, channelId) =>
+        state?.discoverable === true && state.channelId === channelId && !denied(state, id);
 
-    function getDiscoverableVoiceState(id) {
-        if (isFunction(voiceStates?.getDiscoverableVoiceStateForUser)) {
-            return voiceStates.getDiscoverableVoiceStateForUser(id);
+    function indexRoster(states) {
+        if (!Array.isArray(states)) return states;
+        const index = Object.create(null);
+        for (const state of states) {
+            const id = state?.userId;
+            if (typeof id !== "string") continue;
+            // An array with contradictory states cannot establish a unique location.
+            const previous = index[id];
+            index[id] = previous && (previous.channelId !== state.channelId || previous.discoverable !== state.discoverable)
+                ? {userId: id, discoverable: false} : state;
         }
-        return voiceStates?.getVoiceStateForUser?.(id);
+        return index;
     }
 
-    function getTrackedUserChannel(id, availableGuilds, guildIndex, rosterMatch) {
-        const globalState = getDiscoverableVoiceState(id);
-        const globalChannel = getTrackedChannel(globalState);
-        if (globalChannel) return globalChannel;
+    // Keep reads local to one synchronous snapshot. A click always starts a new lookup.
+    function trackingLookup() {
+        const membership = guilds?.getGuilds?.() ?? null;
+        const available = Object.values(membership ?? {}).filter(isListedGuild);
+        const index = voiceStates?.getAllVoiceStates?.();
+        const records = new Map();
+        const rosters = new Map();
+        const hasGuildLookup = isFunction(voiceStates?.getDiscoverableVoiceState);
 
-        let foundState = Boolean(globalState?.channelId || globalState?.discoverable === false);
-        const hasGuildDiscoverability = isFunction(voiceStates?.getDiscoverableVoiceState);
-        for (const {id: guildId} of availableGuilds) {
-            const records = guildIndex ? guildIndex[guildId] : voiceStates?.getVoiceStates?.(guildId);
-            const indexed = records?.[id];
-            if (!indexed) continue;
-            foundState ||= Boolean(indexed.channelId || indexed.discoverable === false);
-            if (!indexed.channelId || indexed.discoverable === false) continue;
-            const state = hasGuildDiscoverability ? voiceStates.getDiscoverableVoiceState(guildId, id) : indexed;
-            if (!hasGuildDiscoverability && state.discoverable !== true) continue;
-            const channel = getTrackedChannel(state, guildId);
-            if (channel) return channel;
+        function roster(channelId) {
+            if (!rosters.has(channelId)) rosters.set(channelId, indexRoster(readRoster(channelId)));
+            return rosters.get(channelId);
         }
-        if (foundState || !rosterMatch) return null;
 
-        const {guildId, channelId} = rosterMatch;
-        const state = voiceStates?.getDiscoverableVoiceState?.(guildId, id);
-        if (state?.channelId) return getTrackedChannel(state, guildId);
-        if (voiceStates?.getVoiceState?.(guildId, id)?.discoverable === false ||
-            voiceStates?.getVoiceStateForUser?.(id)?.discoverable === false) return null;
-        return getTrackingRosterChannel(id, guildId, channelId);
-    }
+        function find(id, hint) {
+            const global = isFunction(voiceStates?.getDiscoverableVoiceStateForUser)
+                ? voiceStates.getDiscoverableVoiceStateForUser(id) : voiceStates?.getVoiceStateForUser?.(id);
+            if (denied(global, id)) return null;
+            const direct = getTrackedChannel(global?.channelId, null, membership);
+            if (direct) return direct;
 
-    function getTrackingGuilds(membership) {
-        return Object.values(membership ?? {}).filter(guild =>
-            typeof guild?.id === "string" && typeof guild.name === "string" && !guild.unavailable);
+            let found = Boolean(global?.channelId);
+            for (const {id: guildId} of available) {
+                if (!index && !records.has(guildId)) records.set(guildId, voiceStates?.getVoiceStates?.(guildId));
+                const indexed = (index ? index[guildId] : records.get(guildId))?.[id];
+                if (!indexed) continue;
+                if (denied(indexed, id)) {
+                    found = true;
+                    continue;
+                }
+                if (!indexed.channelId) continue;
+                found = true;
+                const state = hasGuildLookup ? voiceStates.getDiscoverableVoiceState(guildId, id) : indexed;
+                if (denied(state, id) || (!hasGuildLookup && state.discoverable !== true)) continue;
+                const location = getTrackedChannel(state?.channelId, guildId, membership);
+                if (location) return location;
+            }
+            if (found || !hint) return null;
+
+            const {guildId, channelId} = hint;
+            const state = voiceStates?.getDiscoverableVoiceState?.(guildId, id);
+            if (denied(state, id)) return null;
+            if (state?.channelId) return getTrackedChannel(state.channelId, guildId, membership);
+            if (denied(voiceStates?.getVoiceState?.(guildId, id), id) ||
+                denied(voiceStates?.getVoiceStateForUser?.(id), id)) return null;
+            const location = getTrackedChannel(channelId, guildId, membership);
+            if (!location) return null;
+            const entry = roster(channelId)?.[id];
+            return rosterMatchesUser(entry, id, channelId) ? location : null;
+        }
+        return {find, roster, guildCount: membership ? available.length : null};
     }
 
     function getTrackingSnapshot(trackedUsers, rosterMatches) {
-        const membership = guilds?.getGuilds?.();
-        const availableGuilds = getTrackingGuilds(membership);
-        const guildIndex = voiceStates?.getAllVoiceStates?.();
+        const {find, roster, guildCount} = trackingLookup();
+        const rooms = new Map();
+        const current = selectedChannel?.getVoiceChannelId?.();
         const entries = Object.entries(trackedUsers).map(([id, savedName]) => {
             const name = getRosterUserName(id, savedName);
-            const channel = getTrackedUserChannel(id, availableGuilds, guildIndex, rosterMatches?.get(id));
-            if (!channel) return {id, name};
-            const guildName = getTrackingGuild(channel.guild_id).name;
+            const location = find(id, rosterMatches?.get(id));
+            if (!location) return {id, name};
+            const {channel, guild} = location;
             const channelId = channel.id;
-            const connected = selectedChannel?.getVoiceChannelId?.() === channelId;
-            const joinable = !connected && canJoinTrackedChannel(channel, channelId);
-            return {id, name, guildId: channel.guild_id, guildName, channelId, channelName: channel.name, connected, joinable};
+            if (!rooms.has(channelId)) {
+                const connected = current === channelId;
+                rooms.set(channelId, {guildId: channel.guild_id, guildName: guild.name, channelId,
+                    channelName: channel.name, connected, joinable: !connected && canJoinTrackedChannel(channel, roster)});
+            }
+            return {id, name, ...rooms.get(channelId)};
         });
-        return {entries, guildCount: membership ? availableGuilds.length : null};
-    }
-
-    function getTrackingRosterChannel(userId, guildId, channelId) {
-        const channel = getTrackedChannel({channelId}, guildId);
-        if (!channel) return null;
-        const state = voiceStates?.getVoiceStatesForChannel?.(channelId)?.[userId];
-        return state?.discoverable === true && state.channelId === channelId ? channel : null;
+        return {entries, guildCount};
     }
 
     function scanTrackingRosters(trackedUsers) {
         if (!isFunction(voiceStates?.getVoiceStatesForChannel) || !isFunction(guilds?.getGuilds) ||
             !isFunction(permissions?.can) || !isFunction(channels?.getChannel) ||
             !(isFunction(guildChannels?.getChannels) || isFunction(channels?.getMutableGuildChannelsForGuild))) return null;
-        return scanAvailableRosters(getGuildChoices(), Object.keys(trackedUsers));
+        return scanAvailableRosters(getGuildChoices(), new Set(Object.keys(trackedUsers)));
     }
 
-    function* scanAvailableRosters(guildChoices, ids) {
+    function* scanAvailableRosters(guildChoices, remaining) {
         const checkedGuilds = [];
         const matches = new Map();
         for (const guild of guildChoices) {
@@ -661,16 +688,19 @@ function createDiscordAdapter(api) {
             for (const candidate of candidates ? Object.values(candidates) : getVoiceCandidates(guild.id)) {
                 yield;
                 const channelId = candidate?.id;
-                if (checked.has(channelId) || !getTrackedChannel({channelId}, guild.id)) continue;
+                if (checked.has(channelId) || !getTrackedChannel(channelId, guild.id)) continue;
                 const states = voiceStates.getVoiceStatesForChannel(channelId);
                 if (!states || typeof states !== "object") continue;
                 checked.add(channelId);
-                for (const id of ids) {
-                    const state = states[id];
-                    if (state?.discoverable === true && state.channelId === channelId && !matches.has(id)) {
+                const entries = indexRoster(states);
+                for (const id of remaining) {
+                    if (rosterMatchesUser(entries[id], id, channelId)) {
                         matches.set(id, {guildId: guild.id, channelId});
+                        remaining.delete(id);
                     }
                 }
+                // Once every location is known, one readable roster per guild proves coverage.
+                if (!remaining.size) break;
             }
             if (checked.size) checkedGuilds.push(guild);
         }
@@ -678,9 +708,7 @@ function createDiscordAdapter(api) {
     }
 
     function getCurrentTrackedChannel(userId, guildId, channelId) {
-        const availableGuilds = getTrackingGuilds(guilds?.getGuilds?.());
-        const index = voiceStates?.getAllVoiceStates?.();
-        const channel = getTrackedUserChannel(userId, availableGuilds, index, {guildId, channelId});
+        const channel = trackingLookup().find(userId, {guildId, channelId})?.channel;
         return channel?.id === channelId && channel.guild_id === guildId ? channel : null;
     }
 
@@ -739,53 +767,65 @@ function createDiscordAdapter(api) {
     }
 
 
-    function getVoiceOccupants(channelId) {
+    function readRoster(channelId) {
+        try {
+            const states = voiceStates?.getVoiceStatesForChannel?.(channelId);
+            return states && typeof states === "object" ? states : null;
+        } catch {
+            return null;
+        }
+    }
+
+    function getVoiceOccupants(channelId, read = readRoster) {
+        const states = read(channelId);
+        if (!states) return null;
         const occupants = new Map();
-        for (const state of Object.values(voiceStates?.getVoiceStatesForChannel?.(channelId) ?? {})) {
-            if (typeof state?.userId === "string") {
-                occupants.set(state.userId, {
-                    camera: state.selfVideo === true,
-                    stream: state.selfStream === true,
-                    mute: state.mute === true ? "server" : state.selfMute === true ? "self" : null,
-                    deaf: state.deaf === true ? "server" : state.selfDeaf === true ? "self" : null
-                });
-            }
+        const keyed = !Array.isArray(states);
+        for (const key in states) {
+            if (!Object.hasOwn(states, key)) continue;
+            const state = states[key];
+            if (!state || typeof state !== "object" || Array.isArray(state)) continue;
+            if (state.channelId !== undefined && state.channelId !== channelId) continue;
+            const id = state.userId ?? (keyed && key);
+            if (typeof id === "string") occupants.set(id, state);
         }
         return occupants;
     }
 
     function hasMatchingMedia(occupants, {cameraOnly, streamOnly}) {
-        for (const {camera, stream} of occupants.values()) {
-            if ((!cameraOnly || camera) && (!streamOnly || stream)) return true;
+        for (const state of occupants.values()) {
+            if ((!cameraOnly || state.selfVideo === true) && (!streamOnly || state.selfStream === true)) return true;
         }
         return false;
     }
 
     function getMatchingOccupants(guildId, roleId, occupants, selfId, excludedIds, {cameraOnly, streamOnly}) {
-        const roleRoster = [], otherRoster = [];
-        let roleMatchCount = 0;
-        let matchCount = 0;
-        let excludedMatchCount = 0;
-        let visibleMatchCount = 0;
-        let cameraCount = 0;
-        let streamCount = 0;
-        for (const [id, media] of occupants) {
-            const {camera, stream} = media;
-            cameraCount += Number(camera);
-            streamCount += Number(stream);
+        const members = [], others = [];
+        let roleMatchCount = 0, matchCount = 0, excludedMatchCount = 0, visibleMatchCount = 0;
+        let cameraCount = 0, streamCount = 0;
+        for (const [id, state] of occupants) {
+            const camera = state.selfVideo === true;
+            const stream = state.selfStream === true;
+            if (camera) cameraCount++;
+            if (stream) streamCount++;
             const member = guildMembers?.getMember?.(guildId, id);
-            const hasRole = Boolean(roleId && (roleId === guildId || member?.roles?.includes(roleId)));
+            const hasRole = Boolean(roleId && (roleId === guildId ||
+                (Array.isArray(member?.roles) && member.roles.includes(roleId))));
+            if (hasRole) roleMatchCount++;
             const self = id === selfId;
             const excluded = !self && excludedIds?.has(id);
-            if (!excluded) (hasRole ? roleRoster : otherRoster).push({id, member, hasRole, self, media});
-            if (hasRole) roleMatchCount++;
+            if (!excluded) {
+                const mute = state.mute === true ? "server" : state.selfMute === true ? "self" : null;
+                const deaf = state.deaf === true ? "server" : state.selfDeaf === true ? "self" : null;
+                (hasRole ? members : others).push({id, name: self ? "Вы" : member?.nick, hasRole, self, camera, stream, mute, deaf});
+            }
             if ((roleId && !hasRole) || (cameraOnly && !camera) || (streamOnly && !stream)) continue;
             matchCount++;
             if (excluded) excludedMatchCount++;
             else if (!self) visibleMatchCount++;
         }
-        const roster = roleRoster.length && otherRoster.length ? roleRoster.concat(otherRoster) : roleRoster.length ? roleRoster : otherRoster;
-        return {roster, roleMatchCount, matchCount, excludedMatchCount, visibleMatchCount, cameraCount, streamCount};
+        return {members: members.concat(others), roleMatchCount, matchCount, excludedMatchCount, visibleMatchCount,
+            cameraCount, streamCount};
     }
 
     function getUserLimit(channel) {
@@ -797,10 +837,10 @@ function createDiscordAdapter(api) {
             (userLimit <= 0 || occupantCount < userLimit || can(MOVE_MEMBERS, channel));
     }
 
-    function canJoinTrackedChannel(channel, channelId) {
-        const userLimit = getUserLimit(channel);
-        if (userLimit > 0 && !isFunction(voiceStates?.getVoiceStatesForChannel)) return false;
-        return canJoin(channel, userLimit > 0 ? getVoiceOccupants(channelId).size : 0, userLimit);
+    function canJoinTrackedChannel(channel, read) {
+        const limit = getUserLimit(channel);
+        const count = limit > 0 ? getVoiceOccupants(channel.id, read)?.size : 0;
+        return count !== undefined && canJoin(channel, count, limit);
     }
 
     function connectToVoice(channel, feedbackCurrent) {
@@ -850,23 +890,20 @@ function createDiscordAdapter(api) {
             if (emittedIds?.has(id)) continue;
             const connected = currentChannelId === id;
             const occupants = getVoiceOccupants(id);
+            if (!occupants) continue;
             const occupantCount = occupants.size;
             if (!occupantCount && matchingRequired && !connected) continue;
             const userLimit = getUserLimit(channel);
             const joinable = !connected && canJoin(channel, occupantCount, userLimit);
             if (!connected && filters.joinableOnly && !joinable) continue;
             if (mediaFiltered && !hasMatchingMedia(occupants, filters)) continue;
-            const match = getMatchingOccupants(guildId, roleId, occupants, selfId, excludedIds, filters);
-            if (connected ? mediaFiltered && !match.matchCount : matchingRequired && !match.visibleMatchCount) continue;
-            const {roster, visibleMatchCount, ...matches} = match;
-            const members = roster.map(({id, member, hasRole, self, media}) => {
-                let name = self ? "Вы" : member?.nick;
-                if (!name) {
-                    name = getRosterUserName(id);
-                    rosterUserNames.set(id, name);
-                }
-                return {id, name, hasRole, self, camera: media.camera, stream: media.stream, mute: media.mute, deaf: media.deaf};
-            });
+            const {members, visibleMatchCount, ...matches} = getMatchingOccupants(guildId, roleId, occupants, selfId, excludedIds, filters);
+            if (connected ? mediaFiltered && !matches.matchCount : matchingRequired && !visibleMatchCount) continue;
+            for (const member of members) {
+                if (member.name) continue;
+                member.name = getRosterUserName(member.id);
+                rosterUserNames.set(member.id, member.name);
+            }
             const category = getVisibleCategory(guildId, channel.parent_id);
             emittedIds?.add(id);
             const row = {
@@ -1017,7 +1054,8 @@ function createDiscordAdapter(api) {
         isVisibleSidebarChannel(guildId, channelId) {
             const available = guilds?.getGuilds?.();
             if (available && (!available[guildId] || available[guildId].unavailable)) return false;
-            return isVisibleVoice(channels?.getChannel?.(channelId), guildId);
+            const channel = channels?.getChannel?.(channelId);
+            return channel?.id === channelId && isVisibleVoice(channel, guildId, true);
         },
         isSidebarItemInGuild(guildId, channelId) {
             return channels?.getChannel?.(channelId)?.guild_id === guildId;
@@ -1030,7 +1068,7 @@ function createDiscordAdapter(api) {
         },
         revealSidebarCategory(guildId, channelId) {
             const channel = channels?.getChannel?.(channelId);
-            if (!isVisibleVoice(channel, guildId)) return false;
+            if (channel?.id !== channelId || !isVisibleVoice(channel, guildId, true)) return false;
             categoryCollapse ??= webpack.getStore("CategoryCollapseStore");
             voiceCategoryCollapse ??= webpack.getStore("ChannelListVoiceCategoryStore");
             const parentId = channel.parent_id;
@@ -1066,7 +1104,7 @@ function createDiscordAdapter(api) {
             try {
                 const channel = getCurrentTrackedChannel(userId, guildId, channelId);
                 if (!channel || selectedChannel?.getVoiceChannelId?.() === channelId ||
-                    !canJoinTrackedChannel(channel, channelId) || (canAct && !canAct())) return false;
+                    !canJoinTrackedChannel(channel) || (canAct && !canAct())) return false;
                 return connectToVoice(channel, canAct);
             } catch {
                 return false;
@@ -1110,11 +1148,10 @@ function createDiscordAdapter(api) {
                 const selfId = getCurrentUserId();
                 if (!selfId) return false;
                 const occupants = getVoiceOccupants(channelId);
-                // Without capacity data, only accept a limited room if the usual full-room rules allow it.
-                const countForJoin = isFunction(voiceStates?.getVoiceStatesForChannel) ? occupants.size : userLimit;
-                if (!canJoin(channel, countForJoin, userLimit)) return false;
+                // Unknown occupancy cannot establish a free seat or a participant match.
+                if (!canJoin(channel, occupants?.size ?? userLimit, userLimit)) return false;
                 if (roleId != null || filters.cameraOnly || filters.streamOnly || (filters.browseOccupied && !filters.joinableOnly)) {
-                    if (!getMatchingOccupants(guildId, roleId, occupants, selfId, excludedIds, filters).visibleMatchCount) {
+                    if (!occupants || !getMatchingOccupants(guildId, roleId, occupants, selfId, excludedIds, filters).visibleMatchCount) {
                         return false;
                     }
                 }
@@ -2320,8 +2357,7 @@ function createPanel(api, adapter, React = api.React) {
         const [roleCountRevision, setRoleCountRevision] = useState(0);
         const [channelViewOpened, setChannelViewOpened] = useState(() => activeView !== "tracked");
         const [{revision:manualRefresh, failed:refreshFailed}, setManualRefresh] = useState({revision:0, failed:false});
-        const channelRefreshPending = useRef(false);
-        const rolesChangedWhileHidden = useRef(false);
+        const pendingRefresh = useRef({changedAt: null, access: false, roles: false});
         const [exclusionsOpen, setExclusionsOpen] = useState(false);
         const [categoryExpanded, setCategoryExpanded] = useState(false);
         const categoriesOpen = exclusionsOpen && categoryExpanded;
@@ -2597,8 +2633,10 @@ function createPanel(api, adapter, React = api.React) {
             [readChannels, channelUpdate]);
         const matchingChannels = useMemo(() => {
             if (watching) return [];
-            return liveRefresh ? channelResults : adapter.keepVisibleChannels(guildId, channelResults);
-        }, [guildId, liveRefresh, watching, channelResults, accessRevision]);
+            // A timed batch inherited by immediate mode still holds the old roster until its first frame.
+            return liveRefresh && pendingRefresh.current.changedAt === null ? channelResults
+                : adapter.keepVisibleChannels(guildId, channelResults, excludedCategoryIds, joinableOnly);
+        }, [guildId, liveRefresh, watching, channelResults, accessRevision, excludedCategoryIds, joinableOnly]);
         const currentChannel = matchingChannels.find(channel => channel.connected);
         const otherChannels = useMemo(() => matchingChannels.filter(channel => !channel.connected).sort(
             channelOrders[channelSort] ?? channelOrders.availability),
@@ -2673,10 +2711,12 @@ function createPanel(api, adapter, React = api.React) {
         });
 
         useEffect(() => withSubscriptions(own => {
+            const pending = pendingRefresh.current;
+            const now = () => window.performance?.now?.() ?? Date.now();
+            const markPending = () => { pending.changedAt ??= now(); };
             if (watching) {
-                own(adapter.subscribeRoles(() => { rolesChangedWhileHidden.current = true; }, undefined, guildId));
+                own(adapter.subscribeRoles(() => { pending.roles = true; }, undefined, guildId));
                 if (!timedRefresh || !searchActive) return;
-                const markPending = () => { channelRefreshPending.current = true; };
                 own(adapter.subscribeChannelRosters(markPending));
                 own(adapter.subscribeChannelAccess(markPending));
                 return;
@@ -2692,12 +2732,12 @@ function createPanel(api, adapter, React = api.React) {
                 if (timer !== null) window.clearTimeout(timer);
             });
             let refreshChannels = false;
-            let refreshAccess = false;
-            let refreshRoles = false;
+            let projected = liveRefresh && matchingChannels !== channelResults;
             let latestChannelResults = channelResults;
             const changedRooms = autoRefreshChannels ? roomChanged(channelResults) : null;
             const projectAccess = (visible, categories) => JSON.stringify([
-                !liveRefresh && visible.map(({id, categoryId, category}) => [id, categoryId, category]),
+                !liveRefresh && visible.map(({id, categoryId, category, userLimit, joinable}) =>
+                    [id, categoryId, category, userLimit, joinable]),
                 categoriesOpen && categories
             ]);
             let latestCategories = categories.filter(category => !category.unavailable);
@@ -2709,21 +2749,23 @@ function createPanel(api, adapter, React = api.React) {
                     if (!current()) return;
                     if (refreshChannels) {
                         refreshChannels = false;
-                        channelRefreshPending.current = false;
+                        pending.changedAt = null;
                         const results = readChannels();
                         if (!current()) return;
-                        if (changedRooms(results)) {
+                        if (changedRooms(results) || projected) {
+                            projected = false;
                             captureScroll();
                             latestChannelResults = results;
                             setChannelUpdate({read: readChannels, results});
-                            if (timedRefresh && !refreshAccess) {
+                            if (timedRefresh && !pending.access) {
                                 accessProjection = projectAccess(results, latestCategories);
                             }
                         }
                     }
-                    if (refreshAccess) {
-                        refreshAccess = false;
-                        const visible = liveRefresh ? [] : adapter.keepVisibleChannels(guildId, latestChannelResults);
+                    if (pending.access) {
+                        pending.access = false;
+                        const visible = liveRefresh ? [] :
+                            adapter.keepVisibleChannels(guildId, latestChannelResults, excludedCategoryIds, joinableOnly);
                         if (!current()) return;
                         latestCategories = categoriesOpen ? adapter.getCategories(guildId) : [];
                         if (!current()) return;
@@ -2734,15 +2776,15 @@ function createPanel(api, adapter, React = api.React) {
                             setAccessRevision(current => current + 1);
                         }
                     }
-                    if (refreshRoles) {
-                        refreshRoles = false;
+                    if (pending.roles) {
+                        pending.roles = false;
                         setRoleRevision(current => current + 1);
                     }
                 });
             };
             const scheduleChannels = () => {
                 if (!active) return;
-                channelRefreshPending.current = true;
+                markPending();
                 if (liveRefresh) {
                     refreshChannels = true;
                     queueFrame();
@@ -2751,17 +2793,18 @@ function createPanel(api, adapter, React = api.React) {
                 if (timer !== null || refreshChannels) return;
                 timer = window.setTimeout(() => {
                     timer = null;
-                    if (!channelRefreshPending.current) return;
+                    if (pending.changedAt === null) return;
                     refreshChannels = true;
                     queueFrame();
-                }, channelRefreshSeconds * 1000);
+                }, Math.max(0, channelRefreshSeconds * 1000 - (now() - pending.changedAt)));
             };
             const refreshRosters = autoRefreshChannels && searchActive;
             if (refreshRosters) own(adapter.subscribeChannelRosters(scheduleChannels));
             if (searchActive || categoriesOpen) own(adapter.subscribeChannelAccess(() => {
+                if (!active) return;
                 if (refreshRosters) scheduleChannels();
                 if (!liveRefresh || categoriesOpen) {
-                    refreshAccess = true;
+                    pending.access = true;
                     queueFrame();
                 }
             }));
@@ -2776,15 +2819,12 @@ function createPanel(api, adapter, React = api.React) {
                 }
             }
             own(adapter.subscribeRoles(() => {
-                refreshRoles = true;
+                if (!active) return;
+                pending.roles = true;
                 queueFrame();
             }, renderedRoles, guildId));
-            if (rolesChangedWhileHidden.current) {
-                rolesChangedWhileHidden.current = false;
-                refreshRoles = true;
-                queueFrame();
-            }
-            if (refreshRosters && channelRefreshPending.current) scheduleChannels();
+            if (pending.roles || pending.access) queueFrame();
+            if (refreshRosters && pending.changedAt !== null) scheduleChannels();
         }), [guildId, manualRefresh, autoRefreshChannels, channelRefreshSeconds, timedRefresh, liveRefresh,
             watching, searchActive, categoriesOpen, readChannels]);
 
@@ -2997,7 +3037,7 @@ function createPanel(api, adapter, React = api.React) {
             }
             if (!current()) return;
             captureScroll();
-            channelRefreshPending.current = false;
+            pendingRefresh.current.changedAt = null;
             setManualRefresh(({revision}) => ({revision:revision + 1, failed:false}));
         };
 
@@ -3382,7 +3422,7 @@ function createPanel(api, adapter, React = api.React) {
                 h(RefreshOptions, {channelRefreshSeconds, onChannelRefreshSeconds, autoRefreshChannels, intervalDraft, panelScope,
                     onAutoRefreshChannels: enabled => {
                         if (onAutoRefreshChannels(enabled) === false) return;
-                        channelRefreshPending.current = false;
+                        pendingRefresh.current.changedAt = null;
                         if (enabled) {
                             captureScroll();
                             setChannelRevision(current => current + 1);
@@ -3665,6 +3705,11 @@ function isNonblankId(id) {
     return typeof id === "string" && id.trim().length > 0;
 }
 
+function roomSessionFor(owner, id) {
+    if (!isNonblankId(id)) return null;
+    return owner?.id === id ? owner : {id};
+}
+
 function isDiscordUserId(id) {
     return typeof id === "string" && /^[1-9]\d{16,19}$/.test(id) &&
         (id.length < 20 || id <= "18446744073709551615");
@@ -3707,6 +3752,18 @@ class BomzhikhiPanel {
         this.api = api;
         try {
             this.adapter = this.createAdapter(api);
+            const host = this.adapter;
+            if (host.showUnfilteredChannels === true && host.getRoomSession === undefined) {
+                // The v1 embedded adapter exposes only the current account ID.
+                let owner;
+                const getRoomSession = (id = host.getCurrentUserId()) => {
+                    owner = roomSessionFor(owner, id);
+                    return owner;
+                };
+                this.adapter = Object.assign(Object.create(host), {
+                    getRoomSession, isCurrentRoomSession: token => Boolean(token && token === getRoomSession())
+                });
+            }
             this.Panel = createPanel(this.api, this.adapter, React);
             this.preferences = this.loadPreferences();
             this.trackedUsers = normalizeSavedNames(this.readSavedNames());

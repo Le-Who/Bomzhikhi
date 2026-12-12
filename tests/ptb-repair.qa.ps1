@@ -40,6 +40,10 @@ function Start-Process([string] $FilePath) {
     $launched.Add([IO.Path]::GetFullPath($FilePath))
 }
 
+function Get-Process([string[]] $Name) {
+    # Only the copied builds belong to this fixture. None are running.
+}
+
 function New-Build([string] $Target, [string] $Template) {
     New-Item -ItemType Directory -Path (Join-Path $Target 'resources') | Out-Null
     New-Item -ItemType HardLink -Path (Join-Path $Target 'DiscordPTB.exe') `
@@ -83,6 +87,10 @@ function New-Case([string] $Name, [switch] $AutoInstall) {
     $managedRoot = Join-Path $env:LOCALAPPDATA 'BomzhikhiPTBPortable'
     $payload = (Get-ChildItem -Directory -Filter 'payload-*' -LiteralPath $managedRoot).FullName
     $config = Join-Path $env:APPDATA 'moonlight-mod/ptb.json'
+    # Release routing has its own mock feed in ptb-release-open.qa.ps1.
+    $preferences = [IO.File]::ReadAllText($config) | ConvertFrom-Json
+    $preferences.extensions.bomzhikhi.config | Add-Member -NotePropertyName automaticPluginUpdates -NotePropertyValue $false
+    [IO.File]::WriteAllText($config, ($preferences | ConvertTo-Json -Depth 10), $utf8)
     $managed = Join-Path $managedRoot 'managed.json'
     $menu = Join-Path $env:APPDATA 'Microsoft/Windows/Start Menu/Programs'
     $shortcut = @(Get-ChildItem -LiteralPath $menu -Filter '*.lnk' -File)
@@ -170,6 +178,18 @@ try {
     Assert-QA ($launched.Count -eq 1 -and $launched[0] -eq (Join-Path $same.Discord 'DiscordPTB.exe')) 'Open must choose the official root launcher on a successful check'
     Assert-QA (((Get-Fingerprints $same.Tracked) -join '|') -ceq $before) 'same-version repair or launch changed files'
     Write-Output 'PASS same selected version and official launcher routing'
+
+    # The durable script was replaced, but the launcher receipt still records the previous hash.
+    $receipt = Join-Path (Split-Path -Parent $same.Launcher) 'shortcut.json'
+    $stale = [IO.File]::ReadAllText($receipt) | ConvertFrom-Json
+    $stale.ScriptHash = '0' * 64
+    [IO.File]::WriteAllText($receipt, ($stale | ConvertTo-Json), $utf8)
+    & $installer -Action Shortcut | Out-Null
+    Assert-QA (([IO.File]::ReadAllText($receipt) | ConvertFrom-Json).ScriptHash -eq
+        (Get-FileHash -LiteralPath $installer).Hash) 'shortcut retry did not repair its stale receipt'
+    [IO.File]::AppendAllText((Join-Path (Split-Path -Parent $receipt) 'use-ptb.ps1'), '# local edit', $utf8)
+    Assert-Refused $same Shortcut
+    Write-Output 'PASS shortcut retry recognizes exact package bytes and preserves a local edit'
 
     foreach ($keepOld in $true, $false) {
         $case = New-Case "upgrade-keep-old-$keepOld"

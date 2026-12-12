@@ -136,9 +136,15 @@ test("Moonlight loads the built extension, preserves its update setting and clea
         react: probe.React,
         common_stores: stores,
         spacepack_spacepack: {spacepack: {
-            findByExports: (...keys) => reactDomReady && keys.every(key => key in ReactDOM)
-                ? [{exports: {Z: ReactDOM}}]
-                : []
+            findByExports(...keys) {
+                if (!reactDomReady) throw new Error("Chunk still loading");
+                if (!keys.every(key => key in ReactDOM)) return [];
+                return [
+                    {exports: {get createRoot() { throw new Error("Uninitialized export"); }}},
+                    {exports: {createRoot: null}},
+                    {exports: {Z: ReactDOM}}
+                ];
+            }
         }}
     };
     const document = {
@@ -199,6 +205,7 @@ test("Moonlight loads the built extension, preserves its update setting and clea
     assert.equal(document.getElementById("bomzhikhi-launcher"), undefined);
     reactDomReady = true;
     const chunkLoaded = moonlightEvents.get("chunkLoad");
+    assert.equal(typeof chunkLoaded, "function");
     chunkLoaded();
     chunkLoaded();
     const shortTimers = [...scheduled].filter(([, {delay}]) => delay < 1000);
@@ -460,6 +467,16 @@ test("Moonlight loads the built extension, preserves its update setting and clea
     preferences.set(mixedFavoriteKey, '["1001"]');
     assert.equal(rendered.props.onToggleFavoriteGuild("1001"), true);
     assert.equal(preferences.get(mixedFavoriteKey), "[]");
+
+    const idToTrack = "1152889909363875900";
+    const trackingKey = "bomzhikhi:trackedUsers";
+    refusedLocalKey = trackingKey;
+    assert.equal(rendered.props.onTrackByQuery(idToTrack).status, "unavailable");
+    assert.equal(preferences.has(trackingKey), false);
+    assert.equal(Object.hasOwn(rendered.props.trackedUsers, idToTrack), false);
+    refusedLocalKey = undefined;
+    assert.equal(rendered.props.onTrackByQuery(idToTrack).status, "added");
+    assert.equal(JSON.parse(preferences.get(trackingKey))[idToTrack], idToTrack);
 
     async function samePersonTrace() {
         // Drive the *built renderer*, its real panel and its store subscriptions.

@@ -24,7 +24,7 @@ $extensionFlags = [ordered] @{
 
 function Set-PtbLauncherUpdateSupport($State) {
     Assert-RepairPayload $State (Get-ManagedSlot $State)
-    $config = Get-Content -Raw -LiteralPath $configPath | ConvertFrom-Json
+    $config = Read-PtbJson $configPath
     $extension = $config.extensions.bomzhikhi
     if ($extension -is [bool]) {
         $extension = [pscustomobject]@{enabled=$extension}
@@ -93,7 +93,7 @@ function Get-PtbResources([string] $Path) {
     $build = Get-PtbBuild $Path
     $resources = Join-Path $build 'resources'
     foreach ($item in @($ptbRoot, $build, $resources, $Path)) { Assert-RegularItem $item }
-    $info = Get-Content -Raw -LiteralPath (Join-Path $resources 'build_info.json') | ConvertFrom-Json
+    $info = Read-PtbJson (Join-Path $resources 'build_info.json')
     if ($info.releaseChannel -ne 'ptb' -or "app-$($info.version)" -ne (Split-Path -Leaf $build)) {
         throw 'The selected Discord build is not PTB.'
     }
@@ -107,7 +107,7 @@ function Get-ActivePtb {
     $selectionLog = Join-Path $ptbRoot 'updater_launcher.log'
     if (Test-Path -LiteralPath $selectionLog -PathType Leaf) {
         Assert-RegularItem $selectionLog
-        foreach ($line in Get-Content -LiteralPath $selectionLog -Tail 40) {
+        foreach ($line in Get-Content -Encoding UTF8 -LiteralPath $selectionLog -Tail 40) {
             if ($line -match '^selected (.+) from (?:install-state|RELEASES):') { $selection = $Matches[1] }
         }
     }
@@ -116,7 +116,7 @@ function Get-ActivePtb {
         Assert-RegularItem (Split-Path -Parent $stateFile)
         Assert-RegularItem $stateFile
         $versions = @{}
-        foreach ($line in Get-Content -LiteralPath $stateFile) {
+        foreach ($line in Get-Content -Encoding UTF8 -LiteralPath $stateFile) {
             if ($line -match '^\s*(current|next)\s*=') {
                 if ($line -notmatch '^\s*(current|next)\s*=\s*"(\d+\.\d+\.\d+)"\s*(?:#.*)?$' -or
                     $versions.ContainsKey($Matches[1])) { throw 'Discord PTB installation state is ambiguous.' }
@@ -197,6 +197,11 @@ function Get-TreeInventory([string] $Path) {
     }
 }
 
+function Read-PtbJson([string] $Path) {
+    # Read the BOM-less UTF-8 written by Write-NewJson even on Windows PowerShell 5.1.
+    return [IO.File]::ReadAllText($Path) | ConvertFrom-Json
+}
+
 function Write-NewJson([string] $Path, $Value) {
     $temp = "$Path.$([guid]::NewGuid().ToString('N')).tmp"
     $bytes = $utf8.GetBytes(($Value | ConvertTo-Json -Depth 30))
@@ -227,7 +232,7 @@ function Remove-OwnedConfig([string] $Extensions) {
     if (-not (Test-Path -LiteralPath $configPath -PathType Leaf)) { return }
     Assert-RegularItem $configPath
     try {
-        $config = Get-Content -Raw -LiteralPath $configPath | ConvertFrom-Json
+        $config = Read-PtbJson $configPath
         $paths = $config.PSObject.Properties['devSearchPaths']
         if (-not $paths -or -not (@($paths.Value) -contains $Extensions)) { return }
         $remainingPaths = @($paths.Value | Where-Object { $_ -ne $Extensions })
@@ -292,7 +297,7 @@ function Test-OwnedBootstrap([string] $App, [string] $Slot, $State, [bool] $Allo
         if ($State.injectorHash) {
             if ((Get-Sha256 $injector) -ne $State.injectorHash) { return $false }
         } else {
-            $firstLine = Get-Content -LiteralPath $injector -TotalCount 1
+            $firstLine = Get-Content -Encoding UTF8 -LiteralPath $injector -TotalCount 1
             if ($firstLine -notmatch '^const MOONLIGHT_INJECTOR = (".*");$') { return $false }
             if (($Matches[1] | ConvertFrom-Json) -ne (Join-Path $Slot 'runtime/injector.js').Replace('/', '\')) {
                 return $false
@@ -303,7 +308,7 @@ function Test-OwnedBootstrap([string] $App, [string] $Slot, $State, [bool] $Allo
         if ($State.packageHash) {
             if ((Get-Sha256 $package) -ne $State.packageHash) { return $false }
         } else {
-            $info = Get-Content -Raw -LiteralPath $package | ConvertFrom-Json
+            $info = Read-PtbJson $package
             if (@($info.PSObject.Properties).Count -ne 3 -or $info.name -ne 'discord' -or
                 $info.main -ne './injector.js' -or $info.private -ne $true) { return $false }
         }
@@ -409,7 +414,7 @@ function Remove-ManagedInstallation($State) {
         if (-not (Test-Path -LiteralPath $bootstrap -PathType Leaf)) { continue }
         foreach ($item in @($other.FullName, (Split-Path -Parent (Split-Path -Parent $bootstrap)),
             (Split-Path -Parent $bootstrap), $bootstrap)) { Assert-RegularItem $item }
-        $firstLine = Get-Content -LiteralPath $bootstrap -TotalCount 1
+        $firstLine = Get-Content -Encoding UTF8 -LiteralPath $bootstrap -TotalCount 1
         if ($firstLine -match '^const MOONLIGHT_INJECTOR = (".*");$' -and
             ($Matches[1] | ConvertFrom-Json) -eq (Join-Path $slot 'runtime/injector.js').Replace('/', '\')) {
             throw 'An unrecorded PTB build still references this payload. No files were removed.'
@@ -438,7 +443,7 @@ function Remove-ManagedInstallation($State) {
 function Read-ManagedState {
     if (-not (Test-Path -LiteralPath $statePath -PathType Leaf)) { throw 'No managed installation was found.' }
     Assert-RegularItem $statePath
-    return Get-Content -Raw -LiteralPath $statePath | ConvertFrom-Json
+    return Read-PtbJson $statePath
 }
 
 $ptbPluginFiles = @('manifest.json', 'index.js', 'webpackModules/bomzhikhi.js')
@@ -479,10 +484,12 @@ function Get-PtbPluginRelease($Releases, [version] $Current) {
 function Get-PtbPluginManifest([string] $Folder) {
     $manifestPath = Join-Path $Folder 'manifest.json'
     Assert-RegularItem $manifestPath
-    $manifest = Get-Content -Raw -LiteralPath $manifestPath -Encoding UTF8 | ConvertFrom-Json
-    if ($manifest.id -cne 'bomzhikhi' -or $manifest.environment -cne 'desktop' -or $manifest.apiLevel -ne 2 -or
+    $manifest = Read-PtbJson $manifestPath
+    if ($manifest.id -cne 'bomzhikhi' -or $manifest.environment -cne 'desktop' -or
+        ($manifest.apiLevel -isnot [int] -and $manifest.apiLevel -isnot [long]) -or $manifest.apiLevel -ne 2 -or
         -not (Get-PluginVersion $manifest.version) -or
-        ((@($manifest.dependencies) | Sort-Object) -join ',') -cne 'common,spacepack') {
+        $manifest.dependencies -isnot [array] -or $manifest.dependencies.Count -ne 2 -or
+        'common' -cnotin $manifest.dependencies -or 'spacepack' -cnotin $manifest.dependencies) {
         throw 'The PTB plugin manifest is not supported.'
     }
     return $manifest
@@ -540,21 +547,29 @@ function Get-PtbUpdatePaths($State) {
 
 function Get-PtbPluginHashes([string] $Folder) {
     $inventory = @(Get-TreeInventory $Folder)
-    if ($inventory.Count -ne 4) { throw 'Unexpected files in managed PTB plugin.' }
-    return @($ptbPluginFiles | ForEach-Object { Get-Sha256 (Join-Path $Folder $_) })
+    if ($inventory.Count -ne $ptbPluginFiles.Count + 1) { throw 'Unexpected files in managed PTB plugin.' }
+    foreach ($file in $ptbPluginFiles) {
+        $prefix = "file:$(Join-Path $Folder $file):"
+        $entry = $inventory | Where-Object { $_.StartsWith($prefix, [StringComparison]::Ordinal) }
+        if (-not $entry) { throw "Missing managed PTB plugin file: $file" }
+        $entry.Substring($prefix.Length)
+    }
 }
 
-function Remove-PtbPluginTree([string] $Folder) {
+function Remove-PtbPluginTree([string] $Folder, [string[]] $ExpectedHashes) {
     # These two disposable folders are direct children of the checked managed root.
     if (-not (Test-Path -LiteralPath $Folder)) { return }
     $resolved = (Resolve-Path -LiteralPath $Folder).Path
     if ((Split-Path -Parent $resolved) -ne $installRoot -or
         (Split-Path -Leaf $resolved) -notin @('plugin-stage','plugin-backup')) { throw 'Unexpected update cleanup path.' }
     $allowed = @("directory:$(Join-Path $resolved 'webpackModules')")
-    $allowed += @($ptbPluginFiles | ForEach-Object { "file:$(Join-Path $resolved $_):" })
+    for ($i = 0; $i -lt $ptbPluginFiles.Count; $i++) {
+        $prefix = "file:$(Join-Path $resolved $ptbPluginFiles[$i]):"
+        $allowed += if ($ExpectedHashes) { $prefix + $ExpectedHashes[$i] } else { $prefix }
+    }
     foreach ($entry in Get-TreeInventory $resolved) {
         if ($entry -cin $allowed) { continue }
-        if (-not @($allowed | Where-Object { $_.StartsWith('file:') -and $entry.StartsWith($_, [StringComparison]::Ordinal) }).Count) {
+        if ($ExpectedHashes -or -not @($allowed | Where-Object { $_.StartsWith('file:') -and $entry.StartsWith($_, [StringComparison]::Ordinal) }).Count) {
             throw 'Unrecognized files in PTB update directory were kept.'
         }
     }
@@ -564,7 +579,7 @@ function Remove-PtbPluginTree([string] $Folder) {
 function Clear-PtbPluginStage($Paths) {
     if (-not (Test-Path -LiteralPath $Paths.StageOwner)) { return }
     Assert-RegularItem $Paths.StageOwner
-    $owner = Get-Content -Raw -LiteralPath $Paths.StageOwner | ConvertFrom-Json
+    $owner = Read-PtbJson $Paths.StageOwner
     if ($owner.slot -ne $Paths.Slot) { throw 'The PTB staging folder belongs to another installation.' }
     Remove-PtbPluginTree $Paths.Stage
     Remove-Item -LiteralPath $Paths.StageOwner
@@ -581,18 +596,16 @@ function Recover-PtbPluginUpdate($State) {
     if (-not (Test-Path -LiteralPath $paths.Journal)) { return $State }
     Assert-PtbStopped
     Assert-RegularItem $paths.Journal
-    $journal = Get-Content -Raw -LiteralPath $paths.Journal | ConvertFrom-Json
+    $journal = Read-PtbJson $paths.Journal
     if ($journal.slot -ne $paths.Slot) { throw 'The PTB plugin update journal belongs to another installation.' }
     $liveHashes = if (Test-Path -LiteralPath $paths.Live) { (Get-PtbPluginHashes $paths.Live) -join ',' } else { '' }
     $previous = @($journal.previous) -join ','
     $next = @($journal.next) -join ','
     $inventory = @($State.inventory) -join "`n"
     if ($inventory -ceq (@($journal.newInventory) -join "`n") -and $liveHashes -ceq $next) {
-        if ((Test-Path -LiteralPath $paths.Backup) -and
-            ((Get-PtbPluginHashes $paths.Backup) -join ',') -cne $previous) {
-            throw 'The previous PTB plugin copy has changed and was kept.'
-        }
-        Remove-PtbPluginTree $paths.Backup
+        # A crash may have interrupted deletion. Every remaining backup file must still match.
+        if (@($journal.previous).Count -ne $ptbPluginFiles.Count) { throw 'Invalid backup inventory.' }
+        Remove-PtbPluginTree $paths.Backup $journal.previous
     } elseif ($inventory -ceq (@($journal.oldInventory) -join "`n")) {
         if (Test-Path -LiteralPath $paths.Backup) {
             if (((Get-PtbPluginHashes $paths.Backup) -join ',') -cne $previous) { throw 'The PTB rollback copy has changed.' }
@@ -669,7 +682,7 @@ function Update-ManagedPtbPlugin($State) {
         $lastCheckTimestamp = ([DateTimeOffset] $lastCheckTime).ToUnixTimeMilliseconds()
     }
     $manual = [bool] $CheckForPluginUpdate
-    $config = Get-Content -Raw -LiteralPath $configPath | ConvertFrom-Json
+    $config = Read-PtbJson $configPath
     $extension = $config.extensions.bomzhikhi
     if ($extension -is [pscustomobject]) {
         $options = $extension.PSObject.Properties['config']
@@ -780,7 +793,7 @@ function Register-Launcher($State) {
     Assert-RegularItem $paths.Folder
     if (Test-Path -LiteralPath $paths.Receipt) {
         Assert-RegularItem $paths.Receipt
-        $receipt = Get-Content -Raw -LiteralPath $paths.Receipt | ConvertFrom-Json
+        $receipt = Read-PtbJson $paths.Receipt
     } else {
         if ((Test-Path -LiteralPath $paths.Exe) -or (Test-Path -LiteralPath $paths.Script)) {
             throw 'Existing launcher files have no ownership receipt. They were kept.'
@@ -793,15 +806,17 @@ function Register-Launcher($State) {
         @{Source = $PSCommandPath; Target = $paths.Script; Property = 'ScriptHash'}
     )
     foreach ($file in $files) {
-        if ((Test-Path -LiteralPath $file.Target) -and (Get-Sha256 $file.Target) -ne $receipt.($file.Property)) {
+        $file.Expected = Get-Sha256 $file.Source
+        $file.Current = if (Test-Path -LiteralPath $file.Target) { Get-Sha256 $file.Target }
+        if ($file.Current -and $file.Current -ne $receipt.($file.Property) -and $file.Current -ne $file.Expected) {
             throw "An existing launcher file has changed and was kept: $($file.Target)"
         }
     }
     foreach ($file in $files) {
-        $expected = Get-Sha256 $file.Source
-        if ((Test-Path -LiteralPath $file.Target) -and $receipt.($file.Property) -eq $expected) { continue }
-        Set-LauncherFile $file.Source $file.Target
-        $receipt.($file.Property) = $expected
+        # Retry after an interruption between replacing the file and writing its receipt.
+        if ($file.Current -ne $file.Expected) { Set-LauncherFile $file.Source $file.Target }
+        if ($receipt.($file.Property) -eq $file.Expected) { continue }
+        $receipt.($file.Property) = $file.Expected
         Write-ExistingJson $paths.Receipt $receipt
     }
     $link.TargetPath = $paths.Exe
@@ -819,7 +834,7 @@ function Remove-Launcher {
     if (-not (Test-Path -LiteralPath $paths.Receipt -PathType Leaf)) { return }
     Assert-RegularItem $paths.Folder
     Assert-RegularItem $paths.Receipt
-    $receipt = Get-Content -Raw -LiteralPath $paths.Receipt | ConvertFrom-Json
+    $receipt = Read-PtbJson $paths.Receipt
     if (Test-Path -LiteralPath $paths.Shortcut) {
         Assert-RegularItem (Split-Path -Parent $paths.Shortcut)
         Assert-RegularItem $paths.Shortcut
@@ -846,7 +861,7 @@ function Assert-RepairPayload($State, [string] $Slot) {
     }
     Assert-RegularItem (Split-Path -Parent $configPath)
     Assert-RegularItem $configPath
-    $config = Get-Content -Raw -LiteralPath $configPath | ConvertFrom-Json
+    $config = Read-PtbJson $configPath
     $paths = @($config.devSearchPaths)
     if (-not $paths.Count -or $paths[0] -ne (Join-Path $Slot 'extensions')) {
         throw 'The existing PTB configuration no longer loads the managed extension first.'

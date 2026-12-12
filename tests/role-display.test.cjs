@@ -1020,6 +1020,8 @@ test("tracking reads the cold local voice index and validates cross-server actio
     assert.deepEqual(calls, ["/channels/second/stage", "stage"]);
     assert.deepEqual(reveals, [["second", "stage"]]);
 
+    assert.equal(adapter.isVisibleSidebarChannel("second", "stage"), true);
+
     // The surface can close inside a host getter, after the click's entry check.
     location = {userId: id, channelId: "stage", discoverable: true};
     closeOnPermissionRead = true;
@@ -1252,7 +1254,7 @@ test("pausing channel refresh keeps rows and rosters in place while tracking sta
         GuildMemberStore: {getMember: () => ({roles: ["1005"]})},
         UserStore: {getCurrentUser: () => ({id: "self"}), getUser: id => ({username: id})}
     };
-    const preferences = {roleId: "1005", channelSort: "roleCount", favoriteRoleIds: [], excluded: {}, excludedCategories: {}};
+    const preferences = {roleId: "1005", channelSort: "roleCount", favoriteRoleIds: [], excluded: {}, excludedCategories: {hidden: "Hidden"}};
     const handlers = {
         trackedUsers: {"tracked": "Tracked"},
         onViewChange: view => { handlers.activeView = view; },
@@ -1320,6 +1322,18 @@ test("pausing channel refresh keeps rows and rosters in place while tracking sta
     assert.deepEqual(genuineCounts(), ["2", "1"]);
     assert.equal(action(render(), "Исключить из результатов: tracked"), undefined);
     assert.equal(find(render(), node => node.props?.["aria-label"] === "Микрофон отключён участником"), undefined);
+
+    const beforeMove = reads;
+    channels.get("Gamma").parent_id = "hidden";
+    await accessSubscriptions.emitThenTick();
+    toggleExclusionDetails(render, "bomzhikhi-filters", true);
+    toggleExclusionDetails(render, "bomzhikhi-category-exclusions", true);
+    restartEffects();
+    assert.deepEqual(channelNames(render()), ["Alpha"], "a queued move to an excluded category survives opening the filters");
+    channels.get("Alpha").userLimit = 4;
+    await change(accessSubscriptions, 1);
+    assert.equal(text(find(render(), node => hasClass(node, "bomzhikhi-channel-occupancy"))), "2/4");
+    assert.equal(reads, beforeMove, "moving rooms or changing capacity does not reread a paused roster");
 
     hidden.add("Gamma");
     channels.delete("Alpha");
@@ -1468,6 +1482,9 @@ test("timed channel refresh coalesces events, keeps access live and cancels sche
     occupants.push("three");
     await emit();
     assert.equal(timerCount(), 1);
+    toggleExclusionDetails(render, "bomzhikhi-filters", true);
+    toggleExclusionDetails(render, "bomzhikhi-category-exclusions", true);
+    restart();
     advanceTime(1999);
     assert.equal(flushFrames(), 0);
     assert.deepEqual(counts(), ["2"]);
@@ -1562,6 +1579,26 @@ test("timed channel refresh coalesces events, keeps access live and cancels sche
 
     changeInterval("0");
     assert.equal(flushFrames(), 0, "a clean transition does not read the list again");
+    allowed = false;
+    await emit(access);
+    toggleExclusionDetails(render, "bomzhikhi-filters", false);
+    restart();
+    assert.deepEqual(channelNames(render()), [], "replacing a subscription cannot drop pending access changes");
+    allowed = true;
+    await emit(access);
+    flushFrames();
+    assert.deepEqual(counts(), ["5"]);
+    changeInterval("5");
+    allowed = false;
+    await emit(access);
+    flushFrames();
+    assert.deepEqual(channelNames(render()), []);
+    changeInterval("0");
+    assert.deepEqual(channelNames(render()), [], "switching to immediate cannot restore a hidden row before its frame");
+    allowed = true;
+    await emit(access);
+    flushFrames();
+    assert.deepEqual(counts(), ["5"], "restored permission reveals the row even if the roster is unchanged");
     changeInterval("5");
     occupants.pop();
     await emit();

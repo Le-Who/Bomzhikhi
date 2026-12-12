@@ -1,0 +1,4 @@
+interface:
+  display_name: "Verify PTB recovery"
+  short_description: "Check interrupted PTB plugin updates"
+  default_prompt: "Use $verify-ptb-recovery to check recovery after a PTB plugin update."

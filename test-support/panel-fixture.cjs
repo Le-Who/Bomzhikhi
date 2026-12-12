@@ -20,6 +20,7 @@ function mountPanel(
     let nextTimer = 0;
     let nextFrame = 0;
     const window = {
+        performance: {now: () => time},
         requestAnimationFrame(callback) {
             frames.set(++nextFrame, callback);
             return nextFrame;

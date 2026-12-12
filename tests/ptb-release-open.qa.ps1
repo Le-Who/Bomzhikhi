@@ -188,8 +188,9 @@ public sealed class BomzhikhiFixtureHttp : HttpMessageHandler
     & $installedScript -Action Open -WarningVariable failureWarning | Out-Null
     Assert-QA (($failureWarning -join ' ') -like '*Starting with the installed extension*') 'failed asset response did not report fallback'
     $expectedRequests = @($feed + '1'; $feed + '2'; [BomzhikhiFixtureHttp]::Asset) -join '|'
-    Assert-QA ($launches.Count -eq 2 -and (([BomzhikhiFixtureHttp]::Requests -join '|') -eq $expectedRequests)) `
-        'release filtering did not request exactly the supported newer PTB asset from page two'
+    $requests = [BomzhikhiFixtureHttp]::Requests -join '|'
+    Assert-QA ($launches.Count -eq 2 -and $requests -eq $expectedRequests) `
+        "expected two launches and the supported newer PTB asset from page two, got $($launches.Count) launches and '$requests'"
     Assert-QA ((Hash $manifest) -eq $oldManifestHash -and (Hash $statePath) -eq $stateHash) 'failed asset response changed the payload or receipt'
     & $installedScript -Action Open | Out-Null
     Assert-QA ($launches.Count -eq 3 -and [BomzhikhiFixtureHttp]::Requests.Count -eq 3) 'next launch ignored the update check interval'

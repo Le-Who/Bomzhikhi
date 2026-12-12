@@ -4,15 +4,18 @@ const {spacepack} = require("spacepack_spacepack");
 const logger = moonlight.getLogger("bomzhikhi");
 const automaticPluginUpdates = "automaticPluginUpdates";
 
-function exportCandidates(exports) {
-    if ((typeof exports !== "object" && typeof exports !== "function") || !exports) return [];
-    return [exports, ...Object.keys(exports).flatMap(key => {
-        try {
-            return [exports[key]];
-        } catch {
-            return [];
+function findExport(modules, matches) {
+    for (const {exports} of modules) {
+        if (!exports || (typeof exports !== "object" && typeof exports !== "function")) continue;
+        for (const key of [null, ...Object.keys(exports)]) {
+            try {
+                const value = key === null ? exports : exports[key];
+                if (matches(value)) return value;
+            } catch {
+                // A lazy export can still be uninitialized while another module is ready.
+            }
         }
-    })];
+    }
 }
 
 const Webpack = {
@@ -21,20 +24,16 @@ const Webpack = {
     },
     getByKeys(...keys) {
         if (typeof keys.at(-1) !== "string") keys.pop();
-        const hasKeys = candidate => candidate && keys.every(key => candidate[key] !== undefined);
-        for (const {exports} of spacepack.findByExports(...keys)) {
-            const match = exportCandidates(exports).find(hasKeys);
-            if (match) return match;
-        }
+        return findExport(spacepack.findByExports(...keys), candidate =>
+            typeof candidate?.[keys[0]] === "function" && keys.every(key => candidate[key] !== undefined));
     },
     getByStrings(...strings) {
         if (typeof strings.at(-1) !== "string") strings.pop();
-        const matches = candidate => typeof candidate === "function" &&
-            strings.every(text => Function.prototype.toString.call(candidate).includes(text));
-        for (const {exports} of spacepack.findByCode(...strings)) {
-            const match = exportCandidates(exports).find(matches);
-            if (match) return match;
-        }
+        return findExport(spacepack.findByCode(...strings), candidate => {
+            if (typeof candidate !== "function") return false;
+            const source = Function.prototype.toString.call(candidate);
+            return strings.every(text => source.includes(text));
+        });
     }
 };
 
@@ -301,8 +300,9 @@ function tryStart(reportMissing = false) {
         }
         const BdApi = createBdApi(reactRoot);
         const Bomzhikhi = loadBomzhikhi(BdApi);
-        plugin = new Bomzhikhi();
-        plugin.start();
+        const instance = new Bomzhikhi();
+        instance.start();
+        plugin = instance;
         const previousVersion = localData.load("lastStartedVersion");
         if (previousVersion !== installedVersion) {
             localData.save("lastStartedVersion", installedVersion);
@@ -311,6 +311,7 @@ function tryStart(reportMissing = false) {
             }
         }
     } catch (error) {
+        if (!plugin && !reportMissing) return false;
         logger.error("Не удалось запустить Бомжих в moonlight.", error);
     }
     return true;
