@@ -141,7 +141,9 @@ test("paused rows recheck capacity, join permissions and excluded parents withou
 });
 
 test("invalid keyed roster values cannot create a match or justify a join", () => {
-    const {adapter, calls} = setup({getVoiceStatesForChannel: () => ({a: true, b: "oops", c: []})});
+    const {adapter, calls} = setup({getVoiceStatesForChannel: () => ({
+        a: true, b: "oops", c: [], metadata: {}, " ": {channelId: "room"}, empty: {userId: ""}
+    })});
     assert.deepEqual(adapter.getChannels("g", "g"), []);
     assert.equal(adapter.join("g", "room", "g"), false);
     assert.deepEqual(calls, []);

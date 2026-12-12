@@ -786,8 +786,8 @@ function createDiscordAdapter(api) {
             const state = states[key];
             if (!state || typeof state !== "object" || Array.isArray(state)) continue;
             if (state.channelId !== undefined && state.channelId !== channelId) continue;
-            const id = state.userId ?? (keyed && key);
-            if (typeof id === "string") occupants.set(id, state);
+            const id = state.userId ?? (keyed && state.channelId === channelId ? key : null);
+            if (isNonblankId(id)) occupants.set(id, state);
         }
         return occupants;
     }
